@@ -30,6 +30,16 @@ T_ULLC = t_ME + t_FDCT_probe + t_fence + t_q[0]
 
 On an uncongested Wi-Fi channel ($\hat{C} \gg R$, where transmission and PC decoding of batches `0..B−2` are hidden beneath `1..B−1` encoding and `t_q[b] <= t_ent[b−1]`), the overlapped sum collapses to the total frame rANS time $\sum_{b=0}^{B-1} t_{\text{ent}}[b]$. Under channel contention, network serialization $T_{\text{wire}}$ lower-bounds pacing cadence.
 
+### §4.3 Rolling-Shutter GMC Homography, Normative `gmc_identity`, & 2-DOF Virtual OIS Observer
+
+Each horizontal superblock batch $s$ is warped from its chosen reference slot by an explicit `3×3` fixed-point projective homography $H_s$ carried in the `L0` batch header:
+$$H_s = K(t_{1,s})\, R(t_{0,s} \to t_{1,s})\, K(t_{0,s})^{-1}$$
+1. **Normative `1-bit gmc_identity` Flag (`§5.1` Bitstream Header):**
+   - Each batch/frame `L0` header carries a `1-bit` `gmc_identity` flag. When `gmc_identity == 1`, the decoder bypasses the 4-tap `1/16`-pel interpolation kernel and executes a direct integer pixel copy ($H_s \equiv I$), saving GPU memory bandwidth and preventing multi-generation low-pass blurring of reference slots under sub-`0.15 px` residual jitter on static/OIS-locked shots.
+2. **Encoder-Only OIS Compensation (Non-Normative):**
+   - **Open OIS Telemetry (Android `STATISTICS_OIS_SAMPLES`):** Principal-point offsets $(c_x + s \cdot o_x(t_s),\; c_y + s \cdot o_y(t_s))$ are interpolated directly at strip exposure midpoint $t_s = t_{\text{sensor}} + \frac{1}{2}t_{\text{exp}} + \tau_{\text{rs}}\frac{y_s}{H} + \tau_{\text{hub}}$ (`+0.4..1.0 ms` at `400 Hz` gyro).
+   - **Closed OIS Telemetry (iOS Sensor-Shift OIS — 2-DOF/4-DOF Virtual OIS Observer):** Because hardware OIS cancels `6–12 Hz` hand tremor in anti-phase with the body gyroscope (`6.1×` MSE penalty if raw $H(\text{IMU})$ is applied blindly), the encoder evaluates $H(\text{IMU}+\text{RS})$ on `8–12` sparse `1/4`-pyramid patches before full ME to estimate the `2-DOF` (or top/bottom `4-DOF`) residual principal-point translation $(\hat{\delta x}, \hat{\delta y})$ — preserving exact 3D roll/pan/rolling-shutter from the gyro while canceling orthogonal OIS anti-tremor and post-whip spring relaxation, and setting `gmc_identity = 1` whenever net displacement $< 0.15\text{ px}$.
+
 ### §4.5 Superblock `32×16` Hierarchy & Layered `8×4` Subband Groups
 
 Each `32×16` luma superblock (`4×2 = 8` luma `8×8` blocks + `2` Cb `8×8` blocks + `2` Cr `8×8` blocks in 4:2:0 = `12` blocks = `768` `int16` coefficients = `1536 B`) is partitioned into **`24` groups of `8×4` (`32` coefficients each)** across three priority layers:
