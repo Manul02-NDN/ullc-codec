@@ -39,23 +39,29 @@ struct ImuGyroSample {
 };
 
 struct OisShiftSample {
-    int64_t ts_ns = 0;
-    float   x_shift = 0.0f;
-    float   y_shift = 0.0f;
+    int64_t ts_ns       = 0;
+    float   x_shift     = 0.0f; // Output-frame pixel shift (scaled by crop factor s)
+    float   y_shift     = 0.0f; // Output-frame pixel shift (scaled by crop factor s)
+    float   raw_x_shift = 0.0f; // Unscaled sensor active-array shift
+    float   raw_y_shift = 0.0f; // Unscaled sensor active-array shift
 };
 
 struct CaptureSessionInfo {
     std::string device_model;
     std::string os_version;
-    std::string scene_tag;               // e.g. "static_tripod", "pan_120dps", "event_cut"
+    std::string scene_tag;               // e.g. "static_tripod", "pan_roll_imu"
+    std::string physical_camera_id;      // Active physical sensor ID inside logical multi-camera
     std::string color_range = "FULL";    // "FULL" (420f / COLOR_RANGE_FULL)
     std::string pixel_format = "NV12";   // "NV12" or "I420"
-    std::string ts_clock_source;         // "BOOTTIME", "HOST_TIME_CLOCK", "MONOTONIC", etc.
+    std::string ts_clock_source;         // "BOOTTIME_REALTIME", "HOST_TIME_CLOCK", etc.
     int64_t     boottime_minus_mono_ns = 0;
     int         width       = 1920;
     int         height      = 1080;
     int         fps         = 60;
     int         imu_hz      = 0;
+    double      imu_measured_hz = 0.0;
+    double      mean_luma_y     = 0.0;
+    float       crop_scale_s    = 1.0f;
     bool        eis_enabled = false;
     bool        ois_enabled = false;
     bool        ae_locked   = true;
@@ -108,10 +114,12 @@ inline bool write_capture_metadata(const CaptureDumpPaths& paths,
     if (!paths.ois_csv_path.empty() && !ois.empty()) {
         FILE* fp = std::fopen(paths.ois_csv_path.c_str(), "w");
         if (!fp) return false;
-        std::fprintf(fp, "ts_ns,x_shift,y_shift\n");
+        std::fprintf(fp, "ts_ns,x_shift,y_shift,raw_x_shift,raw_y_shift\n");
         for (const auto& o : ois) {
-            std::fprintf(fp, "%lld,%.6f,%.6f\n",
-                         static_cast<long long>(o.ts_ns), o.x_shift, o.y_shift);
+            std::fprintf(fp, "%lld,%.6f,%.6f,%.6f,%.6f\n",
+                         static_cast<long long>(o.ts_ns),
+                         o.x_shift, o.y_shift,
+                         o.raw_x_shift, o.raw_y_shift);
         }
         std::fclose(fp);
     }
@@ -124,6 +132,7 @@ inline bool write_capture_metadata(const CaptureDumpPaths& paths,
             "  \"device_model\": \"%s\",\n"
             "  \"os_version\": \"%s\",\n"
             "  \"scene_tag\": \"%s\",\n"
+            "  \"physical_camera_id\": \"%s\",\n"
             "  \"width\": %d,\n"
             "  \"height\": %d,\n"
             "  \"fps\": %d,\n"
@@ -131,6 +140,9 @@ inline bool write_capture_metadata(const CaptureDumpPaths& paths,
             "  \"imu_sample_count\": %zu,\n"
             "  \"ois_sample_count\": %zu,\n"
             "  \"imu_hz\": %d,\n"
+            "  \"imu_measured_hz\": %.2f,\n"
+            "  \"mean_luma_y\": %.2f,\n"
+            "  \"crop_scale_s\": %.6f,\n"
             "  \"color_range\": \"%s\",\n"
             "  \"pixel_format\": \"%s\",\n"
             "  \"ts_clock_source\": \"%s\",\n"
@@ -144,9 +156,13 @@ inline bool write_capture_metadata(const CaptureDumpPaths& paths,
             info.device_model.c_str(),
             info.os_version.c_str(),
             info.scene_tag.c_str(),
+            info.physical_camera_id.c_str(),
             info.width, info.height, info.fps,
             frames.size(), imu.size(), ois.size(),
             info.imu_hz,
+            info.imu_measured_hz,
+            info.mean_luma_y,
+            info.crop_scale_s,
             info.color_range.c_str(),
             info.pixel_format.c_str(),
             info.ts_clock_source.c_str(),
@@ -284,7 +300,7 @@ public:
     void push_ois_sample(const OisShiftSample& sample);
 
     // Dumps .y4m + frames.csv + imu.csv + ois.csv + cam.json after capture stops.
-    bool flush_to_disk(const CaptureDumpPaths& paths, CaptureSessionInfo info);
+    bool flush_to_disk(const CaptureDumpPaths& paths, CaptureSessionInfo& info);
     void release();
 
     int max_frames() const noexcept { return max_frames_; }

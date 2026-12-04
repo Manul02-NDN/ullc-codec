@@ -173,9 +173,15 @@ bool AndroidPrefaultedRawRecorder::start_gyro(int requested_hz) {
         ASensorEventQueue* queue = ASensorManager_createEventQueue(mgr, looper, 1, nullptr, nullptr);
         if (!queue) return;
 
-        const int32_t period_us = std::max<int32_t>(1000000 / requested_hz, ASensor_getMinDelay(gyro));
+        const int32_t min_delay_us = ASensor_getMinDelay(gyro);
+        const int32_t period_us = std::max<int32_t>(1000000 / requested_hz,
+                                                    (min_delay_us > 0) ? min_delay_us : 2000);
         ASensorEventQueue_enableSensor(queue, gyro);
-        ASensorEventQueue_setEventRate(queue, gyro, period_us);
+        const int rc_rate = ASensorEventQueue_setEventRate(queue, gyro, period_us);
+        __android_log_print(ANDROID_LOG_INFO, "UllcLab",
+                            "Gyro sensor='%s' minDelay=%d us requestedPeriod=%d us rc=%d",
+                            ASensor_getName(gyro) ? ASensor_getName(gyro) : "unknown",
+                            min_delay_us, period_us, rc_rate);
 
         ASensorEvent events[64];
         while (gyro_running_.load(std::memory_order_acquire)) {
@@ -221,7 +227,7 @@ void AndroidPrefaultedRawRecorder::push_ois_sample(const OisShiftSample& sample)
     ois_samples_.push_back(sample);
 }
 
-bool AndroidPrefaultedRawRecorder::flush_to_disk(const CaptureDumpPaths& paths, CaptureSessionInfo info) {
+bool AndroidPrefaultedRawRecorder::flush_to_disk(const CaptureDumpPaths& paths, CaptureSessionInfo& info) {
     stop_gyro();
     const int n_frames = frame_count_.load(std::memory_order_acquire);
     if (!mem_ || n_frames <= 0) return false;
@@ -232,6 +238,17 @@ bool AndroidPrefaultedRawRecorder::flush_to_disk(const CaptureDumpPaths& paths, 
 
     const size_t y_sz = static_cast<size_t>(width_) * static_cast<size_t>(height_);
     const size_t frame_sz = y_sz + y_sz / 2;
+
+    // Compute mid-clip mean luma Y to immediately validate scene exposure (target Y_bar in [90, 145])
+    {
+        const int mid_idx = n_frames / 2;
+        const uint8_t* mid_y = mem_ + static_cast<size_t>(mid_idx) * frame_sz;
+        uint64_t sum_y = 0;
+        for (size_t i = 0; i < y_sz; i += 4) {
+            sum_y += mid_y[i];
+        }
+        info.mean_luma_y = static_cast<double>(sum_y) / static_cast<double>((y_sz + 3) / 4);
+    }
 
     std::vector<RawFrameView> views;
     views.reserve(static_cast<size_t>(n_frames));
@@ -253,6 +270,27 @@ bool AndroidPrefaultedRawRecorder::flush_to_disk(const CaptureDumpPaths& paths, 
     }
 
     std::lock_guard<std::mutex> lk(meta_mu_);
+    if (info.fx <= 0.0f && !frame_metas_.empty()) {
+        info.fx = frame_metas_.front().fx;
+        info.fy = frame_metas_.front().fy;
+        info.cx = frame_metas_.front().cx;
+        info.cy = frame_metas_.front().cy;
+    }
+    if (imu_samples_.size() >= 4) {
+        std::vector<int64_t> dts;
+        dts.reserve(imu_samples_.size() - 1);
+        for (size_t i = 1; i < imu_samples_.size(); ++i) {
+            const int64_t dt = imu_samples_[i].ts_ns - imu_samples_[i - 1].ts_ns;
+            if (dt > 0) dts.push_back(dt);
+        }
+        if (!dts.empty()) {
+            std::sort(dts.begin(), dts.end());
+            const int64_t med_dt_ns = dts[dts.size() / 2];
+            if (med_dt_ns > 0) {
+                info.imu_measured_hz = 1e9 / static_cast<double>(med_dt_ns);
+            }
+        }
+    }
     return write_capture_metadata(paths, info, frame_metas_, imu_samples_, ois_samples_);
 }
 
