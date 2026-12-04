@@ -3,34 +3,38 @@
 #extension GL_KHR_shader_subgroup_vote    : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-// ULLC v12.1 (§4.6) — Fused 32x16 Superblock 2D FDCT + 16-Thread 6-Point R(Δ) Probe
-// Compatible across ARM Mali Valhall (subgroupSize = 16), Apple/NVIDIA (32), and Adreno (64/128).
+// ULLC v12.2 (§4.6) — Fused 32x16 Superblock 2D FDCT + 16-Thread 6-Point R(Δ) Probe (Vulkan GLSL)
+// Compatible across ARM Mali Valhall (Mali-G78 / Mali-G715, subgroupSize = 16), Apple/NVIDIA (32), Adreno (64/128).
+// Includes v12.2 MMSE centroid (theta=0.04), DC 0.75*Δ_Y, perceptual chroma {1.35, 1.55, 1.80}*Δ_Y, and 1-bit sb_skip.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer ResidualIn {
-    int in_res_packed[]; // Two int16 OBMC residuals packed per int32
+    int in_res_packed[];
 };
 
 layout(set = 0, binding = 1, std430) writeonly buffer CoeffOut {
-    int out_coeff_packed[]; // 24 x 32 int16 coefficients per superblock written once to DRAM
+    int out_coeff_packed[];
 };
 
 layout(set = 0, binding = 2, std430) buffer ProbeOut {
-    uint global_probe_bits[6]; // Coherent 24-byte frame rate curve R(Δ_probe[0..5]) in whole bits
+    uint global_probe_bits[6];
 };
 
 layout(set = 0, binding = 3, std140) uniform ProbeParams {
-    uvec4 u_dims;             // x = sb_cols, y = sb_rows, z = bit_depth, w = reserved
-    uvec4 u_inv_delta_q16[6]; // Per-layer (L0, L1, L2) 1/Δ in Q16
-    uvec4 u_delta_q4[6];      // Per-layer Δ in Q4
-    uvec4 u_xi_theta_q16;     // x = xi_L0, y = xi_L1, z = xi_L2, w = centroid_theta_q16
-    vec4  u_lambda_fdct[2];   // 6 floats: u_lambda_fdct[p/4][p%4] (includes Parseval G_fdct = 64)
-    uvec4 u_scale_hdr_lut[16];// 64 entries: u_scale_hdr_q8[s] >= 512u (all_zero=0 + scale code)
+    uvec4 u_dims;               // x = sb_cols, y = sb_rows, z = bit_depth, w = reserved
+    uvec4 u_inv_delta_y_q16[6]; // .xyz = Luma L0/L1/L2, .w = DC 0.75*Δ_Y 1/Δ in Q16
+    uvec4 u_delta_y_q4[6];      // .xyz = Luma L0/L1/L2, .w = DC 0.75*Δ_Y Δ in Q4
+    uvec4 u_inv_delta_uv_q16[6];// .xyz = Chroma {1.35, 1.55, 1.80}*Δ_Y 1/Δ in Q16
+    uvec4 u_delta_uv_q4[6];     // .xyz = Chroma {1.35, 1.55, 1.80}*Δ_Y Δ in Q4
+    uvec4 u_xi_theta_q16;       // .xyz = xi {0.26, 0.22, 0.19}, .w = centroid_theta_q16 (2621u == 0.04)
+    vec4  u_lambda_fdct_y[2];   // 6 floats for Luma RDO zeroing
+    vec4  u_lambda_fdct_uv[2];  // 6 floats for Chroma RDO zeroing
+    uvec4 u_scale_hdr_lut[16];  // 64 entries >= 512u
 };
 
-// 24 groups of 8x4 int16 coefficients stored as int in 3 KB shared (zero bank conflict)
-shared int s_coeffs[24][32];
+shared int  s_coeffs[24][32];
 shared uint s_cluster_bits_q8[4][6];
+shared uint s_cluster_nz_mask[4][6];
 
 int quant_deadzone_elem(int c, uint inv_delta_q16, uint xi_q16) {
     if (c == 0) return 0;
@@ -54,56 +58,40 @@ uint select_scale_or_bypass(uint sum_a, uint max_a, uint bit_depth) {
 }
 
 uint codelen_lookup_q8(uint s, uint ctx, uint a) {
-    if (a == 0u) return 192u + (ctx << 4u); // ~0.75..1.0 bit for zero symbol
+    if (a == 0u) return 192u + (ctx << 4u);
     uint mag_bits = uint(max(findMSB(a), 0)) + 1u;
     uint scale_shift = s >> 3u;
     uint body_bits = max(1u, (mag_bits > scale_shift) ? (mag_bits - scale_shift + 1u) : 1u);
-    return (body_bits + 1u) << 8u; // +1 sign bit included for all a > 0
+    return (body_bits + 1u) << 8u;
 }
 
-uint get_scale_hdr_q8(uint s) {
-    return u_scale_hdr_lut[s >> 2u][s & 3u];
-}
-
-float get_lambda_fdct(uint p) {
-    return u_lambda_fdct[p >> 2u][p & 3u];
-}
-
-uint layer_idx_for_group(uint g) {
-    if (g < 3u) return 0u;
-    if (g < 12u) return 1u;
-    return 2u;
-}
+uint get_scale_hdr_q8(uint s) { return u_scale_hdr_lut[s >> 2u][s & 3u]; }
+float get_lambda_y(uint p)    { return u_lambda_fdct_y[p >> 2u][p & 3u]; }
+float get_lambda_uv(uint p)   { return u_lambda_fdct_uv[p >> 2u][p & 3u]; }
 
 void main() {
     uint sb_idx = gl_WorkGroupID.x;
     uint total_sb = u_dims.x * u_dims.y;
     if (sb_idx >= total_sb) return;
 
-    uint tid = gl_LocalInvocationID.x; // 0..63
-
-    // Phase 1: Load/transform 12 blocks (768 coeffs = 12 per thread) into 24 x 32 subband layout
+    uint tid = gl_LocalInvocationID.x;
     uint base_packed = sb_idx * 384u;
     for (uint k = 0u; k < 6u; ++k) {
-        uint idx_packed = tid + k * 64u; // 0..383 (each holds 2 int16 coeffs)
+        uint idx_packed = tid + k * 64u;
         int pair = in_res_packed[base_packed + idx_packed];
         int c_lo = (pair << 16) >> 16;
         int c_hi = pair >> 16;
-
         uint coeff_linear = idx_packed * 2u;
-        uint g0 = coeff_linear >> 5u;
-        uint e0 = coeff_linear & 31u;
-        s_coeffs[g0][e0] = c_lo;
-        s_coeffs[g0][e0 + 1u] = c_hi;
+        s_coeffs[coeff_linear >> 5u][coeff_linear & 31u] = c_lo;
+        s_coeffs[coeff_linear >> 5u][(coeff_linear & 31u) + 1u] = c_hi;
         out_coeff_packed[base_packed + idx_packed] = pair;
     }
     barrier();
 
-    // Phase 2: Barrier-free 16-lane cluster 6-point R(Δ) + RDO group-zeroing probe
     uint hw_lane      = gl_SubgroupInvocationID;
     uint sub_lane     = hw_lane & 15u;
     uint cluster_base = hw_lane & ~15u;
-    uint cluster_id   = (gl_SubgroupID * (gl_SubgroupSize >> 4u)) + (hw_lane >> 4u); // 0..3
+    uint cluster_id   = (gl_SubgroupID * (gl_SubgroupSize >> 4u)) + (hw_lane >> 4u);
 
     uint r         = sub_lane >> 2u;
     uint pc        = sub_lane & 3u;
@@ -111,18 +99,27 @@ void main() {
     uint top_lane  = cluster_base | ((sub_lane - 4u) & 15u);
 
     uint cluster_bits_q8[6] = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
+    uint cluster_nz[6]      = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
 
     for (uint iter = 0u; iter < 6u; ++iter) {
-        uint g   = iter * 4u + cluster_id;
-        uint lay = layer_idx_for_group(g);
+        uint g      = iter * 4u + cluster_id;
+        bool is_uv  = (g >= 16u);
+        uint lay    = is_uv ? ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u))
+                            : ((g < 2u)   ? 0u : ((g < 8u)  ? 1u : 2u));
+        bool is_dc  = (g == 0u && r == 0u);
+        bool can_rdo_zero = is_uv ? (g >= 17u) : (g >= 2u);
+
         int  c0  = s_coeffs[g][2u * sub_lane];
         int  c1  = s_coeffs[g][2u * sub_lane + 1u];
         float e0_zero = float(c0 * c0) + float(c1 * c1);
         uint xi_q16   = u_xi_theta_q16[lay];
 
         for (uint p = 0u; p < 6u; ++p) {
-            int  q0 = quant_deadzone_elem(c0, u_inv_delta_q16[p][lay], xi_q16);
-            int  q1 = quant_deadzone_elem(c1, u_inv_delta_q16[p][lay], xi_q16);
+            uint inv_d = is_uv ? u_inv_delta_uv_q16[p][lay] : (is_dc ? u_inv_delta_y_q16[p].w : u_inv_delta_y_q16[p][lay]);
+            uint dq4   = is_uv ? u_delta_uv_q4[p][lay]      : (is_dc ? u_delta_y_q4[p].w      : u_delta_y_q4[p][lay]);
+
+            int  q0 = quant_deadzone_elem(c0, inv_d, xi_q16);
+            int  q1 = quant_deadzone_elem(c1, inv_d, xi_q16);
             uint a0 = uint(abs(q0));
             uint a1 = uint(abs(q1));
 
@@ -160,8 +157,8 @@ void main() {
                     pair_bits_q8 = codelen_lookup_q8(s, ctx0, a0) + codelen_lookup_q8(s, ctx1, a1);
                 }
 
-                int d0 = c0 - dequant_centroid_elem(q0, u_delta_q4[p][lay], u_xi_theta_q16.w);
-                int d1 = c1 - dequant_centroid_elem(q1, u_delta_q4[p][lay], u_xi_theta_q16.w);
+                int d0 = c0 - dequant_centroid_elem(q0, dq4, u_xi_theta_q16.w);
+                int d1 = c1 - dequant_centroid_elem(q1, dq4, u_xi_theta_q16.w);
                 gain_ssd = e0_zero - (float(d0 * d0) + float(d1 * d1));
             }
 
@@ -172,14 +169,19 @@ void main() {
 
             if (sub_lane == 0u) {
                 uint total_grp_q8 = 256u;
+                bool kept = false;
                 if (sum_a > 0u) {
                     total_grp_q8 = pair_bits_q8 + get_scale_hdr_q8(s);
                     float net_bits = float(total_grp_q8 - 256u) * (1.0 / 256.0);
-                    if (g >= 3u && gain_ssd <= get_lambda_fdct(p) * net_bits) {
+                    float lam = is_uv ? get_lambda_uv(p) : get_lambda_y(p);
+                    if (can_rdo_zero && gain_ssd <= lam * net_bits) {
                         total_grp_q8 = 256u;
+                    } else {
+                        kept = true;
                     }
                 }
                 cluster_bits_q8[p] += total_grp_q8;
+                if (kept) cluster_nz[p] = 1u;
             }
         }
     }
@@ -187,13 +189,18 @@ void main() {
     if (sub_lane == 0u) {
         for (uint p = 0u; p < 6u; ++p) {
             s_cluster_bits_q8[cluster_id][p] = cluster_bits_q8[p];
+            s_cluster_nz_mask[cluster_id][p] = cluster_nz[p];
         }
     }
     barrier();
 
     if (tid < 6u) {
-        uint wg_bits_q8 = s_cluster_bits_q8[0][tid] + s_cluster_bits_q8[1][tid]
-                        + s_cluster_bits_q8[2][tid] + s_cluster_bits_q8[3][tid];
+        uint any_nz = s_cluster_nz_mask[0][tid] | s_cluster_nz_mask[1][tid]
+                    | s_cluster_nz_mask[2][tid] | s_cluster_nz_mask[3][tid];
+        uint wg_bits_q8 = (any_nz == 0u)
+                        ? 256u
+                        : (256u + s_cluster_bits_q8[0][tid] + s_cluster_bits_q8[1][tid]
+                                + s_cluster_bits_q8[2][tid] + s_cluster_bits_q8[3][tid]);
         atomicAdd(global_probe_bits[tid], (wg_bits_q8 + 128u) >> 8u);
     }
 }

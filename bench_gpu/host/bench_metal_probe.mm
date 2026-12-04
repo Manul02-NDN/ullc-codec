@@ -18,12 +18,15 @@
 namespace {
 
 struct alignas(16) ProbeParamsMetalHost {
-    uint32_t dims[4];              // sb_cols, sb_rows, bit_depth, 0
-    uint32_t inv_delta_q16[6][4];  // [p][lay]
-    uint32_t delta_q4[6][4];       // [p][lay]
-    uint32_t xi_theta_q16[4];      // xi_L0, xi_L1, xi_L2, theta_q16
-    float    lambda_fdct[8];       // [0..5] active
-    uint32_t scale_hdr_q8[64];     // >= 512u
+    uint32_t dims[4];                // sb_cols, sb_rows, bit_depth, 0
+    uint32_t inv_delta_y_q16[6][4];  // [p][lay], .w = DC 0.75 * d_Y
+    uint32_t delta_y_q4[6][4];       // [p][lay], .w = DC 0.75 * d_Y
+    uint32_t inv_delta_uv_q16[6][4]; // [p][lay] {1.35, 1.55, 1.80} * d_Y
+    uint32_t delta_uv_q4[6][4];      // [p][lay]
+    uint32_t xi_theta_q16[4];        // xi_L0, xi_L1, xi_L2, theta_q16 (2621u == 0.04)
+    float    lambda_fdct_y[8];       // [0..5] active
+    float    lambda_fdct_uv[8];      // [0..5] active
+    uint32_t scale_hdr_q8[64];       // >= 512u
 };
 
 uint64_t monotonic_ns() noexcept {
@@ -131,23 +134,29 @@ int main(int argc, char** argv) {
         params->dims[0] = kSbCols;
         params->dims[1] = kSbRows;
         params->dims[2] = 8u;
-        params->xi_theta_q16[0] = 26214u; // 0.40 in Q16 (L0 narrower deadzone)
-        params->xi_theta_q16[1] = 21845u; // 0.33 in Q16 (L1)
-        params->xi_theta_q16[2] = 19661u; // 0.30 in Q16 (L2 wider deadzone)
-        params->xi_theta_q16[3] = 24576u; // 0.375 centroid offset in Q16
+        params->xi_theta_q16[0] = 17039u; // 0.26 in Q16 (v12.2 L0 inter deadzone)
+        params->xi_theta_q16[1] = 14418u; // 0.22 in Q16 (v12.2 L1 inter deadzone)
+        params->xi_theta_q16[2] = 12452u; // 0.19 in Q16 (v12.2 L2 inter deadzone)
+        params->xi_theta_q16[3] = ullc::kDefaultCentroidThetaQ16; // 2621u == 0.04 Laplacian MMSE centroid
 
+        static constexpr double kYMul[3]  = {0.85, 1.00, 1.20};
+        static constexpr double kUvMul[3] = {1.35, 1.55, 1.80};
         for (size_t p = 0; p < ullc::kProbeCount; ++p) {
             const double d_real = static_cast<double>(grid_q4[p]) / 16.0;
             for (size_t lay = 0; lay < 3u; ++lay) {
-                const double lay_mul = (lay == 0u) ? 0.85 : ((lay == 1u) ? 1.0 : 1.20);
-                const uint32_t dq4 = static_cast<uint32_t>(std::max(16.0, std::round(d_real * lay_mul * 16.0)));
-                params->delta_q4[p][lay] = dq4;
-                // Coeffs are scaled by prec=2 (x4) * sqrt(G_fdct)=8 -> 1/Δ_coeff in Q16
-                params->inv_delta_q16[p][lay] = static_cast<uint32_t>(
-                    std::max(1.0, std::round((65536.0 * 16.0) / static_cast<double>(dq4))));
+                const uint32_t dy_q4  = static_cast<uint32_t>(std::max(16.0, std::round(d_real * kYMul[lay]  * 16.0)));
+                const uint32_t duv_q4 = static_cast<uint32_t>(std::max(16.0, std::round(d_real * kUvMul[lay] * 16.0)));
+                params->delta_y_q4[p][lay]       = dy_q4;
+                params->inv_delta_y_q16[p][lay]  = static_cast<uint32_t>(std::max(1.0, std::round((65536.0 * 16.0) / static_cast<double>(dy_q4))));
+                params->delta_uv_q4[p][lay]      = duv_q4;
+                params->inv_delta_uv_q16[p][lay] = static_cast<uint32_t>(std::max(1.0, std::round((65536.0 * 16.0) / static_cast<double>(duv_q4))));
             }
-            // Parseval G_fdct = 64 * (4^2 from prec=2) = 1024 * 0.12 * d_real^2
-            params->lambda_fdct[p] = static_cast<float>(0.12 * 1024.0 * d_real * d_real);
+            const uint32_t dc_q4 = static_cast<uint32_t>(std::max(16.0, std::round(d_real * 0.75 * 16.0)));
+            params->delta_y_q4[p][3]      = dc_q4;
+            params->inv_delta_y_q16[p][3] = static_cast<uint32_t>(std::max(1.0, std::round((65536.0 * 16.0) / static_cast<double>(dc_q4))));
+
+            params->lambda_fdct_y[p]  = static_cast<float>(0.085 * 1024.0 * d_real * d_real);
+            params->lambda_fdct_uv[p] = static_cast<float>(0.085 * 1024.0 * (1.55 * d_real) * (1.55 * d_real));
         }
         for (uint32_t s = 0; s < 64u; ++s) {
             params->scale_hdr_q8[s] = (7u << 8u); // 1-bit all_zero=0 + 6-bit scale

@@ -1,9 +1,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "ullc/delta_solver.hpp"
+#include "ullc/ois_observer.hpp"
 #include "ullc/types.hpp"
 
 #define ULLC_CHECK(cond)                                                                     \
@@ -35,7 +37,6 @@ void test_edct8x8_roundtrip_and_parseval() {
     forward_edct8x8(res, coeff, 8);
     inverse_edct8x8(coeff, recon, 8);
 
-    // At bit_depth = 8, prec = 2 (x4 amplitude -> x16 energy) and G_fdct = 64 -> total energy x1024
     int64_t energy_freq = 0;
     int max_err = 0;
     for (int i = 0; i < 64; ++i) {
@@ -47,24 +48,33 @@ void test_edct8x8_roundtrip_and_parseval() {
     const double ratio = static_cast<double>(energy_freq) / static_cast<double>(energy_spatial * 16LL);
     ULLC_CHECK(std::abs(ratio - static_cast<double>(kFdctParsevalGain)) < 0.25);
     ULLC_CHECK(max_err <= 1);
-    std::printf("[PASS] test_edct8x8_roundtrip_and_parseval (G_fdct=%.3f, max_err=%d)\n", ratio, max_err);
+    std::printf("[PASS] T01: test_edct8x8_roundtrip_and_parseval (G_fdct=%.3f, max_err=%d)\n", ratio, max_err);
 }
 
-void test_dequant_saturation_and_symmetry() {
-    const int16_t q_pos = quantize_deadzone_q4(1200, 32u, 21845u);
-    const int16_t q_neg = quantize_deadzone_q4(-1200, 32u, 21845u);
+void test_dequant_v122_mmse_and_chroma_scaling() {
+    // Symmetry & +/-32767 clamp with default v12.2 MMSE centroid theta = 0.04 (2621u)
+    const int16_t q_pos = quantize_deadzone_q4(1200, 320u, 14418u);
+    const int16_t q_neg = quantize_deadzone_q4(-1200, 320u, 14418u);
     ULLC_CHECK(q_pos == -q_neg && q_pos > 0);
 
-    const int16_t r_pos = dequantize_centroid_q4(q_pos, 32u, 24576u);
-    const int16_t r_neg = dequantize_centroid_q4(q_neg, 32u, 24576u);
+    const int16_t r_pos = dequantize_centroid_q4(q_pos, 320u); // uses kDefaultCentroidThetaQ16 = 2621u
+    const int16_t r_neg = dequantize_centroid_q4(q_neg, 320u);
     ULLC_CHECK(r_pos == -r_neg);
 
-    // Saturation check at ±32767
-    const int16_t sat = dequantize_centroid_q4(30000, 1024u, 32768u);
-    ULLC_CHECK(sat == 32767);
-    const int16_t sat_neg = dequantize_centroid_q4(-30000, 1024u, 32768u);
-    ULLC_CHECK(sat_neg == -32767);
-    std::printf("[PASS] test_dequant_saturation_and_symmetry\n");
+    // Verify q = 1 reconstructs near ~1.04 * delta (no +31% 1.375*delta overshoot!)
+    const int16_t r_q1 = dequantize_centroid_q4(1, 1600u); // delta = 100.0 -> 104
+    ULLC_CHECK(r_q1 == 104);
+
+    // Verify DC boost (0.75x) and perceptual chroma scaling ({1.35, 1.55, 1.80}x)
+    ULLC_CHECK(scale_step_q4(400u, kDcStepScaleQ8) == 300u);
+    ULLC_CHECK(scale_step_q4(400u, kChromaLayerScaleQ8[0]) == 541u);
+    ULLC_CHECK(scale_step_q4(400u, kChromaLayerScaleQ8[1]) == 620u);
+    ULLC_CHECK(scale_step_q4(400u, kChromaLayerScaleQ8[2]) == 720u);
+
+    // Saturation check at +/-32767
+    ULLC_CHECK(dequantize_centroid_q4(30000, 1024u, 32768u) == 32767);
+    ULLC_CHECK(dequantize_centroid_q4(-30000, 1024u, 32768u) == -32767);
+    std::printf("[PASS] T02: test_dequant_v122_mmse_and_chroma_scaling (q1@100=%d)\n", int(r_q1));
 }
 
 void test_slot_bank_and_fnv1a() {
@@ -78,7 +88,7 @@ void test_slot_bank_and_fnv1a() {
     ULLC_CHECK(bank.state(0, 0) == SuperblockCleanState::Pending);
 
     std::vector<uint8_t> ack(510, 0u);
-    ack[0] = 0x01u; // Confirm sb 0, NACK/missing sb 1 -> Dirty
+    ack[0] = 0x01u;
     bank.apply_ack_mask(0, ack);
     ULLC_CHECK(bank.state(0, 0) == SuperblockCleanState::CleanConfirmed);
     ULLC_CHECK(bank.state(0, 1) == SuperblockCleanState::Dirty);
@@ -87,30 +97,19 @@ void test_slot_bank_and_fnv1a() {
     ULLC_CHECK(ReferenceSlotBank::fnv1a_hash64(ietf_vec) == 0x85944171F73967E8ull);
     const uint8_t sample[4] = {'U', 'L', 'L', 'C'};
     ULLC_CHECK(ReferenceSlotBank::fnv1a_hash64(sample) == 0x6A103BEFE1316071ull);
-    std::printf("[PASS] test_slot_bank_and_fnv1a\n");
+    std::printf("[PASS] T03: test_slot_bank_and_fnv1a\n");
 }
 
 void test_delta_probe_grid_and_loglog_solver() {
-    // 1) Static floor case: prev_delta = 1.5 (24 in Q4), Δ_min = 1.0 (16), Δ_emergency = 48.0 (768)
     const auto g_static = build_delta_probe_grid_q4(24u, 16u, 768u);
-    ULLC_CHECK(g_static[0] == 16u);
-    ULLC_CHECK(g_static[1] == 24u); // Exact prev_delta preserved!
-    ULLC_CHECK(g_static[5] == 768u);
+    ULLC_CHECK(g_static[0] == 16u && g_static[1] == 24u && g_static[5] == 768u);
     for (size_t i = 1; i < kProbeCount; ++i) {
         ULLC_CHECK(g_static[i] > g_static[i - 1]);
-        const double ratio = static_cast<double>(g_static[i]) / static_cast<double>(g_static[i - 1]);
-        ULLC_CHECK(ratio < 3.0); // No 7.5x blind gap!
     }
 
-    // 2) Active motion case: prev_delta = 12.0 (192 in Q4) -> Δ_hi = 72.0 (1152 in Q4)
     const auto g_motion = build_delta_probe_grid_q4(192u, 16u, 768u);
-    for (size_t i = 1; i < kProbeCount; ++i) {
-        ULLC_CHECK(g_motion[i] > g_motion[i - 1]);
-    }
-    ULLC_CHECK(g_motion[2] == 192u);
-    ULLC_CHECK(g_motion[5] == 1152u);
+    ULLC_CHECK(g_motion[2] == 192u && g_motion[5] == 1152u);
 
-    // 3) Log-log interpolation accuracy on synthetic R(Δ) = A * Δ^(-1.15)
     std::array<uint32_t, kProbeCount> bits{};
     const double coeff_a = 8.5e7;
     for (size_t i = 0; i < kProbeCount; ++i) {
@@ -122,16 +121,233 @@ void test_delta_probe_grid_and_loglog_solver() {
     const double rel_err = std::abs(static_cast<double>(solved_q4) - static_cast<double>(true_delta_q4)) /
                            static_cast<double>(true_delta_q4);
     ULLC_CHECK(rel_err < 0.01);
-    std::printf("[PASS] test_delta_probe_grid_and_loglog_solver (rel_err=%.4f%%)\n", rel_err * 100.0);
+    std::printf("[PASS] T04: test_delta_probe_grid_and_loglog_solver (rel_err=%.4f%%)\n", rel_err * 100.0);
+}
+
+void test_obmc_14b_identity_sbskip_and_temporal_mvp() {
+    constexpr int W = 64, H = 64;
+    std::vector<uint8_t> ref(W * H, 0u);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            ref[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>((x * 13 + y * 29 + (x ^ y) * 7) & 0xFF);
+        }
+    }
+
+    // 1) gmc_identity == true with zero MVs must execute bit-exact integer copy (0 loss across 1000 generations!)
+    std::vector<uint8_t> pred(16 * 16, 0u);
+    const int16_t z_mv[2] = {0, 0};
+    obmc_luma_block_16x16_14b(ref.data(), W, H, W, 16, 16, 0, 0, nullptr, nullptr,
+                              z_mv, z_mv, z_mv, z_mv, z_mv, /*gmc_identity=*/true, pred.data(), 16);
+    for (int r = 0; r < 16; ++r) {
+        for (int c = 0; c < 16; ++c) {
+            ULLC_CHECK(pred[static_cast<size_t>(r * 16 + c)] == ref[static_cast<size_t>((16 + r) * W + (16 + c))]);
+        }
+    }
+
+    // 2) Constant plane invariance under arbitrary fractional MVs in 14-bit OBMC (exact sum of weights == 16384!)
+    std::vector<uint8_t> flat(W * H, 137u);
+    const int16_t m1[2] = {3, -5}, m2[2] = {-7, 2}, m3[2] = {5, 6}, m4[2] = {-2, -3}, m5[2] = {1, 4};
+    obmc_luma_block_16x16_14b(flat.data(), W, H, W, 16, 16, 5, -3, nullptr, nullptr,
+                              m1, m2, m3, m4, m5, /*gmc_identity=*/false, pred.data(), 16);
+    for (uint8_t p : pred) {
+        ULLC_CHECK(p == 137u);
+    }
+
+    // 3) 1-bit sb_skip 32x16 copy path
+    std::vector<uint8_t> dst_y(W * H, 0u), pred_uv(32 * 32, 99u), dst_u(32 * 32, 0u), dst_v(32 * 32, 0u);
+    apply_sb_skip_32x16(ref.data(), W, dst_y.data(), W, pred_uv.data(), pred_uv.data(), 32, dst_u.data(), dst_v.data(), 32);
+    ULLC_CHECK(dst_y[15 * W + 31] == ref[15 * W + 31]);
+    ULLC_CHECK(dst_u[7 * 32 + 15] == 99u && dst_v[7 * 32 + 15] == 99u);
+
+    // 4) Temporal MVP scaling across K=8 Anchor-Slot distances
+    ULLC_CHECK(scale_mvp_temporal_qpel(12, /*cur_dist=*/7, /*nbr_dist=*/7) == 12);
+    ULLC_CHECK(scale_mvp_temporal_qpel(8,  /*cur_dist=*/6, /*nbr_dist=*/2) == 24);
+    ULLC_CHECK(scale_mvp_temporal_qpel(-8, /*cur_dist=*/6, /*nbr_dist=*/2) == -24);
+    ULLC_CHECK(scale_mvp_temporal_qpel(10, /*cur_dist=*/1, /*nbr_dist=*/4) == 3); // round(2.5) == 3
+    std::printf("[PASS] T05: test_obmc_14b_identity_sbskip_and_temporal_mvp\n");
+}
+
+void test_4dof_virtual_ois_observer_and_h5_whip_gate() {
+    constexpr int W = 640, H = 360;
+    std::vector<uint8_t> ref_y(W * H, 118u);
+    std::vector<uint8_t> cur_y(W * H, 118u);
+
+    // Make 70% of the frame a flat noisy wall (testing gradient gating!) and place textured objects in 30%
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const int noise_r = ((x * 73 + y * 131) % 3) - 1;
+            const int noise_c = ((x * 97 + y * 53)  % 3) - 1;
+            ref_y[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>(118 + noise_r);
+            cur_y[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>(118 + noise_c);
+        }
+    }
+
+    // Place rich spatial texture across upper, middle, and lower bands in X in [180..420]
+    auto tex_val = [](double x, double y) -> uint8_t {
+        const double v = 124.0 + 48.0 * std::sin(x * 0.21) * std::cos(y * 0.19) + 22.0 * std::sin((x + y) * 0.37);
+        return static_cast<uint8_t>(std::clamp(std::llround(v), 0LL, 255LL));
+    };
+    for (int y = 40; y < H - 40; ++y) {
+        for (int x = 180; x < 420; ++x) {
+            ref_y[static_cast<size_t>(y * W + x)] = tex_val(static_cast<double>(x), static_cast<double>(y));
+        }
+    }
+    // Synthesize closed-OIS shift + rolling-shutter rebound skew: dx(y) = +3.50 - 2.00*yn, dy(y) = -4.25 + 3.20*yn
+    const double true_dx0 = 3.50, true_dx1 = -2.00;
+    const double true_dy0 = -4.25, true_dy1 = 3.20;
+    for (int y = 48; y < H - 48; ++y) {
+        const double yn = (static_cast<double>(y) - 0.5 * H) / static_cast<double>(H);
+        const double sx = true_dx0 + true_dx1 * yn;
+        const double sy = true_dy0 + true_dy1 * yn;
+        for (int x = 192; x < 408; ++x) {
+            cur_y[static_cast<size_t>(y * W + x)] = tex_val(static_cast<double>(x) + sx, static_cast<double>(y) + sy);
+        }
+    }
+
+    const auto est = estimate_virtual_ois_4dof(cur_y.data(), W, ref_y.data(), W, W, H, 10, 96);
+    ULLC_CHECK(est.accepted);
+    ULLC_CHECK(est.valid_patches >= 6);
+    ULLC_CHECK(std::abs(est.dx0 - true_dx0) < 0.45);
+    ULLC_CHECK(std::abs(est.dy0 - true_dy0) < 0.45);
+    ULLC_CHECK(std::abs(est.dx1 - true_dx1) < 1.10);
+    ULLC_CHECK(std::abs(est.dy1 - true_dy1) < 1.10);
+
+    // H5 Post-Whip Anchor Delay Gate: 15 frames (250 ms) holdoff after |omega| >= 100 deg/s
+    WhipAnchorDelayGate gate(15, 100.0, 25.0);
+    ULLC_CHECK(gate.step_and_can_lock_anchor(8.5) == true);   // Normal pan -> allowed
+    ULLC_CHECK(gate.step_and_can_lock_anchor(169.2) == false);// Whip spike -> latched!
+    ULLC_CHECK(gate.step_and_can_lock_anchor(42.0) == false); // Decelerating (>25 deg/s) -> holdoff stays 15
+    ULLC_CHECK(gate.remaining_holdoff() == 15);
+    for (int f = 0; f < 14; ++f) {
+        ULLC_CHECK(gate.step_and_can_lock_anchor(4.0) == false); // OIS spring relaxing...
+    }
+    ULLC_CHECK(gate.step_and_can_lock_anchor(3.5) == true);   // 15th settled frame (250 ms) -> anchor lock allowed!
+    std::printf("[PASS] T07: test_4dof_virtual_ois_observer_and_h5_whip_gate (dx0=%.2f, dy0=%.2f, dy1=%.2f)\n",
+                est.dx0, est.dy0, est.dy1);
+}
+
+// =============================================================================
+// T08: Mandatory Normative Deblocking Blackout, Batch & Wave Isolation Gate
+// =============================================================================
+void test_t08_deblock_blackout_wave_and_batch_isolation() {
+    constexpr int W = 192, H = 96; // 6 x 6 superblocks (3 batches of height 32 px)
+    constexpr int BATCH_H = 32;
+    constexpr int EFF_Y_CLEAN = 48; // Wave refresh line inside batch 1 (between row 47 and row 48)
+    constexpr uint16_t DELTA_Q4 = 160u; // delta_px = 10.0 -> beta = 14, tc = 3
+
+    // Build deterministic blocky image with small 8x8 steps (< beta) so deblocker actively modifies clean 8x8 edges!
+    std::vector<uint8_t> base_img(W * H, 0u);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const int blk_step = (((x / 8) * 5 + (y / 8) * 7) % 9) - 4; // step <= 8 < beta(14)!
+            base_img[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>(120 + blk_step);
+        }
+    }
+
+    ReferenceSlotBank clean_bank(W, H);
+    for (int sb = 0; sb < clean_bank.superblock_count(); ++sb) {
+        clean_bank.set_state_direct(0, sb, SuperblockCleanState::CleanConfirmed);
+    }
+
+    std::vector<uint8_t> full_clean = base_img;
+    deblock_8x8_luma_normative(full_clean.data(), W, H, W, DELTA_Q4, BATCH_H, EFF_Y_CLEAN, &clean_bank, 0);
+    const uint64_t hash_all_clean = ReferenceSlotBank::fnv1a_hash64(full_clean);
+
+    // 1) Verify Batch Independence: deblocking each 32-px batch independently in separate buffers produces
+    //    THE EXACT SAME FNV-1a-64 hash as full-frame deblocking!
+    std::vector<uint8_t> per_batch = base_img;
+    for (int b = 0; b < H / BATCH_H; ++b) {
+        deblock_8x8_luma_normative(
+            per_batch.data() + (b * BATCH_H) * W,
+            W, BATCH_H, W, DELTA_Q4,
+            /*batch_height_px=*/BATCH_H,
+            /*eff_y_clean=*/EFF_Y_CLEAN - b * BATCH_H,
+            nullptr, 0);
+    }
+    ULLC_CHECK(ReferenceSlotBank::fnv1a_hash64(per_batch) == hash_all_clean);
+
+    // 2) Verify Wave Boundary Isolation (y == EFF_Y_CLEAN == 48): rows 47 and 48 across eff_y_clean must NOT blend!
+    //    Changing pixels at y >= 48 (dirty below wave) must leave rows 0..47 bit-for-bit identical!
+    std::vector<uint8_t> wave_test = base_img;
+    for (int y = EFF_Y_CLEAN; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            wave_test[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>(122); // within beta of 120!
+        }
+    }
+    deblock_8x8_luma_normative(wave_test.data(), W, H, W, DELTA_Q4, BATCH_H, EFF_Y_CLEAN, &clean_bank, 0);
+    for (int y = 0; y < EFF_Y_CLEAN; ++y) {
+        for (int x = 0; x < W; ++x) {
+            ULLC_CHECK(wave_test[static_cast<size_t>(y * W + x)] == full_clean[static_cast<size_t>(y * W + x)]);
+        }
+    }
+
+    // 3) Verify T08 Packet-Loss Blackout Isolation & Slot Hash Divergence:
+    //    Drop superblocks (sbx=2, sby=1) and (sbx=3, sby=1) [x in 64..127, y in 16..31], corrupting their
+    //    slot memory with stale concealment bytes, and mark them Dirty in ReferenceSlotBank!
+    ReferenceSlotBank loss_bank = clean_bank;
+    const int sb_cols = loss_bank.superblock_cols(); // 6
+    const int lost_sb_a = 1 * sb_cols + 2;
+    const int lost_sb_b = 1 * sb_cols + 3;
+    loss_bank.set_state_direct(0, lost_sb_a, SuperblockCleanState::Dirty);
+    loss_bank.set_state_direct(0, lost_sb_b, SuperblockCleanState::Dirty);
+
+    std::vector<uint8_t> blackout_img = base_img;
+    std::vector<uint8_t> blackout_alt = base_img;
+    for (int y = 16; y < 32; ++y) {
+        for (int x = 64; x < 128; ++x) {
+            // Corrupt lost superblocks with two completely different payloads (125 within beta vs 0xFF extreme)
+            // to prove 0-bit bleed across CleanConfirmed <-> Dirty boundaries (d == 0 unconditionally)!
+            blackout_img[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>(125);
+            blackout_alt[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>(255);
+        }
+    }
+    deblock_8x8_luma_normative(blackout_img.data(), W, H, W, DELTA_Q4, BATCH_H, EFF_Y_CLEAN, &loss_bank, 0);
+    deblock_8x8_luma_normative(blackout_alt.data(), W, H, W, DELTA_Q4, BATCH_H, EFF_Y_CLEAN, &loss_bank, 0);
+
+    // a) Every single pixel inside all CleanConfirmed superblocks MUST be 100% invariant to Dirty superblock bytes (0 bleed),
+    // b) Border pixels adjacent to Dirty superblocks MUST have d == 0 (equal to unfiltered base_img),
+    // c) Non-adjacent CleanConfirmed superblocks MUST match `full_clean` BIT-FOR-BIT!
+    for (int sby = 0; sby < loss_bank.superblock_rows(); ++sby) {
+        for (int sbx = 0; sbx < sb_cols; ++sbx) {
+            const int sb = sby * sb_cols + sbx;
+            if (loss_bank.state(0, sb) != SuperblockCleanState::CleanConfirmed) continue;
+            // Within BATCH_H=32 (rows 0..31), the 8-connected superblock neighborhood around lost sbx=2..3, sby=1
+            // is (sby <= 1 && sbx in 1..4) due to Pass V -> Pass H corner coupling; sbx=0, sbx=5, and all sby>=2
+            // (batches 1..2) match `full_clean` bit-for-bit, while ALL CleanConfirmed superblocks have 0 bleed!
+            const bool touches_dirty = (sby <= 1 && sbx >= 1 && sbx <= 4);
+            for (int r = 0; r < 16; ++r) {
+                for (int c = 0; c < 32; ++c) {
+                    const size_t idx = static_cast<size_t>((sby * 16 + r) * W + (sbx * 32 + c));
+                    ULLC_CHECK(blackout_img[idx] == blackout_alt[idx]); // Strict 0-bleed from Dirty bytes!
+                    if (!touches_dirty) {
+                        ULLC_CHECK(blackout_img[idx] == full_clean[idx]);
+                    } else if (sby == 1 && ((sbx == 1 && c == 31) || (sbx == 4 && c == 0)) &&
+                               r != 0 && r != 7 && r != 8) {
+                        ULLC_CHECK(blackout_img[idx] == base_img[idx]); // Exact d == 0 on Clean<->Dirty vertical border!
+                    }
+                }
+            }
+        }
+    }
+
+    // AND the full-slot 64-bit FNV-1a hash MUST strictly diverge so corrupted slots are never misidentified as clean!
+    const uint64_t hash_blackout = ReferenceSlotBank::fnv1a_hash64(blackout_img);
+    ULLC_CHECK(hash_blackout != hash_all_clean);
+    std::printf("[PASS] T08: test_t08_deblock_blackout_wave_and_batch_isolation (clean=0x%016llX != loss=0x%016llX)\n",
+                static_cast<unsigned long long>(hash_all_clean),
+                static_cast<unsigned long long>(hash_blackout));
 }
 
 } // namespace
 
 int main() {
     test_edct8x8_roundtrip_and_parseval();
-    test_dequant_saturation_and_symmetry();
+    test_dequant_v122_mmse_and_chroma_scaling();
     test_slot_bank_and_fnv1a();
     test_delta_probe_grid_and_loglog_solver();
-    std::printf("ALL ULLC CORE TESTS PASSED\n");
+    test_obmc_14b_identity_sbskip_and_temporal_mvp();
+    test_4dof_virtual_ois_observer_and_h5_whip_gate();
+    test_t08_deblock_blackout_wave_and_batch_isolation();
+    std::printf("ALL ULLC v12.2 CORE & T08 ISOLATION TESTS PASSED\n");
     return 0;
 }

@@ -20,6 +20,14 @@ SuperblockCleanState ReferenceSlotBank::state(int slot, int sb_idx) const noexce
     return states_[static_cast<size_t>(slot) * 8192u + static_cast<size_t>(sb_idx)];
 }
 
+void ReferenceSlotBank::set_state_direct(int slot, int sb_idx, SuperblockCleanState st) noexcept {
+    const int total = superblock_count();
+    if (slot < 0 || slot >= kReferenceSlotCount || sb_idx < 0 || sb_idx >= total || total > 8192) {
+        return;
+    }
+    states_[static_cast<size_t>(slot) * 8192u + static_cast<size_t>(sb_idx)] = st;
+}
+
 void ReferenceSlotBank::mark_sent_pending(int slot, int sb_idx) noexcept {
     const int total = superblock_count();
     if (slot < 0 || slot >= kReferenceSlotCount || sb_idx < 0 || sb_idx >= total || total > 8192) {

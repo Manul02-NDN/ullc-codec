@@ -1,26 +1,70 @@
-# ULLC Video Codec & Cross-Layer Wireless Transport — Architecture Specification (`v12.1`)
+# ULLC Video Codec & Cross-Layer Wireless Transport — Architecture Specification (`v12.2`)
 
-> **Status:** `v12.1-spec` (Frozen for Gate M1/M2 Mobile Hardware Verification)  
-> **Target Operating Point:** 1080p60 / 4K60 live multi-camera wireless production over Wi-Fi 5/6/6E (`20–65 Mbit/s`), sub-frame end-to-end codec + transport latency (`< 8–10 ms`), zero I-frame congestion spikes, bit-exact cross-ISA slot reconstruction (`ARM64` $\leftrightarrow$ `x86_64`).
+> **Status:** `v12.2-spec` (Gate M1 Verified on Tensor G3 & Apple A15; Normative Bitstream Frozen for Gate M2)  
+> **Target Operating Point:** 1080p60 / 4K60 live multi-camera wireless production over Wi-Fi 5/6/6E (`20–65 Mbit/s`), sub-frame end-to-end codec + transport latency (`~4.5–5.5 ms` batch TX), zero I-frame congestion spikes, bit-exact cross-ISA slot reconstruction (`ARM64` $\leftrightarrow$ `x86_64`).
 
 ---
 
 ## 1. Design Principles & Architectural Overview
 
 1. **Full-Frame RAM Capture Model + Sub-Frame Batch Streaming:**
-   Mobile ISP pipelines (`Camera2` on Android, `AVCaptureVideoDataOutput` on iOS) deliver completed frames into system memory (`t_in`), whereas hardware H.264/HEVC encoders (`AMediaCodec`, `VideoToolbox`) emit a single callback only after the entire frame finishes ASIC encoding (`t_enc_hw`) and incur a 9–31% BD-rate penalty when sliced at 1080p. ULLC performs a fast full-frame GPU front-end pass (`IMU-GMC + ME + OBMC + 8x8 E-DCT + 6-point exact R(Δ) probe`), solves a single frame-wide step size $\Delta^*$ on CPU in `< 5 µs`, and immediately pipelines per-batch quantization, 4-way SIMD rANS packetization (`B = 8..12` horizontal superblock batches), paced UDP transmission, and desktop GPU reconstruction.
+   Mobile ISP pipelines (`Camera2` on Android, `AVCaptureVideoDataOutput` on iOS) deliver completed frames into system memory (`t_in`), whereas hardware H.264/HEVC encoders (`AMediaCodec`, `VideoToolbox`) emit a single callback only after the entire frame finishes ASIC encoding (`t_enc_hw`). ULLC performs a fast full-frame GPU front-end pass (`IMU-GMC + ME + 14-bit OBMC + 8x8 E-DCT + 6-point exact R(Δ) probe`), solves a single frame-wide step size $\Delta^*$ on CPU in `< 5 µs`, and immediately pipelines per-batch quantization, 4-way SIMD rANS packetization (`B = 8..12` horizontal superblock batches), paced UDP transmission (`~2 ms` spacing), and desktop GPU reconstruction.
 2. **Equal Lagrangian Slope Across Batches (`v12`):**
-   Replacing lagged heuristic batch weights $w_b(t-1)$ with a single frame-wide quantizer scale $\Delta^*$ derived from exact current-frame probe bits enforces equal Pareto slope $\lambda \propto \Delta^2$ across all spatial batches, eliminates 2-frame anti-phase oscillations, and closes event-frame quality drops (`+3.7..4.2 dB` over `x264 VBV1`, `-8.0%` overall BD-rate).
+   Replacing lagged heuristic batch weights $w_b(t-1)$ with a single frame-wide quantizer scale $\Delta^*$ derived from exact current-frame probe bits enforces equal Pareto slope $\lambda \propto \Delta^2$ across all spatial batches, eliminates 2-frame anti-phase oscillations, and closes event-frame quality drops.
 3. **Strict Normative Integer Determinism (§9):**
-   All decoder-normative operations (`edct8x8`, `dequant`, `gmc_warp`, `obmc`, `rans4`, and the 5-slot reference state machine) execute strictly in bounded fixed-point integer arithmetic (`-fno-fast-math -ffp-contract=off`, verified in CI via disassembly gate `scripts/check_no_fp.sh`) so telefon encoder reconstruction and studio PC decoder slots match bit-for-bit (`64-bit FNV-1a` slot hashes). Floating-point arithmetic is permitted exclusively in encoder-only non-normative decisions (`Δ*` probe interpolation and RDO group-zeroing threshold).
+   All decoder-normative operations (`edct8x8`, `dequant`, `interp_obmc`, `deblock8x8`, `rans4`, and the 5-slot reference state machine) execute strictly in bounded fixed-point integer arithmetic (`-fno-fast-math -ffp-contract=off`, verified in CI via disassembly gate `scripts/check_no_fp.sh`) so phone encoder reconstruction and studio PC decoder slots match bit-for-bit (`64-bit FNV-1a` slot hashes). Floating-point arithmetic is permitted exclusively in encoder-only non-normative decisions (`Δ*` probe interpolation, RDO group-zeroing threshold, and the 4-DOF Virtual OIS Observer).
 
 ---
 
-## 4. Pipeline Latency & Frame-Level Rate Control (`v12.1`)
+## 2. Gate M1 Empirical Hardware Baseline (`Tensor G3` vs `Apple A15` vs `ULLC v12.2`)
 
-### §4.1 End-to-End Pipelined Latency with Full-Frame Camera Delivery
+Empirical 1080p60 420f Full-Range capture + 60 fps real-time hardware replay across two opposing mobile SoC architectures established the physical justification for ULLC:
 
-On mobile OSes the camera HAL delivers a full frame into RAM, while VSync presentation on the studio PC waits for reconstruction of the final batch $B-1$. When GPU quantization/compaction of batch $b$ (`t_q[b]`) overlaps via `MTLSharedEvent` / Vulkan timeline semaphore with 4-stream NEON rANS encoding of batch $b-1$ on CPU (`t_ent[b-1]`), total time from phone RAM readiness to reconstructed frame texture in PC GPU memory is:
+| Physical Dimension (`1080p60`) | Samsung MFC (`Pixel 8 Pro` / `Tensor G3`) | Apple AVE (`iPhone 13 mini` / `A15 LLRC`) | Architectural Advantage of `ULLC v12.2` |
+|---|---|---|---|
+| **P-frame latency (P50 / P95)** | `13.3–14.8 ms` / `21.0–25.1 ms` ($\rho \approx 0.81$, intra-frame CBR feedback throttles CTU wavefront by `1.65–2.50×`) | `9.0–9.8 ms` / `10.1–13.4 ms` (`Q = 0`; `17.1 ms` hidden buffer in Standard RT @ 20M) | Sub-frame batch pipeline (`~4.5–5.5 ms` first-batch TX without waiting for full-frame completion) |
+| **Lindley queues & Wi-Fi bursts** | `20–28%` queued frames; double bursts up to **`422.8 KB` in `< 2.5 ms`** (`> 1.35 Gbit/s`) | `0` double bursts, `0` `FrameDropped` even on `169°/s` whip-pan | Smooth `~2 ms` paced batch injection with zero AP buffer overflow |
+| **Keyframe (`IDR`) stall** | Pipeline stall **`28.0–44.5 ms`**, up to `295 KB` | Pipeline stall **`31.7–65.9 ms`** (up to 4 frame periods!) | **Zero IDR frames** (rolling wave refresh + independent 5-slot recovery) |
+| **Bitrate dynamic range** | Scales linearly `20..65 Mbit/s` | Hard ASIC `QP_min` ceiling at **`34.7 Mbit/s` (HEVC)** / **`38.8 Mbit/s` (H.264)** | Scales linearly to `65–80 Mbit/s` studio mezzanine in `ON AIR` tally state |
+| **Closed-Loop Compression (H1)** | Reference baseline (`0.00%` H.264 / `-30.25%` HEVC) | Uncorrupted `LLRC` reference (`SpeedPriority=0`) | **`-5.00%` BD-rate beating hardware H.264 CBR (`-6.49%` VBR, `-6.99%` structural)** on textured 1080p60 (`+28.42%` VBR / `+27.30%` structural vs HEVC) |
+
+---
+
+## 3. Five Frozen `ULLC v12.2` Architectural & Normative Invariants
+
+### §3.1 Matched Laplacian MMSE Dequantizer, DC Boost, & Perceptual Chroma Scaling
+1. **Unbiased MMSE Centroid (`theta_q16 = 2621`, $\theta \approx 0.04$):**
+   Because inter-frame deadzone quantization $q = \lfloor |c|/\Delta + \xi \rfloor$ ($\xi = \{0.26, 0.22, 0.19\}$) shifts the `|q|=1` bin down to $[(1-\xi)\Delta,\, (2-\xi)\Delta)$, reconstruction uses the matched Laplacian conditional centroid $\hat{c} = \operatorname{round}((|q| + \theta)\Delta)$ with `kDefaultCentroidThetaQ16 = 2621` (`0.04`), eliminating `+31%` `q=1` overshoot ringing (`-14.73 pp` closed-loop BD-rate gain).
+2. **Luma DC Boost & Perceptual Chroma Multipliers:**
+   - Luma `(0,0)` DC in `L0`: $\Delta_{\text{DC}} = 0.75\,\Delta_Y$ (`kDcStepScaleQ8 = 192`), preventing flat-wall step banding on low-gradient studio backdrops.
+   - Luma subband layers `{L0, L1, L2}`: $\{0.85,\, 1.00,\, 1.20\}\cdot\Delta_Y$.
+   - Chroma `Cb/Cr` subband layers `{L0, L1, L2}`: $\{1.35,\, 1.55,\, 1.80\}\cdot\Delta_Y$ (`kChromaLayerScaleQ8 = {346, 397, 461}`), reducing chroma bit share to `5.1–7.3%` while keeping `Cb/Cr PSNR` at `45.2–48.3 dB`.
+
+### §3.2 14-Bit `OBMC`, Wiener-Contractive 4-Tap Kernel, `gmc_identity`, & `sb_skip`
+1. **Wiener-Contractive 4-Tap `1/16`-pel Kernel + 14-Bit Accumulation:**
+   Normative motion compensation retains the strictly contractive 4-tap Catmull-Rom `1/16`-pel integer kernel (`[-4, 36, 36, -4]/64` at half-pel, $\max_\omega |G(\omega)| = 1.000$, 2D noise variance transfer $\eta_4 = 0.410$ vs `8-tap HEVC` $\eta_8 = 0.720$ and $|G|_{\max} = 1.016 > 1$, yielding `-12.24%` BD-rate advantage on real camera photon noise at `4×` lower GPU texel bandwidth). All 5 `OBMC` taps retain `Q6` filter precision (`[0..16320]`) and accumulate with `Q8` boundary weights into `Q14`, rounding once via `(acc + 8192) >> 14`.
+2. **Normative `1-bit gmc_identity` & `1-bit sb_skip`:**
+   - When net batch corner displacement $< 0.10\text{ px}$ (verified on post-whip settled frames `k = 325..359` on iPhone 13 mini), `gmc_identity = 1` bypasses sub-pixel filtering for an exact integer pixel copy.
+   - Each `32×16` superblock carries a `1-bit sb_skip` flag (`ZeroMVD == 1` and all `24` `8×4` groups zero), collapsing flat background superblocks to a single bit.
+
+### §3.3 Normative 2-Tap Integer `8×8` In-Loop Deblocking & Three Isolation Rules (`T08`)
+To eliminate `8×8` block-edge pseudo-gradients that trap `1/4-pel` ME into deadzone limit cycles (`-10.94 pp` closed-loop BD-rate gain), ULLC applies a strictly integer 2-tap `8×8` boundary filter (`d = clamp((9(q0 - p0) - 3(q1 - p1) + 8) >> 4, -tc, tc)` with integer-derived `beta = max(4, (delta_q4 * 22 + 128) >> 8)` and `tc = max(1, (delta_q4 * 5 + 128) >> 8)`) governed by **three mandatory isolation rules**:
+1. **Deterministic Pass Order:** Vertical edges (`x = 8, 16, ..., W - 8`) execute **strictly before** horizontal edges (`y = 8, 16, ..., H - 8`).
+2. **Batch Boundary Independence:** Horizontal filtering is **unconditionally disabled** on batch boundaries (`y % batch_height_px == 0`), preserving zero-wait per-batch decoding and display.
+3. **Wave & Packet-Loss Isolation (`T08` Gate):** Filtering is **unconditionally disabled (`d = 0`)** across the wave refresh line `y == eff_y_clean` and across or inside any superblock whose `ReferenceSlotBank` state is not `CleanConfirmed`, preventing error bleed from lost/concealed superblocks while preserving `64-bit FNV-1a` slot-hash divergence under packet loss.
+
+### §3.4 Whole-Frame Anchor-Slot Stepping (`K = 8`) & Temporal `MVP(d)` Scaling
+Every `K = 8` frames, one full reconstructed frame (`Δ_anchor = 0.82 · Δ*`) is frozen in dedicated slot `S_anchor` without partial block overwrites. Intermediate frames `t = t_a + 1 .. t_a + K - 1` evaluate direct single-hop gyro homography $H_s(t_a \to t)$ from `S_anchor` alongside `S_{t-1}` (used for newly uncovered borders and non-rigid motion), scaling spatial neighbor motion vector predictors by integer frame distance `scale_mvp_temporal_qpel(mv, d_cur, d_nbr)`.
+
+### §3.5 Non-Normative Gradient-Gated `4-DOF` Virtual OIS Observer & `H5` Post-Whip Law
+1. **`4-DOF` Rolling-Shutter Virtual OIS Observer (`ois_observer.cpp`):**
+   On closed-OIS platforms (iOS `Sensor-Shift OIS`, physical travel `±35.5 px` = `±127 µm`), the encoder selects the **top-12 highest-gradient `32×32` interior patches** (rejecting flat walls) and fits a Huber-robust linear vertical trend $(\delta x_0 + \delta x_1 \tilde{y}_b,\; \delta y_0 + \delta y_1 \tilde{y}_b)$ folded directly into each batch homography $H_b$ (`0` extra bitstream bits), canceling both anti-phase OIS drift (`+0.20 dB`) and `~3.1 px` intra-frame rolling-shutter rebound skew (`+1.27 dB`).
+2. **`H5` Post-Whip Anchor Delay (`WhipAnchorDelayGate`):**
+   After fast camera whips ($|\boldsymbol{\omega}| \ge 100^\circ/\text{s}$), clean `S_anchor` locking is held off for **`15` frames (`250 ms` @ 60 fps)** after $|\boldsymbol{\omega}| < 25^\circ/\text{s}$ until mechanical `Sensor-Shift OIS` spring relaxation finishes.
+
+---
+
+## 4. Pipeline Latency & Single-Pass 6-Point GPU `R(Δ)` Probe
 
 ```text
 T_ULLC = t_ME + t_FDCT_probe + t_fence + t_q[0]
@@ -28,57 +72,5 @@ T_ULLC = t_ME + t_FDCT_probe + t_fence + t_q[0]
        + t_wire[B−1] + t_dec[B−1]
 ```
 
-On an uncongested Wi-Fi channel ($\hat{C} \gg R$, where transmission and PC decoding of batches `0..B−2` are hidden beneath `1..B−1` encoding and `t_q[b] <= t_ent[b−1]`), the overlapped sum collapses to the total frame rANS time $\sum_{b=0}^{B-1} t_{\text{ent}}[b]$. Under channel contention, network serialization $T_{\text{wire}}$ lower-bounds pacing cadence.
-
-### §4.3 Rolling-Shutter GMC Homography, Normative `gmc_identity`, & 2-DOF Virtual OIS Observer
-
-Each horizontal superblock batch $s$ is warped from its chosen reference slot by an explicit `3×3` fixed-point projective homography $H_s$ carried in the `L0` batch header:
-$$H_s = K(t_{1,s})\, R(t_{0,s} \to t_{1,s})\, K(t_{0,s})^{-1}$$
-1. **Normative `1-bit gmc_identity` Flag (`§5.1` Bitstream Header):**
-   - Each batch/frame `L0` header carries a `1-bit` `gmc_identity` flag. When `gmc_identity == 1`, the decoder bypasses the 4-tap `1/16`-pel interpolation kernel and executes a direct integer pixel copy ($H_s \equiv I$), saving GPU memory bandwidth and preventing multi-generation low-pass blurring of reference slots under sub-`0.15 px` residual jitter on static/OIS-locked shots.
-2. **Encoder-Only OIS Compensation (Non-Normative):**
-   - **Open OIS Telemetry (Android `STATISTICS_OIS_SAMPLES`):** Principal-point offsets $(c_x + s \cdot o_x(t_s),\; c_y + s \cdot o_y(t_s))$ are interpolated directly at strip exposure midpoint $t_s = t_{\text{sensor}} + \frac{1}{2}t_{\text{exp}} + \tau_{\text{rs}}\frac{y_s}{H} + \tau_{\text{hub}}$ (`+0.4..1.0 ms` at `400 Hz` gyro).
-   - **Closed OIS Telemetry (iOS Sensor-Shift OIS — 2-DOF/4-DOF Virtual OIS Observer):** Because hardware OIS cancels `6–12 Hz` hand tremor in anti-phase with the body gyroscope (`6.1×` MSE penalty if raw $H(\text{IMU})$ is applied blindly), the encoder evaluates $H(\text{IMU}+\text{RS})$ on `8–12` sparse `1/4`-pyramid patches before full ME to estimate the `2-DOF` (or top/bottom `4-DOF`) residual principal-point translation $(\hat{\delta x}, \hat{\delta y})$ — preserving exact 3D roll/pan/rolling-shutter from the gyro while canceling orthogonal OIS anti-tremor and post-whip spring relaxation, and setting `gmc_identity = 1` whenever net displacement $< 0.15\text{ px}$.
-
-### §4.5 Superblock `32×16` Hierarchy & Layered `8×4` Subband Groups
-
-Each `32×16` luma superblock (`4×2 = 8` luma `8×8` blocks + `2` Cb `8×8` blocks + `2` Cr `8×8` blocks in 4:2:0 = `12` blocks = `768` `int16` coefficients = `1536 B`) is partitioned into **`24` groups of `8×4` (`32` coefficients each)** across three priority layers:
-- **`L0` (Groups `0..2`):** `2×2` low-frequency DC/near-DC coefficients gathered across all `8` Y and `4` Cb/Cr blocks (protected by highest FEC/retransmission priority; never RDO-zeroed).
-- **`L1` (Groups `3..11`):** mid-frequency structural AC subbands (subject to RDO group zeroing).
-- **`L2` (Groups `12..23`):** high-frequency detail/texture AC subbands (subject to RDO group zeroing and first to shed under thermal or RF body-shadowing pressure).
-
-Each `8×4` group signals a `1-bit` `all_zero` flag; non-zero groups carry a `6-bit` scale index `s` (`0..62` table-driven rANS with local neighbor context `ctx = min(msb(1 + |left| + |top|), 3)`, or `s = 63` fixed-width bitplane bypass `4-bit w + 32*(w+1)` bits).
-
-### §4.6 Single-Pass 6-Point GPU `R(Δ)` Probe
-
-To determine $\Delta^*$ for frame bit budget $F$ with a single DRAM write of the `6.27 MB` `1920×1088` `int16` coefficient buffer, `Δ*` probing is fused directly into the `OBMC + FDCT 8×8` compute shader (`1 workgroup = 64 threads = 1 superblock 32×16 = 4080 workgroups @ 1080p`, `1536 B` shared/threadgroup memory):
-
-1. **Adaptive 6-Point Probe Grid (`Δ_probe[0..5]` on CPU):**
-   ```text
-   Δ_hi = max(round(6.0 · Δ_{t-1}), Δ_emergency)    (default Δ_emergency = 48 for 8-bit)
-   ```
-   - Lower anchors follow `{0.35, 0.65, 1.00} · Δ_{t-1}` clamped to `>= Δ_min`, preserving exact node `Δ_{t-1}` at static floor (`0.65 · Δ_{t-1} <= Δ_min` sets `Δ_0 = Δ_min`, `Δ_1 = max(Δ_min + step_min, Δ_{t-1})`, and stretches remaining upper anchors geometrically to `Δ_hi`) with strict monotonicity `Δ_probe[i] > Δ_probe[i-1]`.
-   - Upper anchors stretch geometrically without blind gaps:
-     `r = (Δ_hi / Δ_2)^(1/3)`, `Δ_3 = Δ_2 · r`, `Δ_4 = Δ_2 · r^2`, `Δ_5 = Δ_hi`.
-
-2. **Barrier-Free 16-Thread Cluster Probe (Phase 2):**
-   - `64` threads split into `4` logical clusters of `16` lanes (`2` horizontally adjacent coefficients per lane, `6` iterations × `4` groups = `24` groups without loop barriers).
-   - Matches native `16`-wide warps on ARM Mali Valhall (`Mali-G78`, `Mali-G715`) and executes safely as independent `16`-lane half/quarter clusters via `subgroupShuffleXor` masks `{8, 4, 2, 1}` and convergent `subgroupAll(sum_a == 0u)` early-out on Apple Silicon (`32`) and Qualcomm Adreno (`64/128`).
-   - RDO group zeroing on `L1/L2` (`g >= 3`) evaluates distortion gain in `float` (`gain_ssd <= u_lambda_fdct[p] * net_bits`, incorporating Parseval factor $G_{\text{fdct}} = 64$ at `prec = 10 - bit_depth`) using a shared shader header across both Phase 2 probe and `quant_compact_batch` (`t_q[b]`).
-
-3. **Overflow-Proof Global Reduction & `< 5 µs` CPU Solve:**
-   - Workgroup `codelen_q8` sums round to whole bits before coherent device `atomicAdd`:
-     `atomicAdd(global_bits[p], (wg_bits_q8[p] + 128u) >> 8u)`
-     raising the `uint32` ceiling from `16.77 Mbit` to `4.29 Gbit/frame` (`< 0.05%` rounding error).
-   - CPU reads `24 bytes` (`6 × uint32`) and solves $\Delta^*$ via piecewise linear interpolation in $(\log \Delta, \log R)$.
-
----
-
-## 5. Reference Slot Bank, Transport & Field Verification Hypotheses
-
-- **5-Slot Reference Bank & Wave Refresh:** Asynchronous `100 B` receiver bitmasks `C(t)` track `CleanConfirmed / Pending / Dirty` superblocks across 5 reference slots; rolling wave intra/clean refresh uses `3-bit wave_id` virtual boundary clamping.
-- **Transport (`LV/ULLC`):** Application-Layer Framing (`<= 1200 B`), `GF(2^8)` sliding RLC FEC (`vtbl` NEON / `pshufb` AVX2), DSCP prioritization (`CS6/EF` for `L0`, `CS4` for `L1`, `CS0` for `L2`), and Tally-aware multi-camera bitrate allocation.
-- **Empirical Gate M1–M5 Hypotheses:**
-  - **H1 (Compression & Photon-Noise Ceiling):** Evaluate both standard BD-rate and sensor noise-floor-adjusted structural distortion $D_{\text{struct}} = \max(\text{MSE}_{\text{raw}} - \sigma_n^2(Y), \epsilon)$ against hardware H.264 and HEVC (`A15`, `Exynos 2100 MFC`, `Tensor G3 BigWave`).
-  - **H2 (IMU Homography & Photometric/Lens Residuals):** Quantify rolling-shutter quaternion homography $H_s$ (100 Hz Hermite spline on iOS vs 500 Hz uncalibrated gyro + OIS shift on Android), lever-arm parallax, focus breathing $\Delta f_t$, and per-batch DC offset $\beta_b$.
-  - **H5 (Zero-Latency IMU Whip-Pan RF Precoding):** Use $|\boldsymbol{\omega}(t)|$ spike detection to preempt Wi-Fi 5/6 GHz operator body-shadowing drops (`10–18 dB`) by suppressing blurred `L2` bursts during fast camera whips and deferring sharp detail refresh until $|\boldsymbol{\omega}| \to 0$.
+- **Fused `32×16` Superblock Probe (`obmc_fdct_probe.{comp,metal}`):** `1 workgroup = 64 threads = 4 clusters × 16 lanes = 4080 workgroups @ 1080p`, evaluating all `24` groups (`16 Y + 8 Cb/Cr`, including `DC 0.75·Δ_Y`, perceptual chroma `{1.35, 1.55, 1.80}·Δ_Y`, `θ = 0.04`, and `1-bit sb_skip`) across `6` probe points in a single register pass with `uint32` `codelen_q8 >> 8` global reduction (`< 5 µs` CPU log-log solve).
+- **Gate M2 Target Hardware:** Apple Silicon (`Metal`) and Samsung `Galaxy S21` (`Exynos 2100` / `ARM Mali-G78` `subgroupSize = 16`, `5LPE` thermal envelope — worst-case GPU/NEON target in the verification fleet).

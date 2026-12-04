@@ -4,6 +4,13 @@
 
 namespace ullc {
 
+uint16_t scale_step_q4(uint16_t base_delta_q4, uint16_t scale_q8) noexcept {
+    const uint32_t scaled = (static_cast<uint32_t>(base_delta_q4) * static_cast<uint32_t>(scale_q8) + 128u) >> 8u;
+    if (scaled < 1u) return 1u;
+    if (scaled > 65535u) return 65535u;
+    return static_cast<uint16_t>(scaled);
+}
+
 int16_t quantize_deadzone_q4(int16_t coeff, uint16_t delta_q4, uint16_t deadzone_xi_q16) noexcept {
     if (coeff == 0 || delta_q4 == 0u) return 0;
     const int32_t sign = (coeff < 0) ? -1 : 1;

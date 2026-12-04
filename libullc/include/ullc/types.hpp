@@ -18,6 +18,14 @@ inline constexpr int kProbeCount         = 6;
 inline constexpr int kReferenceSlotCount = 5;
 inline constexpr int kFdctParsevalGain   = 64; // Unnormalized 2D 8x8 butterfly energy gain
 
+// ULLC v12.2 frozen normative quantization & Anchor-Slot Stepping constants
+inline constexpr uint16_t kDefaultCentroidThetaQ16 = 2621u; // theta = 0.04 in Q16 (matched Laplacian MMSE centroid)
+inline constexpr uint16_t kDcStepScaleQ8           = 192u;  // 0.75 * delta_Y for (0,0) DC coefficient
+inline constexpr std::array<uint16_t, 3> kLumaLayerScaleQ8   = {218u, 256u, 307u}; // {0.85, 1.00, 1.20} in Q8
+inline constexpr std::array<uint16_t, 3> kChromaLayerScaleQ8 = {346u, 397u, 461u}; // {1.35, 1.55, 1.80} in Q8
+inline constexpr int      kAnchorPeriodFrames      = 8;     // Whole-frame Anchor-Slot Stepping period K = 8
+inline constexpr uint16_t kAnchorStepScaleQ8       = 210u;  // 0.82 * delta* on anchor frames
+
 enum class SubbandLayer : uint8_t {
     L0_Base   = 0, // Groups 0..2 (never RDO-zeroed)
     L1_Mid    = 1, // Groups 3..11
@@ -34,9 +42,36 @@ constexpr SubbandLayer group_layer(uint32_t group_idx) noexcept {
 void forward_edct8x8(const int16_t* residual64, int16_t* coeff64, int bit_depth = 8) noexcept;
 void inverse_edct8x8(const int16_t* coeff64, int16_t* recon_residual64, int bit_depth = 8) noexcept;
 
-// Normative integer-only deadzone quantizer & centroid dequantizer (clamped to [-32767, +32767])
+// Normative integer-only step scaler, deadzone quantizer & matched MMSE centroid dequantizer ([-32767, +32767])
+uint16_t scale_step_q4(uint16_t base_delta_q4, uint16_t scale_q8) noexcept;
 int16_t quantize_deadzone_q4(int16_t coeff, uint16_t delta_q4, uint16_t deadzone_xi_q16) noexcept;
-int16_t dequantize_centroid_q4(int16_t q, uint16_t delta_q4, uint16_t centroid_theta_q16 = 0) noexcept;
+int16_t dequantize_centroid_q4(int16_t q, uint16_t delta_q4, uint16_t centroid_theta_q16 = kDefaultCentroidThetaQ16) noexcept;
+
+// Normative 4-tap Wiener-contractive 1/16-pel sampler (Q6 output [0..16320]), 14-bit OBMC, sb_skip, and temporal MVP scaling
+int32_t sample_4tap_catmull_q4_s6(const uint8_t* img, int width, int height, int stride, int x_q4, int y_q4) noexcept;
+
+void obmc_luma_block_16x16_14b(
+    const uint8_t* ref_img, int width, int height, int ref_stride,
+    int x0, int y0,
+    int base_sx_q4, int base_sy_q4, // 1/16-pel GMC base coordinate at (x0, y0) when linear/translational, or 0
+    const int32_t* sx_map_q4,       // optional per-pixel 1/16-pel GMC X map (width * height); nullptr uses (x<<4)+base_sx_q4
+    const int32_t* sy_map_q4,       // optional per-pixel 1/16-pel GMC Y map (width * height); nullptr uses (y<<4)+base_sy_q4
+    const int16_t mv_c_qpel[2],     // center 16x16 MV in 1/4-pel
+    const int16_t mv_l_qpel[2],     // left neighbor MV in 1/4-pel
+    const int16_t mv_r_qpel[2],     // right neighbor MV in 1/4-pel
+    const int16_t mv_t_qpel[2],     // top neighbor MV in 1/4-pel
+    const int16_t mv_b_qpel[2],     // bottom neighbor MV in 1/4-pel
+    bool gmc_identity,              // when true and all 5 MVs == (0,0), executes exact integer pixel copy
+    uint8_t* dst_pred, int dst_stride
+) noexcept;
+
+void apply_sb_skip_32x16(
+    const uint8_t* pred_y, int pred_y_stride, uint8_t* dst_y, int dst_y_stride,
+    const uint8_t* pred_u, const uint8_t* pred_v, int pred_uv_stride,
+    uint8_t* dst_u, uint8_t* dst_v, int dst_uv_stride
+) noexcept;
+
+int16_t scale_mvp_temporal_qpel(int16_t mv_qpel, int cur_dist_frames, int nbr_dist_frames) noexcept;
 
 // Normative 5-slot reference bank & deterministic 64-bit FNV-1a slot hash
 enum class SuperblockCleanState : uint8_t {
@@ -56,6 +91,7 @@ public:
     int superblock_count() const noexcept { return sb_cols_ * sb_rows_; }
 
     SuperblockCleanState state(int slot, int sb_idx) const noexcept;
+    void set_state_direct(int slot, int sb_idx, SuperblockCleanState st) noexcept;
     void mark_sent_pending(int slot, int sb_idx) noexcept;
     void apply_ack_mask(int slot, std::span<const uint8_t> bitmask_le) noexcept;
     void invalidate_slot(int slot) noexcept;
@@ -70,5 +106,21 @@ private:
     int sb_rows_ = 0;
     std::array<SuperblockCleanState, kReferenceSlotCount * 8192> states_{};
 };
+
+// Normative 2-tap integer 8x8 in-loop deblocking with strict isolation invariants (v12.2 §4.7):
+//  1) Strict execution order: Pass V (vertical edges x = 8, 16, ...) -> Pass H (horizontal edges y = 8, 16, ...)
+//  2) Zero horizontal filtering across batch boundaries (y % batch_height_px == 0)
+//  3) Zero filtering (d = 0) across wave boundary y == eff_y_clean and across any superblock != CleanConfirmed (T08)
+void deblock_8x8_luma_normative(
+    uint8_t* img,
+    int width,
+    int height,
+    int stride,
+    uint16_t frame_delta_q4,
+    int batch_height_px,
+    int eff_y_clean = -1,
+    const ReferenceSlotBank* slot_bank = nullptr,
+    int slot_idx = 0
+) noexcept;
 
 } // namespace ullc

@@ -185,9 +185,11 @@ public:
                 CFRelease(dur_num);
             }
             if (@available(iOS 14.0, macOS 11.0, *)) {
+                // Gate M1 empirical rule: keep PrioritizeEncodingSpeedOverQuality OFF on Apple AVE
+                // (enabling it degrades hardware HEVC by -1.09 dB / +48.6% BD-rate with 0.06 ms speed difference!).
                 VTSessionSetProperty(session_,
                                      kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                                     kCFBooleanTrue);
+                                     kCFBooleanFalse);
             }
         }
 
@@ -197,12 +199,13 @@ public:
             CFRelease(br_num);
         }
 
-        // DataRateLimits is incompatible with EnableLowLatencyRateControl (-12900 / ignored) and
-        // is only applied in H1b_LLCBR_Sys under StandardRealTime to bound burstiness.
+        // DataRateLimits is incompatible with EnableLowLatencyRateControl (-12900 / ignored).
+        // When applied in H1b_LLCBR_Sys under StandardRealTime, use 1.50x over 0.50 s to bound IDR bursts
+        // without triggering Apple AVE's -19.6% steady-state AverageBitRate undershoot at 1.15x/0.25 s.
         if (!llrc_requested && cfg_.mode == ReplayMode::H1b_LLCBR_Sys) {
-            const double limit_sec = 0.25;
+            const double limit_sec = 0.50;
             const int64_t limit_bytes = std::max<int64_t>(
-                64 * 1024LL, static_cast<int64_t>(static_cast<double>(bps) * 1.15 * limit_sec / 8.0));
+                96 * 1024LL, static_cast<int64_t>(static_cast<double>(bps) * 1.50 * limit_sec / 8.0));
             CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &limit_bytes);
             CFNumberRef sec_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &limit_sec);
             if (bytes_num && sec_num) {

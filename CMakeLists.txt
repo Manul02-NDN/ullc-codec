@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(ullc-codec
-  VERSION 0.12.1
-  DESCRIPTION "ULLC v12.1 Ultra-Low-Latency Video Codec & Wireless Transport"
+  VERSION 0.12.2
+  DESCRIPTION "ULLC v12.2 Ultra-Low-Latency Video Codec & Wireless Transport"
   LANGUAGES CXX
 )
 
@@ -30,6 +30,8 @@ add_library(ullc_normative STATIC
   libullc/src/normative/edct8x8.cpp
   libullc/src/normative/dequant.cpp
   libullc/src/normative/slot_bank.cpp
+  libullc/src/normative/interp_obmc.cpp
+  libullc/src/normative/deblock8x8.cpp
 )
 
 set_target_properties(ullc_normative PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -52,6 +54,7 @@ endif()
 # ==============================================================================
 add_library(ullc STATIC
   libullc/src/encoder/delta_solver.cpp
+  libullc/src/encoder/ois_observer.cpp
 )
 add_library(ULLC::ullc ALIAS ullc)
 
@@ -130,22 +133,44 @@ if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
 endif()
 
 # ==============================================================================
-# 5. Standalone GPU Superblock 32x16 Microbenchmark (Gate M2)
+# 5. Standalone GPU Superblock 32x16 Microbenchmark (Gate M2: Metal & Vulkan)
 # ==============================================================================
-if(ULLC_BUILD_GPU_BENCH AND APPLE AND NOT IOS)
-  add_executable(ullc_bench_metal_probe
-    bench_gpu/host/bench_metal_probe.mm
-  )
-  target_compile_definitions(ullc_bench_metal_probe PRIVATE
-    ULLC_METAL_SHADER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/bench_gpu/shaders/obmc_fdct_probe.metal"
-  )
-  target_compile_options(ullc_bench_metal_probe PRIVATE -Wall -Wextra -Werror)
-  target_link_libraries(ullc_bench_metal_probe PRIVATE
-    ullc
-    "-framework Metal"
-    "-framework Foundation"
-  )
-  if(ULLC_BUILD_TESTS)
-    add_test(NAME ullc_metal_probe_smoke COMMAND ullc_bench_metal_probe --smoke)
+if(ULLC_BUILD_GPU_BENCH)
+  if(APPLE AND NOT IOS)
+    add_executable(ullc_bench_metal_probe
+      bench_gpu/host/bench_metal_probe.mm
+    )
+    target_compile_definitions(ullc_bench_metal_probe PRIVATE
+      ULLC_METAL_SHADER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/bench_gpu/shaders/obmc_fdct_probe.metal"
+    )
+    target_compile_options(ullc_bench_metal_probe PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(ullc_bench_metal_probe PRIVATE
+      ullc
+      "-framework Metal"
+      "-framework Foundation"
+    )
+    if(ULLC_BUILD_TESTS)
+      add_test(NAME ullc_metal_probe_smoke COMMAND ullc_bench_metal_probe --smoke)
+    endif()
+  endif()
+
+  if(ANDROID)
+    add_executable(ullc_bench_vulkan_probe
+      bench_gpu/host/bench_vulkan_probe.cpp
+    )
+    target_compile_options(ullc_bench_vulkan_probe PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(ullc_bench_vulkan_probe PRIVATE ullc vulkan log)
+  elseif(NOT APPLE)
+    find_package(Vulkan QUIET)
+    if(Vulkan_FOUND)
+      add_executable(ullc_bench_vulkan_probe
+        bench_gpu/host/bench_vulkan_probe.cpp
+      )
+      target_compile_options(ullc_bench_vulkan_probe PRIVATE -Wall -Wextra -Werror)
+      target_link_libraries(ullc_bench_vulkan_probe PRIVATE ullc Vulkan::Vulkan)
+      if(ULLC_BUILD_TESTS)
+        add_test(NAME ullc_vulkan_probe_smoke COMMAND ullc_bench_vulkan_probe --smoke)
+      endif()
+    endif()
   endif()
 endif()
