@@ -1,0 +1,72 @@
+name: ULLC CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: Linux x86_64 (Build + Tests + No-FP Disasm + Vulkan Shader)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain & glslangValidator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build llvm glslang-tools
+
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel "$(nproc)"
+
+      - name: Run Deterministic Unit Tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify Zero Floating-Point Instructions in Normative Objects
+        run: ./scripts/check_no_fp.sh build/CMakeFiles/ullc_normative.dir
+
+      - name: Validate Vulkan GLSL 32x16 Probe Shader (SPIR-V Vulkan 1.1)
+        run: glslangValidator --target-env vulkan1.1 -V bench_gpu/shaders/obmc_fdct_probe.comp -o /tmp/probe.spv
+
+  macos:
+    name: macOS ARM64 (Build + Tests + No-FP Disasm + Metal Shader)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Run Deterministic Unit & Metal Probe Smoke Tests
+        run: ctest --test-dir build --output-on-failure -V
+
+      - name: Verify Zero Floating-Point Instructions in Normative Objects
+        run: ./scripts/check_no_fp.sh build/CMakeFiles/ullc_normative.dir
+
+  windows:
+    name: Windows x64 MSVC (Build + Tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure, Build & Test
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure

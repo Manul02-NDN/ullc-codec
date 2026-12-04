@@ -1,0 +1,151 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(ullc-codec
+  VERSION 0.12.1
+  DESCRIPTION "ULLC v12.1 Ultra-Low-Latency Video Codec & Wireless Transport"
+  LANGUAGES CXX
+)
+
+if(APPLE)
+  enable_language(OBJCXX)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(ULLC_BUILD_TESTS     "Build libullc deterministic unit tests" ON)
+option(ULLC_BUILD_LAB       "Build Gate M1 raw capture & RT-paced HW replay harness" ON)
+option(ULLC_BUILD_GPU_BENCH "Build standalone Metal / Vulkan 32x16 superblock microbenchmark" ${APPLE})
+
+find_package(Threads REQUIRED)
+
+# ==============================================================================
+# 1. Normative Integer-Only Core (ullc_normative)
+#    Strictly deterministic across x86_64 and ARM64; zero floating-point ops!
+#    Verified in CI by scripts/check_no_fp.sh over compiled object files.
+# ==============================================================================
+add_library(ullc_normative STATIC
+  libullc/src/normative/edct8x8.cpp
+  libullc/src/normative/dequant.cpp
+  libullc/src/normative/slot_bank.cpp
+)
+
+set_target_properties(ullc_normative PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(ullc_normative PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libullc/include>
+  $<INSTALL_INTERFACE:include>
+)
+
+if(MSVC)
+  target_compile_options(ullc_normative PRIVATE /W4 /WX /fp:strict /permissive-)
+else()
+  target_compile_options(ullc_normative PRIVATE
+    -Wall -Wextra -Wconversion -Werror
+    -fno-fast-math -ffp-contract=off
+  )
+endif()
+
+# ==============================================================================
+# 2. Full Codec & Rate-Control Library (libullc)
+# ==============================================================================
+add_library(ullc STATIC
+  libullc/src/encoder/delta_solver.cpp
+)
+add_library(ULLC::ullc ALIAS ullc)
+
+set_target_properties(ullc PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(ullc PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libullc/include>
+  $<INSTALL_INTERFACE:include>
+)
+target_link_libraries(ullc PUBLIC ullc_normative Threads::Threads)
+
+if(MSVC)
+  target_compile_options(ullc PRIVATE /W4 /WX /permissive-)
+else()
+  target_compile_options(ullc PRIVATE -Wall -Wextra -Werror)
+endif()
+
+# ==============================================================================
+# 3. Gate M1 Hardware Metrology & Replay Harness (ullc_lab)
+# ==============================================================================
+if(ULLC_BUILD_LAB)
+  set(ULLC_LAB_SOURCES
+    lab/ullc_hw_replay.hpp
+    lab/ullc_capture.hpp
+  )
+  set(ULLC_LAB_LIBS Threads::Threads)
+
+  if(APPLE)
+    list(APPEND ULLC_LAB_SOURCES
+      lab/ullc_hw_replay_apple.hpp
+      lab/ullc_hw_replay_apple.mm
+      lab/ullc_capture_apple.mm
+    )
+    list(APPEND ULLC_LAB_LIBS
+      "-framework VideoToolbox"
+      "-framework CoreMedia"
+      "-framework CoreVideo"
+      "-framework CoreFoundation"
+      "-framework Foundation"
+    )
+  elseif(ANDROID)
+    list(APPEND ULLC_LAB_SOURCES
+      lab/ullc_hw_replay_android.hpp
+      lab/ullc_hw_replay_android.cpp
+      lab/ullc_capture_android.cpp
+    )
+    list(APPEND ULLC_LAB_LIBS log mediandk android)
+  endif()
+
+  add_library(ullc_lab STATIC ${ULLC_LAB_SOURCES})
+  set_target_properties(ullc_lab PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    LINKER_LANGUAGE CXX
+  )
+  target_include_directories(ullc_lab PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  target_link_libraries(ullc_lab PUBLIC ${ULLC_LAB_LIBS})
+endif()
+
+# ==============================================================================
+# 4. Unit & Normative Determinism Tests
+# ==============================================================================
+if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
+  enable_testing()
+
+  add_executable(ullc_tests
+    libullc/tests/test_ullc_core.cpp
+  )
+  target_link_libraries(ullc_tests PRIVATE ullc)
+  if(MSVC)
+    target_compile_options(ullc_tests PRIVATE /W4 /WX)
+  else()
+    target_compile_options(ullc_tests PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME ullc_tests COMMAND ullc_tests)
+endif()
+
+# ==============================================================================
+# 5. Standalone GPU Superblock 32x16 Microbenchmark (Gate M2)
+# ==============================================================================
+if(ULLC_BUILD_GPU_BENCH AND APPLE AND NOT IOS)
+  add_executable(ullc_bench_metal_probe
+    bench_gpu/host/bench_metal_probe.mm
+  )
+  target_compile_definitions(ullc_bench_metal_probe PRIVATE
+    ULLC_METAL_SHADER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/bench_gpu/shaders/obmc_fdct_probe.metal"
+  )
+  target_compile_options(ullc_bench_metal_probe PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(ullc_bench_metal_probe PRIVATE
+    ullc
+    "-framework Metal"
+    "-framework Foundation"
+  )
+  if(ULLC_BUILD_TESTS)
+    add_test(NAME ullc_metal_probe_smoke COMMAND ullc_bench_metal_probe --smoke)
+  endif()
+endif()

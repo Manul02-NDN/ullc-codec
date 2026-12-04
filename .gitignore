@@ -1,0 +1,35 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+dist/
+
+# Compiled artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.spv
+*.air
+*.metallib
+
+# Captures, bitstreams & logs
+*.y4m
+*.nv12
+*.h264
+*.hevc
+*.log
+
+# OS & IDE files
+.DS_Store
+.vscode/
+.idea/
+.vs/
+__pycache__/
+*.pyc
+.venv/
