@@ -8,21 +8,22 @@ Autonomous C++20 library (`libullc`), GPU compute microbenchmarks (`bench_gpu/`,
 ullc-codec/
 ├── CMakeLists.txt                       # Options: ULLC_BUILD_TESTS, ULLC_BUILD_LAB, ULLC_BUILD_GPU_BENCH
 ├── scripts/
-│   ├── check_no_fp.sh                   # CI gate: forbids FP mnemonics in all 7 normative .o files
+│   ├── check_no_fp.sh                   # POSIX CI gate: forbids FP mnemonics in all 7 normative .o files
+│   ├── check_no_fp_win.ps1              # Windows x64 CI gate (`powershell -ExecutionPolicy Bypass -File ...`)
 │   ├── run_vulkan_m2_android.sh         # Cross-compiles & runs ARM64 Vulkan 1.1 Gate M2 probe via ADB
 │   ├── run_rans4_m3_android.sh          # Cross-compiles & runs ARM64 NEON Gate M3 65 Mbps rANS+ALF+EW-RLC via ADB
-│   └── run_burst_probe_m4_android.sh    # Runs Gate M4 live Wi-Fi DSCP/A-MPDU/AWDL Burst Probe (Phone -> PC)
+│   └── run_burst_probe_m4_android.sh    # Runs Gate M4/M5 live Wi-Fi DSCP/A-MPDU/QoS2 Burst Probe (Phone -> PC)
 ├── spec/
-│   └── ULLC_codec_architecture.md       # Normative architecture & Gate M1/M2/M3/M4 specification (v12.2)
+│   └── ULLC_codec_architecture.md       # Normative architecture & Gate M1..M5 specification (v12.2)
 ├── bench_gpu/
-│   ├── shaders/                         # Wave-polymorphic (Mali 16w + Adreno 64w) Pyr4, FineME, ExactOBMC(T17), E-DCT, probe
-│   └── host/                            # Metal/Vulkan Gate M2 & NEON/SSSE3 Gate M3/M4 (SoA rANS4 + O(e) Cauchy EW-RLC)
-├── lab/                                 # Gate M1 capture/replay + Gate M4 ConnectedDscpTransport & OneWayDelayEnvelope (T24)
+│   ├── shaders/                         # Wave-polymorphic SPIR-V, Metal, & D3D11 HLSL CS 5.0 (`hlsl/ullc_recon_cs50.hlsl`)
+│   └── host/                            # Metal/Vulkan Gate M2 & NEON/SSSE3 Gate M3..M5 (`4-Cam L1D` + `O(e)` EW-RLC)
+├── lab/                                 # Gate M1 capture/replay + Gate M4/M5 Win32 IOCP/QoS2/OneWayDelayEnvelope (T24)
 └── libullc/
-    ├── include/ullc/                    # Public C++20 headers (types, rans4, gf256_ew_rlc, udp_transport, tx_pacer, ...)
-    ├── src/normative/                   # Int-only (-fno-fast-math -ffp-contract=off): edct8x8..rans4 + gf256_ew_rlc (7/7)
+    ├── include/ullc/                    # Public C++20 headers (types, rans4, gf256_ew_rlc, udp_transport, shm_coordinator)
+    ├── src/normative/                   # Int-only (-fno-fast-math / /fp:strict): edct8x8..rans4 + gf256_ew_rlc (7/7)
     ├── src/encoder/                     # Dual-probe anti-inflation Δ* solver + 30f hysteresis, 4-DOF OIS & H5 whip gate
-    └── tests/                           # Deterministic normative T01..T24 (ARM64 == x86_64 bit-exact, >192 FEC rollover, OWD)
+    └── tests/                           # Deterministic normative T01..T26 (ARM64 == Win64 MSVC bit-exact, DXGI/TDMA SHM)
 ```
 
 ## Quick Build & Verification

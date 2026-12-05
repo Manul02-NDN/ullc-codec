@@ -1,6 +1,6 @@
 # ULLC Video Codec & Cross-Layer Wireless Transport — Architecture Specification (`v12.2`)
 
-> **Status:** `v12.2` + Gates M1, M2, M3 & Live Over-the-Air Gate M4 Verified (`Tensor G3`, `Apple A15`, `Apple M1 Pro`, `Samsung Galaxy S21 / Exynos 2100`, `Google Pixel 3 / Snapdragon 845`, `x86_64 SSSE3`); Annotated Tag `v12.2-spec` Preserved at Gate M1 Baseline  
+> **Status:** `v12.2` + Gates M1, M2, M3, M4 & Gate M5 Studio Windows x64 Verified (`Tensor G3`, `Apple A15`, `Apple M1 Pro`, `Samsung Galaxy S21 / Exynos 2100`, `Google Pixel 3 / Snapdragon 845`, `AMD Ryzen 7 7700 / Realtek 2.5GbE / MSVC 19.44`); Annotated Tag `v12.2-spec` Preserved at Gate M1 Baseline  
 > **Target Operating Point:** 1080p60 / 4K60 live multi-camera wireless production over Wi-Fi 5/6/6E (`20–75 Mbit/s`), sub-frame end-to-end codec + transport latency (`3.2–4.7 ms` transmitter critical path on `Exynos 2100`; `3.69 ms` P50 / `6.79 ms` P99 live over-the-air frame delivery under 2-camera contention), zero I-frame congestion spikes, bit-exact cross-ISA & cross-GPU slot reconstruction (`ARM64` $\leftrightarrow$ `x86_64`, `Mali-G78` $\leftrightarrow$ `Adreno 630`).
 
 ---
@@ -110,6 +110,8 @@ To prevent `±18%` `30 Hz` $\Delta^*$ pumping when a `1–2` row horizontal forc
 | **`Apple M1 Pro` (`Firestorm`) — Max M3 + Wave** | **`74.25 Mbps`** (`148` pkts, **`1,129 B = 94.1%`**) | `385.5 ->` **`135.5 µs`** | **`1.328 / 1.444 ms`** | **`0.805 / 0.892 ms`** | **`22.7 / 35.4 µs`** |
 | **`Google Pixel 3` (`Snapdragon 845`) — Prod + Wave** | `35.10 Mbps` (`76` pkts, **`1,135 B = 94.6%`**) | `812.0 ->` **`302.6 µs`** | **`3.621 / 3.812 ms`** | **`2.305 / 2.468 ms`** | **`76.4 / 141.2 µs`** |
 | **`Google Pixel 3` (`Snapdragon 845`) — Max M3 + Wave** | **`74.25 Mbps`** (`148` pkts, **`1,129 B = 94.1%`**) | `1,196.4 ->` **`438.5 µs`** | **`5.318 / 5.590 ms`** | **`3.341 / 3.589 ms`** | **`90.3 / 162.8 µs`** |
+| **`AMD Ryzen 7 7700` (`Zen 4`, `32 KB` L1D) — Prod + Wave** | `35.27 Mbps` (`79` pkts, **`1,137 B = 94.8%`**) | `484.4 ->` **`203.5 µs`** | **`1.326 / 1.380 ms`** | **`0.833 / 0.860 ms`** | **`25.0 / 39.1 µs`** (`4-Cam Sim = 2.139 ms`) |
+| **`AMD Ryzen 7 7700` (`Zen 4`, `32 KB` L1D) — Max M3 + Wave** | **`74.55 Mbps`** (`151` pkts, **`1,124 B = 93.6%`**) | `744.3 ->` **`273.7 µs`** | **`2.421 / 2.480 ms`** | **`1.439 / 1.457 ms`** | **`26.4 / 34.6 µs`** (`4-Cam Sim = 3.954 ms`) |
 
 > **Gate M4 UEP Discovery on Real `OBMC` Camera Residuals:** Because `4`-tap Wiener `OBMC` + camera optical MTF + `1.20·Δ*` RDO zeroing concentrate surviving temporal residual energy into low-to-mid radial frequencies (`L0 = 43.8–50.2%`, `L1 = 35.6–42.5%`, `L2 = 13.7–14.2%`), Gate M4 multi-camera Wi-Fi `EDCA` must **not** route all of `L0` (`~45%` of total bitrate) into `AC_VO (CS6)` across 4 cameras; instead, `AC_VO (CS6)` + strong RLC FEC should protect strictly `Headers + MVs + Group 0 DC` (`~15%` of bits), while `AC_VI (CS4)` carries `g1..g7` and `AC_BE (CS0)` carries `L2` (`0%` FEC).
 
@@ -160,3 +162,23 @@ To prevent `±18%` `30 Hz` $\Delta^*$ pumping when a `1–2` row horizontal forc
 | **`Google Pixel 3` (`Wi-Fi 5 802.11ac`) — `35 Mbps` Single Cam** | **`0.00%` (`8,190/8,190`)** | **`0.85 / 2.32 / 4.23 ms`** | **`3.62 / 4.30 / 7.34 ms`** (`Max = 7.74 ms`) | `6.82 / 24.46 ms` | `7.11 / 24.70 ms` |
 | **2-Cam Contention (`70 Mbps`): `S21` (`Wi-Fi 6` Stream)** | **`0.00%` (`8,190/8,190`)** | **`1.92 / 4.18 / 5.79 ms`** | **`3.69 / 5.82 / 6.79 ms`** (`Max = 7.58 ms`) | `44.15 / 55.50 ms` | `8.44 / 15.03 ms` |
 | **2-Cam Contention (`70 Mbps`): `Pixel 3` (`Wi-Fi 5` Stream)** | **`0.00%` (`8,190/8,190`)** | **`0.94 / 3.05 / 6.88 ms`** | **`3.67 / 5.15 / 8.70 ms`** (`Max = 9.12 ms`) | `8.91 / 13.44 ms` | `9.75 / 13.63 ms` |
+
+---
+
+## 7. Gate M5 Windows 11 Studio Receiver (`Winsock2 IOCP`, `QoS2 CS6`, `32 KB L1D`, `DXGI Shared Handle`, & `SHM TDMA`)
+
+1. **Multi-Process Primary/Secondary Coordination (`shm_coordinator.hpp`, `T25` & `T26`):**
+   - **Single-Socket Primary Election (`Local\LanVidUllcOwner_<stream_id>`, `T25`):** Prevents `obs64.exe` and `lanvid-monitor.exe` from doubling camera Wi-Fi airtime or sending conflicting `C(t)` packets. When the Primary exits or crashes abruptly, Windows NT hands `WAIT_ABANDONED` to the Secondary in **`< 1 µs` (`0.000 ms` measured on `Ryzen 7 7700`)** for `< 20 ms` seamless socket takeover.
+   - **Zero-PCIe-Copy Triple-Buffered `DXGI Shared Handle` Ring (`Local\LanVidUllcShm_<stream_id>`, `<= 4 KB`):** Primary runs integer-only **Direct3D 11 HLSL CS 5.0** (`bench_gpu/shaders/hlsl/ullc_recon_cs50.hlsl`) directly on `ID3D11Device` (`gs_device_get_obj()` in OBS; `SDL_PROP_RENDERER_D3D11_DEVICE_POINTER` in `LanVid Monitor`), recording `AdapterLuid` so Secondary binds the matching physical GPU and opens the shared `DXGI_FORMAT_B8G8R8A8_UNORM` texture (`gs_texture_open_shared` / `OpenSharedResource`) with `0` `IDXGIKeyedMutex` stalls and `0` PCIe pixel copies.
+   - **Shared Multi-Process Quasi-TDMA & OBS Tally Registry (`Local\LanVidTdmaTable`, `<= 1 KB`, `T26`):** Aggregates active `stream_id`s and OBS `ProgramOnAir` / `PreviewOffAir` Tally states across independent `.exe` processes (`500 ms` stale-heartbeat eviction), computing orthogonal camera TX phases $\phi_k = \lfloor k \cdot T_{\text{frame}} / N_{\text{active}} \rfloor$.
+2. **Closing All Five Windows x86_64 Kernel & Microarchitectural Traps (`udp_transport.hpp`, `MSVC 19.44`):**
+   - **`Win32UdpIocpRxPool` + `SIO_UDP_CONNRESET` + `QoS2 CS6` on Bound Server Socket:** Disables `SIO_UDP_CONNRESET` on every socket, pre-posts **`64` Overlapped `WSARecvMsg` buffers** reaped in batches of `32` via `GetQueuedCompletionStatusEx` (`IP_RECVTOS = 40` enabled), and attaches **`QoS2` `QOSTrafficTypeControl` (`CS6 / AC_VO`)** directly onto the bound `:listen_port` socket so outbound `C(t)` packets match the smartphone's `connect()` 4-tuple and bypass `tcpip.sys`'s `IP_TOS -> 0` bleaching.
+   - **Sub-Millisecond Scheduling:** Elevates receiver/feedback threads via `MMCSS` (`AvSetMmThreadCharacteristicsW(L"Pro Audio")`, `AVRT_PRIORITY_CRITICAL`) + `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (`~0.5 ms` vs `15.625 ms` default NT tick).
+   - **Real `32 KB` L1D Cache Verification (`AMD Ryzen 7 7700` Zen 4, `MSVC 19.44`):** `T01..T26` match `ARM64` bit-for-bit (`0x803BD29741A2C809`, `0x5D9B160BE6650767`); simultaneous **4-camera `4 × 1080p60` `rans4` decode** on real camera residuals takes **`2.139 ms` (`12.8%` of `16.67 ms`) @ `4 × 35 Mbps`** and **`3.954 ms` (`23.7%` of `16.67 ms`) @ `4 × 75 Mbps`**, with pure Galois `EwRlcDecoder` at **`6.6–18.0 µs/frame`**.
+3. **Live Over-the-Air Smartphones $\to$ Router $\to$ Windows `Realtek Gaming 2.5GbE` Certification (`Interrupt Moderation = Enabled`):**
+
+| Live Windows 11 Studio PC Campaign (`Realtek 2.5GbE`, `WSARecvMsg IOCP(64)`, `QoS2_CS6_Flow = ACTIVE`) | Loss & Inbound `DSCP` | `OneWay QDel` (`P50 / P95 / P99`) | `True FrmDel` (`P50 / P95 / P99`) | Duplex `QoS2 CS6 C(t)` on Phone (`rx_dscp`, `Keep`, `RTT P50`, `SHM phi`) |
+|---|---|---|---|---|
+| **`Galaxy S21` (`Wi-Fi 6`) — `75 Mbps` Single Cam (`P2_SafeAmpdu`)** | **`0.00%` (`17,070/17,070`, `100%` DSCP)** | **`0.89 / 3.01 / 7.49 ms`** | **`6.07 / 8.73 / 11.21 ms`** (`P0` lost `19`-pkt burst!) | **`120/120` `rx_dscp=48` (`100%` CS6), `RTT P50 = 6.11 ms`, `phi = 0 µs`** |
+| **2-Cam (`70 Mbps`, 2 `.exe` Procs): `S21` (`Wi-Fi 6`, `:51221`)** | **`0.00%` (`8,190/8,190`, `100%` DSCP)** | **`1.28 / 3.83 / 7.24 ms`** | **`3.56 / 8.81 / 9.99 ms`** (`Max = 10.00 ms` vs `P0` `15.45 ms`) | **`120/120` `rx_dscp=48` (`100%` CS6), `RTT P50 = 7.54 ms`, `phi = 0 µs`** |
+| **2-Cam (`70 Mbps`, 2 `.exe` Procs): `Pixel 3` (`Wi-Fi 5`, `:51222`)** | **`0.00%` (`8,190/8,190`, `100%` DSCP)** | **`0.97 / 3.42 / 6.64 ms`** | **`4.40 / 8.05 / 10.56 ms`** (`Max = 10.66 ms` vs `P3` `22.23 ms`) | **`120/120` `rx_dscp=48` (`100%` CS6), `RTT P50 = 4.14 ms`, `phi = 8,333 µs`** |
