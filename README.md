@@ -8,19 +8,20 @@ Autonomous C++20 library (`libullc`), GPU compute microbenchmarks (`bench_gpu/`,
 ullc-codec/
 ├── CMakeLists.txt                       # Options: ULLC_BUILD_TESTS, ULLC_BUILD_LAB, ULLC_BUILD_GPU_BENCH
 ├── scripts/
-│   ├── check_no_fp.sh                   # CI gate: forbids FP mnemonics in all normative decoder .o files
-│   └── run_vulkan_m2_android.sh         # Cross-compiles & runs ARM64 Vulkan 1.1 Gate M2 probe via ADB
+│   ├── check_no_fp.sh                   # CI gate: forbids FP mnemonics in all 6 normative .o files
+│   ├── run_vulkan_m2_android.sh         # Cross-compiles & runs ARM64 Vulkan 1.1 Gate M2 probe via ADB
+│   └── run_rans4_m3_android.sh          # Cross-compiles & runs ARM64 NEON Gate M3 65 Mbps rANS+ALF via ADB
 ├── spec/
-│   └── ULLC_codec_architecture.md       # Normative architecture & Gate M1/M2 specification (v12.2)
+│   └── ULLC_codec_architecture.md       # Normative architecture & Gate M1/M2/M3 specification (v12.2)
 ├── bench_gpu/
-│   ├── shaders/                         # 32x16 superblock OBMC + FDCT + 16-lane 6-point R(Δ) probe (GLSL, SPIR-V & Metal)
-│   └── host/                            # Standalone Metal (macOS) & Vulkan 1.1 (Android/Linux) 4080-WG microbenchmarks
+│   ├── shaders/                         # Decoupled 4080-WG E-DCT + 15x68 Latin 6-point R(Δ) probe (GLSL, SPIR-V & Metal)
+│   └── host/                            # Metal/Vulkan Gate M2 & NEON Gate M3 (65 Mbps rANS4 + ALF) benchmarks
 ├── lab/                                 # Gate M1 raw 1080p60 capture + RT-paced ASIC replay harness
 └── libullc/
-    ├── include/ullc/                    # Public C++20 headers (types, delta_solver, ois_observer)
-    ├── src/normative/                   # Int-only (-fno-fast-math -ffp-contract=off): edct8x8, dequant, slot_bank, interp_obmc, deblock8x8
+    ├── include/ullc/                    # Public C++20 headers (types, rans4, delta_solver, ois_observer)
+    ├── src/normative/                   # Int-only (-fno-fast-math -ffp-contract=off): edct8x8, dequant, slot_bank, interp_obmc, deblock8x8, rans4
     ├── src/encoder/                     # CPU <5 us log-log Δ* solver, 4-DOF Virtual OIS Observer & H5 whip gate
-    └── tests/                           # Deterministic normative, OIS observer & T08 blackout isolation tests
+    └── tests/                           # Deterministic normative T01..T11 (OIS, T08/T09 blackout, rANS4+ALF & burst loss)
 ```
 
 ## Quick Build & Verification

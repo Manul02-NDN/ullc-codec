@@ -150,12 +150,19 @@ kernel void obmc_fdct_probe_32x16(
 
     uint stripe_mask = u.dims.w & 0xFFu;
     uint sub_shift   = (u.dims.w >> 8u) & 0xFFu;
+    uint frame_phase = (u.dims.w >> 16u) & 7u;
     if (sub_shift > 0u) {
         uint sbx = wg_id % u.dims.x;
         uint sby = wg_id / u.dims.x;
-        bool keep_probe = (sub_shift == 2u)
-                        ? (((sby & 1u) == 0u) && ((sbx & 1u) == ((sby >> 1u) & 1u)))
-                        : (((sby & 1u) == 0u) && ((sbx & 3u) == (((sby >> 1u) & 1u) * 2u)));
+        uint row_perm = ((sby & 1u) << 1u) ^ ((sby >> 1u) & 1u);
+        bool keep_probe = false;
+        if (sub_shift == 2u) {
+            keep_probe = ((sbx & 3u) == ((row_perm + frame_phase) & 3u));
+        } else {
+            uint rp = sby >> 1u;
+            uint p4 = ((rp * 3u) + frame_phase) & 3u;
+            keep_probe = ((sby & 1u) == 0u) ? ((sbx & 7u) == p4) : ((sbx & 7u) == (4u + p4));
+        }
         if (!keep_probe) return;
     }
 

@@ -6,6 +6,7 @@
 
 #include "ullc/delta_solver.hpp"
 #include "ullc/ois_observer.hpp"
+#include "ullc/rans4.hpp"
 #include "ullc/types.hpp"
 
 #define ULLC_CHECK(cond)                                                                     \
@@ -488,6 +489,146 @@ void test_t09_100frame_feedback_blackout_convergence() {
                 static_cast<unsigned long long>(final_hash));
 }
 
+// =============================================================================
+// T10: Gate M3 Normative 4-Way rANS + Conditional sb_skip + 32B ALF Roundtrip
+// =============================================================================
+void test_t10_rans4_alf_4080sb_roundtrip() {
+    constexpr size_t TOTAL_SB = 4080u; // 1920x1088
+    constexpr size_t BATCHES  = 10u;   // 408 SBs per batch
+    std::vector<QuantizedSuperblock> src_sbs(TOTAL_SB);
+
+    // Populate heterogeneous 1080p frame: 35% sb_skip, 45% textured Inter (ZeroMVD=0 + escapes), 15% ZeroMVD=1+res, 5% Intra/bypass
+    for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
+        QuantizedSuperblock& s = src_sbs[sb];
+        if (sb % 20 == 0) {
+            // Forced-Intra wave superblock including high-energy bypass group (max_a >= 1024)
+            s.is_intra = 1u;
+            for (int i = 0; i < 32; ++i) s.q[i] = static_cast<int16_t>((i & 1) ? 1350 : -1120);
+            for (int g = 1; g < 12; ++g) {
+                for (int i = 0; i < 32; ++i) {
+                    s.q[g * 32 + i] = static_cast<int16_t>(((int(sb * 7 + g * 13 + i * 5) % 85) - 42)); // includes |q| >= 32 escapes!
+                }
+            }
+        } else if (sb % 3 == 0) {
+            // Flat background superblock: ZeroMVD == 1 and all 24 groups == 0 -> conditional sb_skip == 1!
+            s.ref_slot = 0u;
+        } else {
+            s.ref_slot = static_cast<uint8_t>(sb & 1u);
+            if (sb % 2 == 1) {
+                s.mv_diff_qpel[0] = static_cast<int16_t>(int(sb % 11) - 5);
+                s.mv_diff_qpel[1] = static_cast<int16_t>(int((sb / 3) % 9) - 4);
+                s.mv_diff_qpel[2] = static_cast<int16_t>(int((sb / 5) % 7) - 3);
+                s.mv_diff_qpel[3] = 0;
+            }
+            for (int g = 0; g < 18; ++g) {
+                if (((sb + size_t(g)) % 4u) == 0u) continue;
+                for (int i = 0; i < 32; ++i) {
+                    const int v = (int((sb * 31 + size_t(g) * 17 + size_t(i) * 23) % 19)) - 9;
+                    s.q[g * 32 + i] = static_cast<int16_t>((i == 0 && (sb % 7 == 0)) ? 49 : (v / 2));
+                }
+            }
+        }
+    }
+
+    std::vector<AlfPacket> wire_pkts;
+    wire_pkts.reserve(256u);
+    const size_t sb_per_batch = TOTAL_SB / BATCHES;
+    for (size_t b = 0; b < BATCHES; ++b) {
+        const size_t sb0 = b * sb_per_batch;
+        encode_batch_rans4_alf(
+            std::span<const QuantizedSuperblock>(&src_sbs[sb0], sb_per_batch),
+            /*frame_id=*/42u, static_cast<uint8_t>(b), static_cast<uint16_t>(sb0),
+            /*frame_delta_q4=*/84u, /*eff_y_clean=*/544, /*flags=*/1u, /*bit_depth=*/8u,
+            wire_pkts);
+    }
+    ULLC_CHECK(!wire_pkts.empty());
+
+    size_t total_wire_bytes = 0u;
+    for (const AlfPacket& p : wire_pkts) {
+        ULLC_CHECK(p.size >= kAlfHeaderBytes && p.size <= kAlfMaxDatagramBytes);
+        total_wire_bytes += p.size;
+    }
+
+    std::vector<QuantizedSuperblock> dec_sbs(TOTAL_SB);
+    ReferenceSlotBank dec_bank(1920, 1088);
+    dec_bank.invalidate_slot(0);
+
+    for (const AlfPacket& p : wire_pkts) {
+        const bool ok = decode_alf_packet_rans4(
+            std::span<const uint8_t>(p.bytes.data(), p.size),
+            /*bit_depth=*/8u, dec_sbs, &dec_bank, 0);
+        ULLC_CHECK(ok);
+    }
+
+    for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
+        ULLC_CHECK(dec_bank.state(0, static_cast<int>(sb)) == SuperblockCleanState::CleanConfirmed);
+        ULLC_CHECK(std::memcmp(&src_sbs[sb], &dec_sbs[sb], sizeof(QuantizedSuperblock)) == 0);
+    }
+
+    // Verify 1-bit payload corruption is immediately rejected by FNV-1a-32 integrity check
+    AlfPacket corrupted = wire_pkts[wire_pkts.size() / 2u];
+    corrupted.bytes[kAlfHeaderBytes] ^= 0x01u;
+    ULLC_CHECK(!decode_alf_packet_rans4(std::span<const uint8_t>(corrupted.bytes.data(), corrupted.size), 8u, dec_sbs));
+
+    std::printf("[PASS] T10: test_t10_rans4_alf_4080sb_roundtrip (%zu ALF pkts, %.1f KB wire, 0-bit diff across 3,133,440 coeffs)\n",
+                wire_pkts.size(), static_cast<double>(total_wire_bytes) / 1024.0);
+}
+
+// =============================================================================
+// T11: Gate M3 Gilbert-Elliott Wi-Fi Burst Packet-Loss Isolation Simulator
+// =============================================================================
+void test_t11_gilbert_elliott_burst_loss_isolation() {
+    constexpr size_t TOTAL_SB = 4080u;
+    std::vector<QuantizedSuperblock> src_sbs(TOTAL_SB);
+    for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
+        src_sbs[sb].mv_diff_qpel[0] = static_cast<int16_t>((sb % 5) - 2);
+        for (int i = 0; i < 32; ++i) {
+            src_sbs[sb].q[i] = static_cast<int16_t>(((int(sb * 13 + i * 7) % 25) - 12));
+        }
+    }
+
+    std::vector<AlfPacket> pkts;
+    for (size_t b = 0; b < 10u; ++b) {
+        encode_batch_rans4_alf(
+            std::span<const QuantizedSuperblock>(&src_sbs[b * 408u], 408u),
+            101u, static_cast<uint8_t>(b), static_cast<uint16_t>(b * 408u),
+            96u, 1088, 0u, 8u, pkts);
+    }
+
+    // Simulate ~12% bursty Wi-Fi UDP loss (p_gb = 3.5% -> 2294, p_bg = 25% -> 16384 => avg burst ~4 packets)
+    GilbertElliottLossSim ge_sim(2294u, 16384u, 0xCAFEBABE12345678ull);
+    std::vector<QuantizedSuperblock> dec_sbs(TOTAL_SB);
+    ReferenceSlotBank dec_bank(1920, 1088);
+    dec_bank.invalidate_slot(0); // All Dirty until packet arrives
+
+    size_t dropped_pkts = 0u, received_pkts = 0u;
+    for (const AlfPacket& p : pkts) {
+        if (ge_sim.drop_next_packet()) {
+            ++dropped_pkts;
+            continue;
+        }
+        ++received_pkts;
+        ULLC_CHECK(decode_alf_packet_rans4(std::span<const uint8_t>(p.bytes.data(), p.size), 8u, dec_sbs, &dec_bank, 0));
+    }
+    ULLC_CHECK(dropped_pkts > 0u && received_pkts > 0u);
+
+    // Every single CleanConfirmed superblock MUST match encoder `src_sbs` BIT-FOR-BIT (zero cross-packet bleed!),
+    // while every superblock belonging to a dropped packet remains strictly Dirty!
+    size_t clean_sbs = 0u, dirty_sbs = 0u;
+    for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
+        if (dec_bank.state(0, static_cast<int>(sb)) == SuperblockCleanState::CleanConfirmed) {
+            ++clean_sbs;
+            ULLC_CHECK(std::memcmp(&src_sbs[sb], &dec_sbs[sb], sizeof(QuantizedSuperblock)) == 0);
+        } else {
+            ULLC_CHECK(dec_bank.state(0, static_cast<int>(sb)) == SuperblockCleanState::Dirty);
+            ++dirty_sbs;
+        }
+    }
+    ULLC_CHECK(clean_sbs > 0u && dirty_sbs > 0u && (clean_sbs + dirty_sbs) == TOTAL_SB);
+    std::printf("[PASS] T11: test_t11_gilbert_elliott_burst_loss_isolation (dropped %zu/%zu pkts -> %zu Clean bit-exact, %zu Dirty isolated)\n",
+                dropped_pkts, pkts.size(), clean_sbs, dirty_sbs);
+}
+
 } // namespace
 
 int main() {
@@ -499,6 +640,8 @@ int main() {
     test_4dof_virtual_ois_observer_and_h5_whip_gate();
     test_t08_deblock_blackout_wave_and_batch_isolation();
     test_t09_100frame_feedback_blackout_convergence();
-    std::printf("ALL ULLC v12.2 CORE, T08 & T09 ISOLATION TESTS PASSED\n");
+    test_t10_rans4_alf_4080sb_roundtrip();
+    test_t11_gilbert_elliott_burst_loss_isolation();
+    std::printf("ALL ULLC v12.2 CORE & GATE M3 (T01..T11) TESTS PASSED\n");
     return 0;
 }

@@ -32,6 +32,7 @@ add_library(ullc_normative STATIC
   libullc/src/normative/slot_bank.cpp
   libullc/src/normative/interp_obmc.cpp
   libullc/src/normative/deblock8x8.cpp
+  libullc/src/normative/rans4.cpp
 )
 
 set_target_properties(ullc_normative PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -133,9 +134,18 @@ if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
 endif()
 
 # ==============================================================================
-# 5. Standalone GPU Superblock 32x16 Microbenchmark (Gate M2: Metal & Vulkan)
+# 5. Standalone GPU & CPU/NEON Microbenchmarks (Gate M2 & Gate M3)
 # ==============================================================================
 if(ULLC_BUILD_GPU_BENCH)
+  add_executable(ullc_bench_rans4_m3
+    bench_gpu/host/bench_rans4_m3.cpp
+  )
+  target_compile_options(ullc_bench_rans4_m3 PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(ullc_bench_rans4_m3 PRIVATE ullc Threads::Threads)
+  if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
+    add_test(NAME ullc_rans4_m3_smoke COMMAND ullc_bench_rans4_m3 --smoke)
+  endif()
+
   if(APPLE AND NOT IOS)
     add_executable(ullc_bench_metal_probe
       bench_gpu/host/bench_metal_probe.mm

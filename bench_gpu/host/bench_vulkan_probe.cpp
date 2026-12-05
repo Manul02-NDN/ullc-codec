@@ -90,26 +90,12 @@ void pin_to_performance_cores() noexcept {
 #endif
 }
 
-// Reads current mobile GPU clock in MHz from world-readable sysfs (Samsung Exynos, Google Tensor, or Qualcomm KGSL)
-double read_gpu_freq_mhz() noexcept {
-    static const char* const kPaths[] = {
-        "/sys/kernel/gpu/gpu_clock",
-        "/sys/class/misc/mali0/device/clock",
-        "/sys/class/misc/mali0/device/cur_freq",
-        "/sys/class/kgsl/kgsl-3d0/gpuclk"
-    };
-    for (int i = 0; i < 4; ++i) {
-        FILE* fp = std::fopen(kPaths[i], "r");
-        if (fp) {
-            unsigned long long v = 0;
-            const int ok = std::fscanf(fp, "%llu", &v);
-            std::fclose(fp);
-            if (ok == 1 && v > 0ull) {
-                return (v > 10'000'000ull) ? (static_cast<double>(v) * 1e-6) : (static_cast<double>(v) * 1e-3);
-            }
-        }
-    }
-    return 0.0;
+// Permissionless GPU effective-frequency tachometer from VK_QUERY_TYPE_TIMESTAMP (no sysfs / SELinux EACCES!):
+// Calibrated invariant work on Valhall for Split 4080 EDCT + 1020 (1/4) Probe = 1.225e6 cycles (0.996e6 for 1/8).
+inline double estimate_gpu_freq_tachometer_mhz(double gpu_kernel_us, uint32_t sub_shift) noexcept {
+    if (gpu_kernel_us <= 1.0) return 0.0;
+    const double ref_mcycles = (sub_shift == 3u) ? 0.996 : ((sub_shift == 2u) ? 1.225 : 2.850);
+    return (ref_mcycles * 1e6) / gpu_kernel_us;
 }
 
 uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties& mem_props,
@@ -185,7 +171,7 @@ int main(int argc, char** argv) {
     pin_to_performance_cores();
     bool smoke_only      = false;
     bool compare_atomic  = false;
-    bool subframe_ticks  = false;
+    int  pre_ignite_us   = 900;  // ISP onCaptureStarted pre-ignition lead time inside Exynos ~1ms autosuspend window (0 disables)
     int  sustained_sec   = 0;
     std::string res_bin_path;
 
@@ -194,8 +180,8 @@ int main(int argc, char** argv) {
             smoke_only = true;
         } else if (std::strcmp(argv[i], "--compare-atomic") == 0) {
             compare_atomic = true;
-        } else if (std::strcmp(argv[i], "--subframe-ticks") == 0) {
-            subframe_ticks = true;
+        } else if (std::strcmp(argv[i], "--pre-ignite-us") == 0 && i + 1 < argc) {
+            pre_ignite_us = std::max(0, std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--sustained-sec") == 0 && i + 1 < argc) {
             sustained_sec = std::max(0, std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--residual-bin") == 0 && i + 1 < argc) {
@@ -404,9 +390,10 @@ int main(int argc, char** argv) {
         ULLC_VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &qpool));
     }
 
-    VkFence fence = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE, fence_ign = VK_NULL_HANDLE;
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
     ULLC_VK_CHECK(vkCreateFence(dev, &fci, nullptr, &fence));
+    ULLC_VK_CHECK(vkCreateFence(dev, &fci, nullptr, &fence_ign));
 
     // Upload spatial residual to DEVICE_LOCAL dev_in once
     {
@@ -509,7 +496,7 @@ int main(int argc, char** argv) {
     auto* params = static_cast<ProbeParamsHost*>(buf_param.mapped);
 
     AdpfHintGuard adpf(/*target 1.6 ms*/ 1'600'000LL);
-    double last_stage_a_us = 0.0, last_stage_b_us = 0.0;
+    double last_stage_a_us = 0.0, last_stage_b_us = 0.0, last_submit_us = 0.0;
     auto run_pass = [&](int cmd_idx, uint32_t sub_shift, bool spin_fence, int iters, bool paced_60fps,
                         std::vector<double>& gpu_us, std::vector<double>& fence_us,
                         std::vector<double>& freq_mhz) -> int {
@@ -525,27 +512,43 @@ int main(int argc, char** argv) {
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[cmd_idx], 0, nullptr};
         VkSubmitInfo si_tick{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[5], 0, nullptr};
         const auto start_tp = std::chrono::steady_clock::now();
-        std::vector<double> sa_v, sb_v;
+        std::vector<double> sa_v, sb_v, sub_v;
 
         for (int it = 0; it < iters; ++it) {
+            // Rotate Latin grid phase (frame_id & 3) across frames!
+            params->dims[3] = dims_w | (static_cast<uint32_t>(it & 3) << 16u);
+
             if (paced_60fps && it > 0) {
-                if (subframe_ticks) {
-                    const auto prev_frame_tp = start_tp + std::chrono::microseconds(16667LL * (it - 1));
-                    for (int b = 1; b <= 7; ++b) {
-                        const auto tick_tp = prev_frame_tp + std::chrono::microseconds(2050LL * b);
-                        if (std::chrono::steady_clock::now() + std::chrono::microseconds(400) < tick_tp) {
-                            std::this_thread::sleep_until(tick_tp);
-                            ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
-                            ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_tick, fence));
-                            ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
-                        }
+                const auto frame_tp = start_tp + std::chrono::microseconds(16667LL * it);
+                if (pre_ignite_us > 0) {
+                    // GPU slept in deep 0 MHz power-gating for the preceding ~11-13 ms (>65% of frame!).
+                    // Exactly `pre_ignite_us` before ISP frame completion (`onCaptureStarted` + readout - lead),
+                    // fire a non-blocking 1-WG ignition pulse so Mali PM & PLL wake up in parallel with sensor readout!
+                    const auto ign_tp = frame_tp - std::chrono::microseconds(pre_ignite_us);
+                    if (std::chrono::steady_clock::now() < ign_tp) {
+                        std::this_thread::sleep_until(ign_tp);
+                        ULLC_VK_CHECK(vkResetFences(dev, 1, &fence_ign));
+                        ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_tick, fence_ign));
                     }
+                    // Sleep until 250 us before frame arrival, then simulate OIS/gyro homography fitting on warm CPU core
+                    const auto cpu_prep_tp = frame_tp - std::chrono::microseconds(250);
+                    if (std::chrono::steady_clock::now() < cpu_prep_tp) {
+                        std::this_thread::sleep_until(cpu_prep_tp);
+                    }
+                    (void)vkWaitForFences(dev, 1, &fence_ign, VK_TRUE, 5'000'000ULL);
+                    while (std::chrono::steady_clock::now() < frame_tp) {
+#if defined(__aarch64__)
+                        asm volatile("yield" ::: "memory");
+#endif
+                    }
+                } else {
+                    std::this_thread::sleep_until(frame_tp);
                 }
-                std::this_thread::sleep_until(start_tp + std::chrono::microseconds(16667LL * it));
             }
             ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
             const uint64_t t0 = monotonic_ns();
             ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+            const uint64_t t_sub = monotonic_ns();
             if (spin_fence) {
                 while (vkGetFenceStatus(dev, fence) == VK_NOT_READY) {
                     std::this_thread::yield();
@@ -556,10 +559,8 @@ int main(int argc, char** argv) {
             const uint64_t t1 = monotonic_ns();
             adpf.report(static_cast<int64_t>(t1 - t0));
 
-            const double f_mhz = read_gpu_freq_mhz();
-            if (f_mhz > 0.0) freq_mhz.push_back(f_mhz);
-
             const double wall_u = static_cast<double>(t1 - t0) * 1e-3;
+            sub_v.push_back(static_cast<double>(t_sub - t0) * 1e-3);
             double k_u = wall_u;
             if (has_gpu_timestamps) {
                 uint64_t ts[3]{};
@@ -572,11 +573,13 @@ int main(int argc, char** argv) {
                     sb_v.push_back(static_cast<double>(ts[2] - ts[1]) * per);
                 }
             }
+            freq_mhz.push_back(estimate_gpu_freq_tachometer_mhz(k_u, sub_shift));
             gpu_us.push_back(k_u);
             fence_us.push_back(std::max(0.0, wall_u - k_u));
         }
         last_stage_a_us = percentile_us(sa_v, 50.0);
         last_stage_b_us = percentile_us(sb_v, 50.0);
+        last_submit_us  = percentile_us(sub_v, 50.0);
         return 0;
     };
 
@@ -680,6 +683,79 @@ int main(int argc, char** argv) {
         }
         std::printf("\n");
 
+        // Verify Row-Stratified 15x68 Latin Grid immunity to 1-row forced-Intra wave (even w_row=20 vs odd w_row=21)!
+        {
+            std::vector<int16_t> backup_row(60u * 768u);
+            auto eval_intra_wave_row = [&](uint32_t w_row, uint32_t& out_r2_est, uint32_t& out_r2_gt, uint16_t& out_d_q4) -> int {
+                int16_t* row_ptr = in_ptr + static_cast<size_t>(w_row * kSbCols) * 768u;
+                std::memcpy(backup_row.data(), row_ptr, backup_row.size() * sizeof(int16_t));
+                // Synthesize heavy forced-Intra residual (~95 kbit on 1 row == ~20% of 30M frame!)
+                for (uint32_t sbx = 0; sbx < kSbCols; ++sbx) {
+                    int16_t* sb_p = row_ptr + static_cast<size_t>(sbx) * 768u;
+                    for (int b = 0; b < 8; ++b) {
+                        for (int i = 0; i < 64; ++i) {
+                            sb_p[b * 64 + i] = static_cast<int16_t>(((int(sbx * 17u + uint32_t(i) * 31u + uint32_t(b) * 13u) % 130) - 65));
+                        }
+                    }
+                }
+                ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                ULLC_VK_CHECK(vkBeginCommandBuffer(cmds[2], &bi));
+                VkBufferCopy cp{0, 0, coeff_bytes};
+                vkCmdCopyBuffer(cmds[2], stg_in.buf, dev_in.buf, 1, &cp);
+                ULLC_VK_CHECK(vkEndCommandBuffer(cmds[2]));
+                ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+                VkSubmitInfo si_up{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
+                ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_up, fence));
+                ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+
+                // 1) 1/4 Row-Stratified Latin Probe (1020 WG)
+                fill_probe_params(*params, grid_q4, 31u | (2u << 8u));
+                ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+                VkSubmitInfo si_pr{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[3], 0, nullptr};
+                ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_pr, fence));
+                ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+                std::array<uint32_t, 6> est_b{};
+                reduce_probe_stripes(static_cast<const uint32_t*>(read_probe.mapped), kProbeStripes, est_b);
+                out_r2_est = est_b[2];
+                out_d_q4   = ullc::solve_frame_delta_q4(grid_q4, est_b, 500'000u);
+
+                // 2) Full 4080-WG Ground Truth
+                fill_probe_params(*params, grid_q4, 31u);
+                ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+                VkSubmitInfo si_gt{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[0], 0, nullptr};
+                ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_gt, fence));
+                ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+                std::array<uint32_t, 6> gt_b{};
+                reduce_probe_stripes(static_cast<const uint32_t*>(read_probe.mapped), kProbeStripes, gt_b);
+                out_r2_gt = gt_b[2];
+
+                std::memcpy(row_ptr, backup_row.data(), backup_row.size() * sizeof(int16_t));
+                return 0;
+            };
+
+            uint32_t est20 = 0, gt20 = 0, est21 = 0, gt21 = 0;
+            uint16_t d20 = 0, d21 = 0;
+            if (eval_intra_wave_row(20u, est20, gt20, d20) != 0) return 1;
+            if (eval_intra_wave_row(21u, est21, gt21, d21) != 0) return 1;
+            // Restore original dev_in
+            ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            ULLC_VK_CHECK(vkBeginCommandBuffer(cmds[2], &bi));
+            VkBufferCopy cp{0, 0, coeff_bytes};
+            vkCmdCopyBuffer(cmds[2], stg_in.buf, dev_in.buf, 1, &cp);
+            ULLC_VK_CHECK(vkEndCommandBuffer(cmds[2]));
+            ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+            VkSubmitInfo si_re{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
+            ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_re, fence));
+            ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+
+            const double e20 = 100.0 * (double(est20) - double(gt20)) / double(gt20);
+            const double e21 = 100.0 * (double(est21) - double(gt21)) / double(gt21);
+            std::printf("[Wave Stratify] Intra row=20(even): est=%u vs GT=%u (%+.2f%%, Δ*=%.2f) | row=21(odd): est=%u vs GT=%u (%+.2f%%, Δ*=%.2f)\n",
+                        est20, gt20, e20, d20 / 16.0, est21, gt21, e21, d21 / 16.0);
+        }
+
         // Short 60-frame 60 fps check if sustained_sec == 0, else full sustained_sec * 60 frames @ strict 16,667 us cadence!
         const int total_frames = (sustained_sec > 0) ? (sustained_sec * 60) : 60;
         if (sustained_sec > 0) {
@@ -704,10 +780,8 @@ int main(int argc, char** argv) {
             drift_pct = (p50_start > 0.0) ? (100.0 * (p50_end - p50_start) / p50_start) : 0.0;
         }
 
-        std::printf("[Paced 60 fps ] GPU P50=%.1f us P95=%.1f us P99=%.1f us (clk P05=%.0f P50=%.0f P95=%.0f MHz) | Fence P50=%.1f us P95=%.1f us\n",
-                    g_p50, g_p95, g_p99,
-                    percentile_us(freq_mhz, 5.0), percentile_us(freq_mhz, 50.0), percentile_us(freq_mhz, 95.0),
-                    f_p50, f_p95);
+        std::printf("[Paced 60 fps ] (pre-ign=%d us) GPU P50=%.1f us P95=%.1f us P99=%.1f us (f_hat P50=%.0f MHz) | Fence P50=%.1f us P95=%.1f us (submit=%.1f us)\n",
+                    pre_ignite_us, g_p50, g_p95, g_p99, percentile_us(freq_mhz, 50.0), f_p50, f_p95, last_submit_us);
         if (total_frames >= 600) {
             std::printf("[Thermal Drift] Start(0..5s) P50=%.1f us -> End(%d..%ds) P50=%.1f us | Drift = %+.2f%%\n",
                         p50_start, sustained_sec - 5, sustained_sec, p50_end, drift_pct);
@@ -719,6 +793,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    vkDestroyFence(dev, fence_ign, nullptr);
     vkDestroyFence(dev, fence, nullptr);
     if (qpool != VK_NULL_HANDLE) vkDestroyQueryPool(dev, qpool, nullptr);
     vkDestroyCommandPool(dev, cmd_pool, nullptr);

@@ -47,25 +47,29 @@ uint codelen_rans_shared_q8(uint s_bin, uint ctx, uint a) {
 }
 
 void main() {
-    uint wg = gl_WorkGroupID.x; // 0 .. (4080 >> sub_shift) - 1
-    uint sub_shift   = (u_dims.w >> 8u) & 0xFFu;
+    uint wg          = gl_WorkGroupID.x; // 0 .. (4080 >> sub_shift) - 1
     uint stripe_mask = u_dims.w & 0xFFu;
+    uint sub_shift   = (u_dims.w >> 8u) & 0xFFu;
+    uint frame_phase = (u_dims.w >> 16u) & 7u;
 
     uint sb_idx = wg;
     if (sub_shift == 2u) {
-        // 1020 WGs -> 34 even rows x 30 staggered cols
-        uint row_pair = wg / 30u;
-        uint col_half = wg % 30u;
-        uint sby      = row_pair * 2u;
-        uint sbx      = col_half * 2u + (row_pair & 1u);
+        // Row-Stratified 15x68 Latin Grid (1020 WGs):
+        // Samples EXACTLY 15 of 60 superblocks (25.000%) in EVERY SINGLE ROW sby in [0..67]!
+        // Eliminates 30 Hz QP pumping on 1-row/2-row forced-Intra waves and 100 Hz PWM bands.
+        uint sby      = wg / 15u;
+        uint col_cell = wg % 15u;
+        uint row_perm = ((sby & 1u) << 1u) ^ ((sby >> 1u) & 1u); // {0, 2, 1, 3} Latin shift
+        uint sbx      = col_cell * 4u + ((row_perm + frame_phase) & 3u);
         sb_idx        = sby * u_dims.x + sbx;
     } else if (sub_shift == 3u) {
-        // 510 WGs -> 34 even rows x 15 staggered cols
-        uint row_pair = wg / 15u;
-        uint col_qtr  = wg % 15u;
-        uint sby      = row_pair * 2u;
-        uint sbx      = col_qtr * 4u + (row_pair & 1u) * 2u;
-        sb_idx        = sby * u_dims.x + sbx;
+        // Row-Stratified 510-WG Grid (1/8): every row-pair has 8 samples on even row + 7 on odd row (never 0!)
+        uint rp = wg / 15u;
+        uint k  = wg % 15u;
+        uint p4 = ((rp * 3u) + frame_phase) & 3u;
+        uint sby = (k < 8u) ? (rp * 2u) : (rp * 2u + 1u);
+        uint sbx = (k < 8u) ? (k * 8u + p4) : ((k - 8u) * 8u + 4u + p4);
+        sb_idx   = sby * u_dims.x + sbx;
     }
     if (sb_idx >= u_dims.x * u_dims.y) return;
 
