@@ -1523,20 +1523,25 @@ void test_t21_ew_rlc_four_invariants_end_to_end() {
 // T22: ConnectedDscpTransport (`connect()+send()` / `cmsg(IP_TOS)`) & Canonical `ctrl_port`
 // =============================================================================
 void test_t22_connected_dscp_transport_and_ctrl_port() {
-    const int rx_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    ULLC_CHECK(rx_fd >= 0);
+    ensure_winsock_initialized();
+    const NativeSocket rx_fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    ULLC_CHECK(rx_fd != kInvalidNativeSocket);
     sockaddr_in bind_addr{};
     bind_addr.sin_family      = AF_INET;
     bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     bind_addr.sin_port        = 0;
     ULLC_CHECK(::bind(rx_fd, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0);
+#if defined(_WIN32)
+    int alen = sizeof(bind_addr);
+#else
     socklen_t alen = sizeof(bind_addr);
+#endif
     ULLC_CHECK(::getsockname(rx_fd, reinterpret_cast<sockaddr*>(&bind_addr), &alen) == 0);
     const uint16_t rx_port = ntohs(bind_addr.sin_port);
 
     ConnectedDscpTransport tx{};
     ULLC_CHECK(tx.open_connected("127.0.0.1", rx_port));
-    ULLC_CHECK(tx.canonical_ctrl_fd() >= 0 && tx.canonical_ctrl_port() > 0u);
+    ULLC_CHECK(tx.canonical_ctrl_fd() != kInvalidNativeSocket && tx.canonical_ctrl_port() > 0u);
 
     uint8_t msg[64]{};
     msg[0] = 0xABu;
@@ -1544,17 +1549,23 @@ void test_t22_connected_dscp_transport_and_ctrl_port() {
     ULLC_CHECK(tx.send_one(msg, sizeof(msg), 48u) == CapacityPacedTxQueue::SendResult::SentOk);
 
     sockaddr_in from_cs4{}, from_cs6{};
+#if defined(_WIN32)
+    int flen = sizeof(from_cs4);
+#else
     socklen_t flen = sizeof(from_cs4);
+#endif
     uint8_t rbuf[64]{};
-    ULLC_CHECK(::recvfrom(rx_fd, rbuf, sizeof(rbuf), 0, reinterpret_cast<sockaddr*>(&from_cs4), &flen) == 64);
+    ULLC_CHECK(::recvfrom(rx_fd, reinterpret_cast<char*>(rbuf), static_cast<int>(sizeof(rbuf)), 0,
+                          reinterpret_cast<sockaddr*>(&from_cs4), &flen) == 64);
     flen = sizeof(from_cs6);
-    ULLC_CHECK(::recvfrom(rx_fd, rbuf, sizeof(rbuf), 0, reinterpret_cast<sockaddr*>(&from_cs6), &flen) == 64);
-    // CS6 packet MUST originate from `canonical_ctrl_port()` on both Darwin (fd_cs6) and Linux (unified fd)!
+    ULLC_CHECK(::recvfrom(rx_fd, reinterpret_cast<char*>(rbuf), static_cast<int>(sizeof(rbuf)), 0,
+                          reinterpret_cast<sockaddr*>(&from_cs6), &flen) == 64);
+    // CS6 packet MUST originate from `canonical_ctrl_port()` on Darwin/Win32 (fd_cs6) and Linux (unified fd)!
     ULLC_CHECK(ntohs(from_cs6.sin_port) == tx.canonical_ctrl_port());
     if (ConnectedDscpTransport::uses_unified_cmsg_socket()) {
         ULLC_CHECK(ntohs(from_cs4.sin_port) == tx.canonical_ctrl_port()); // 1 single src_port on Linux/Android!
     }
-    ::close(rx_fd);
+    close_native_socket(rx_fd);
     std::printf("[PASS] T22: test_t22_connected_dscp_transport_and_ctrl_port (ctrl_port=%u, unified_cmsg=%d)\n",
                 unsigned(tx.canonical_ctrl_port()), int(ConnectedDscpTransport::uses_unified_cmsg_socket()));
 }
