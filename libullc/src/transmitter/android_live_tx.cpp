@@ -30,6 +30,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -118,7 +119,10 @@ struct VulkanTxPipe {
         if (vkCreateBuffer(dev, &bci, nullptr, &out.buf) != VK_SUCCESS) return false;
         VkMemoryRequirements mr{};
         vkGetBufferMemoryRequirements(dev, out.buf, &mr);
-        const uint32_t mt = find_mem(mp, mr.memoryTypeBits, mflags);
+        uint32_t mt = find_mem(mp, mr.memoryTypeBits, mflags);
+        if (mt == UINT32_MAX && (mflags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u) {
+            mt = find_mem(mp, mr.memoryTypeBits, mflags & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        }
         if (mt == UINT32_MAX) return false;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
         if (vkAllocateMemory(dev, &mai, nullptr, &out.mem) != VK_SUCCESS) return false;
@@ -181,13 +185,15 @@ struct VulkanTxPipe {
         vkGetPhysicalDeviceMemoryProperties(phys, &mp);
         const VkMemoryPropertyFlags host_coh =
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const VkMemoryPropertyFlags host_cached =
+            host_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         const VkDeviceSize coeff_bytes = bench::kTotalCoeffs * sizeof(int16_t);
         const VkDeviceSize probe_bytes = bench::kProbeBufWords * sizeof(uint32_t);
 
-        if (!make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_coh, true, b_res_in) ||
+        if (!make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_cached, true, b_res_in) ||
             !make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, b_coeff) ||
-            !make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_coh, true, b_quant) ||
-            !make_buf(mp, probe_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_coh, true, b_probe) ||
+            !make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_cached, true, b_quant) ||
+            !make_buf(mp, probe_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_cached, true, b_probe) ||
             !make_buf(mp, sizeof(bench::ProbeParamsHost), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_coh, true, b_params)) {
             shutdown();
             return false;
@@ -509,14 +515,16 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 (elapsed_s <= double(impl_->cfg.loss_end_sec));
 
             uint64_t frame_pkts = 0ull, frame_reps = 0ull, frame_inj_drop = 0ull, frame_bytes = 0ull;
+            fec_enc.reset_frame(job.frame_id);
             for (uint8_t b = 0u; b < 8u; ++b) {
                 auto& pkts = job.batch_pkts[b];
+                reps.clear();
                 fec_enc.encode_batch(pkts, job.frame_id, impl_->cfg.stream_id, b, b == 7u, reps);
 
                 for (const auto& p : pkts) {
-                    const uint8_t layer = (p.size >= 15u) ? (p.bytes[14] & 0x03u) : 0u;
-                    const uint8_t dscp  = (layer <= 1u) ? 32u : 0u; // U0/U1 -> CS4 (AC_VI), L2 -> CS0 (AC_BE)
-                    if (in_loss_win && layer <= 1u) {
+                    const SubbandLayer layer = p.layer();
+                    const uint8_t dscp = p.dscp(); // U0/U1 -> CS4 (AC_VI), L2 -> CS0 (AC_BE)
+                    if (in_loss_win && layer != SubbandLayer::L2_Detail) {
                         drop_rng ^= drop_rng << 13u; drop_rng ^= drop_rng >> 17u; drop_rng ^= drop_rng << 5u;
                         if ((drop_rng % 100u) < impl_->cfg.loss_inject_pct) {
                             ++frame_inj_drop;
@@ -625,10 +633,66 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         ReferenceSlotBank slot_bank(W, H);
 
         uint32_t fid = 1u;
-        uint32_t rolling_inter_slot = 1u;
         uint32_t prev_slot = 0u;
         uint16_t cur_delta_q4 = 160u;
         const double target_frame_bytes = (double(impl_->cfg.target_mbps) * 1e6 / 8.0) / 60.0;
+
+        // Persistent 2-worker big-core pool (`cpu5`, `cpu6`) assisting `cpu7` -> 0 pthread_create per frame!
+        struct SlicePool {
+            std::mutex              mu;
+            std::condition_variable cv_go;
+            std::condition_variable cv_done;
+            uint64_t                gen = 0ull;
+            uint32_t                done_cnt = 0u;
+            bool                    quit = false;
+            std::function<void(int)> fn;
+            std::thread             t0, t1;
+
+            SlicePool() {
+                auto worker = [this](int wid, int core) {
+                    pin_thread_to_core(core);
+                    uint64_t my_gen = 0ull;
+                    while (true) {
+                        std::function<void(int)> task;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_go.wait(lk, [&]() { return quit || gen > my_gen; });
+                            if (quit) return;
+                            my_gen = gen;
+                            task = fn;
+                        }
+                        task(wid);
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (++done_cnt == 2u) cv_done.notify_one();
+                        }
+                    }
+                };
+                t0 = std::thread(worker, 0, 5);
+                t1 = std::thread(worker, 1, 6);
+            }
+            void run_3way(const std::function<void(int)>& task) {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    fn = task;
+                    done_cnt = 0u;
+                    ++gen;
+                }
+                cv_go.notify_all();
+                task(2);
+                std::unique_lock<std::mutex> lk(mu);
+                cv_done.wait(lk, [&]() { return done_cnt == 2u; });
+            }
+            ~SlicePool() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    quit = true;
+                }
+                cv_go.notify_all();
+                if (t0.joinable()) t0.join();
+                if (t1.joinable()) t1.join();
+            }
+        } pool;
 
         double sum_gpu_ms = 0.0, sum_rans_ms = 0.0, sum_tot_ms = 0.0;
 
@@ -655,8 +719,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 (void)impl_->whip_gate.step_and_can_lock_anchor(impl_->last_omega_deg_s);
             }
             const bool is_anchor = (fid == 1u); // Only frame 1 initializes S_anchor; zero IDR thereafter!
-            const uint32_t dst_slot = is_anchor ? 0u : rolling_inter_slot;
-            if (!is_anchor) rolling_inter_slot = (rolling_inter_slot % 4u) + 1u;
+            const uint32_t dst_slot = is_anchor ? 0u : (((fid - 1u) % 4u) + 1u);
 
             // Rolling Intra refresh wave (2 SB rows per frame -> full frame refresh every 34 frames = 0.56 s, 0 IDR!)
             const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
@@ -684,7 +747,6 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             const uint8_t* ref_y  = slots_y[prev_slot].data();
                             const uint8_t* ref_cb = slots_cb[prev_slot].data();
                             const uint8_t* ref_cr = slots_cr[prev_slot].data();
-                            // 8 Luma 8x8 blocks (b = 0..7)
                             for (int b = 0; b < 8; ++b) {
                                 const int bx = sbx * 32 + (b & 3) * 8;
                                 const int by = sby * 16 + (b >> 2) * 8;
@@ -699,7 +761,6 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                     }
                                 }
                             }
-                            // 2 Cb + 2 Cr 8x8 blocks (b = 8..11)
                             for (int p = 0; p < 2; ++p) {
                                 const uint8_t* sc = (p == 0) ? cur_cb.data() : cur_cr.data();
                                 const uint8_t* rc = (p == 0) ? ref_cb : ref_cr;
@@ -724,38 +785,40 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             };
 
-            {
-                std::thread w1([&]() { pin_thread_to_core(5); prep_slice(0, 23); });
-                std::thread w2([&]() { pin_thread_to_core(6); prep_slice(23, 46); });
-                prep_slice(46, SB_ROWS);
-                w1.join();
-                w2.join();
-            }
+            pool.run_3way([&](int wid) {
+                const int y0 = (wid == 0) ? 0 : (wid == 1 ? 23 : 46);
+                const int y1 = (wid == 0) ? 23 : (wid == 1 ? 46 : SB_ROWS);
+                prep_slice(y0, y1);
+            });
 
-            // Step B: Vulkan Mali-G78 E-DCT + 6-Point Rate Probe -> Delta* Solver -> QuantBatch
+            // Step B: Vulkan Mali-G78 E-DCT + 6-Point Rate Probe -> NonRef-Aware Delta* Solver -> QuantBatch
             const uint64_t t_gpu0 = mono_ns();
 #if defined(__ANDROID__)
             if (vk.ready) {
                 auto grid = build_delta_probe_grid_q4(cur_delta_q4);
                 auto* params = static_cast<bench::ProbeParamsHost*>(vk.b_params.mapped);
-                bench::fill_probe_params(*params, grid, 31u);
+                const uint32_t probe_w = 31u | (2u << 8u) | ((fid & 3u) << 16u); // 32 stripes + 1/4 Latin sub_shift=2
+                bench::fill_probe_params(*params, grid, probe_w);
                 vk.run_cmd(vk.cmd_ep);
 
-                // Aggregate 32-stripe probe bit-counts -> solve exact delta* for target_mbps!
+                // Aggregate 32-stripe probe bit-counts (probe_only.comp ALREADY outputs integer frame bits!)
                 const auto* pbuf = static_cast<const uint32_t*>(vk.b_probe.mapped);
-                std::array<uint32_t, kProbeCount> probe_bits{};
+                std::array<uint32_t, kProbeCount> probe_all_bits{};
+                std::array<uint32_t, kProbeCount> probe_u0u1_bits{};
                 for (size_t p = 0; p < kProbeCount; ++p) {
-                    uint64_t bits_q4 = 0ull;
+                    uint64_t all_b = 0ull, u01_b = 0ull;
                     for (uint32_t st = 0; st < bench::kProbeStripes; ++st) {
-                        bits_q4 += pbuf[st * bench::kStripeStrideU32 + p];
+                        all_b += pbuf[st * bench::kStripeStrideU32 + p];
+                        u01_b += pbuf[st * bench::kStripeStrideU32 + 6u + p];
                     }
-                    // Scale 1/4 subsampled probe back to full frame bits
-                    const uint64_t full_bits = std::max<uint64_t>(1ull, (bits_q4 * 4ull) >> 4u);
-                    probe_bits[p] = static_cast<uint32_t>(std::min<uint64_t>(full_bits, 0xFFFFFFFFull));
+                    probe_all_bits[p]  = static_cast<uint32_t>(std::clamp<uint64_t>(all_b, 1ull, 0xFFFFFFFFull));
+                    probe_u0u1_bits[p] = static_cast<uint32_t>(std::clamp<uint64_t>(u01_b, 1ull, 0xFFFFFFFFull));
                 }
-                const uint32_t target_bits = static_cast<uint32_t>(std::max(10000.0, target_frame_bytes * 8.0));
-                const uint16_t solved_q4 = solve_frame_delta_q4(grid, probe_bits, target_bits);
-                cur_delta_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(solved_q4, 48u, 480u));
+                const uint32_t target_total_bits    = static_cast<uint32_t>(std::max(10000.0, target_frame_bytes * 8.0 * 0.78));
+                const uint32_t target_reliable_bits = static_cast<uint32_t>(double(target_total_bits) * 0.72);
+                const auto dual = solve_frame_delta_nonref_aware_q4(
+                    grid, probe_all_bits, probe_u0u1_bits, target_reliable_bits, target_total_bits, ref_excl_l2);
+                cur_delta_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(dual.delta_q4, 48u, 768u));
 
                 // Put solved delta* into slot p=2 of ProbeParams and dispatch kQuantBatchSpv!
                 grid[2] = cur_delta_q4;
@@ -765,7 +828,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #endif
             const double gpu_ms = double(mono_ns() - t_gpu0) * 1e-6;
 
-            // Step C: 3T Parallel Un-Group + Normative Closed-Loop Reconstruction + 3T rANS4 ALF Encoding
+            // Step C: 3T Parallel Un-Group + Sparse Normative Reconstruction + 3T rANS4 ALF Encoding
             const uint64_t t_rans0 = mono_ns();
             const uint16_t base_freq_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(uint32_t(cur_delta_q4) * 32u, 1u, 65535u));
             const uint16_t dy_dc_q4     = scale_step_q4(base_freq_q4, kDcStepScaleQ8);
@@ -795,51 +858,59 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
                         if (vk_q_packed) {
                             const int32_t* src_p = vk_q_packed + size_t(idx) * 384u;
-                            // Un-group frequency-grouped Vulkan output -> block-major QuantizedSuperblock::q[768]
                             for (int g = 0; g < 16; ++g) {
                                 for (int sub = 0; sub < 16; ++sub) {
                                     const int32_t pair = src_p[g * 16 + sub];
-                                    const int16_t q0 = static_cast<int16_t>(pair & 0xFFFF);
-                                    const int16_t q1 = static_cast<int16_t>(pair >> 16);
                                     const int rank = g * 4 + (sub >> 2);
                                     const int b0 = (sub & 3) * 2;
-                                    qsb.q[b0 * 64 + rank]       = q0;
-                                    qsb.q[(b0 + 1) * 64 + rank] = q1;
+                                    qsb.q[b0 * 64 + rank]       = static_cast<int16_t>(pair & 0xFFFF);
+                                    qsb.q[(b0 + 1) * 64 + rank] = static_cast<int16_t>(pair >> 16);
                                 }
                             }
                             for (int g = 16; g < 24; ++g) {
                                 for (int sub = 0; sub < 16; ++sub) {
                                     const int32_t pair = src_p[g * 16 + sub];
-                                    const int16_t q0 = static_cast<int16_t>(pair & 0xFFFF);
-                                    const int16_t q1 = static_cast<int16_t>(pair >> 16);
                                     const int rank = (g - 16) * 8 + (sub >> 1);
                                     const int b0 = 8 + (sub & 1) * 2;
-                                    qsb.q[b0 * 64 + rank]       = q0;
-                                    qsb.q[(b0 + 1) * 64 + rank] = q1;
+                                    qsb.q[b0 * 64 + rank]       = static_cast<int16_t>(pair & 0xFFFF);
+                                    qsb.q[(b0 + 1) * 64 + rank] = static_cast<int16_t>(pair >> 16);
                                 }
                             }
                         }
 
-                        // Exact normative closed-loop slot reconstruction (matches RX 570 HLSL CS 5.0 0 LSB!)
+                        // Sparse normative closed-loop slot reconstruction (0 LSB identical to RX 570 HLSL CS 5.0!)
                         const uint8_t* ref_y  = slots_y[qsb.ref_slot].data();
                         const uint8_t* ref_cb = slots_cb[qsb.ref_slot].data();
                         const uint8_t* ref_cr = slots_cr[qsb.ref_slot].data();
                         for (int b = 0; b < 8; ++b) {
-                            int16_t coeff[64]{}, res[64]{};
-                            for (int rk = 0; rk < 64; ++rk) {
-                                const int lay = (rk < 8) ? 0 : ((rk < 32) ? 1 : 2);
-                                if (ref_excl_l2 && lay == 2) continue;
-                                const uint16_t dq4 = (rk == 0) ? dy_dc_q4 : dy_lay[lay];
-                                coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qsb.q[b * 64 + rk], dq4);
+                            int16_t coeff[64]{};
+                            bool any_nz = false;
+                            const int16_t* qb = &qsb.q[b * 64];
+                            for (int rk = 0; rk < 32; ++rk) { // ref_excl_l2 == true => only ranks 0..31!
+                                const int16_t qv = qb[rk];
+                                if (qv != 0) {
+                                    any_nz = true;
+                                    const uint16_t dq4 = (rk == 0) ? dy_dc_q4 : ((rk < 8) ? dy_lay[0] : dy_lay[1]);
+                                    coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
+                                }
                             }
-                            inverse_edct8x8(coeff, res, 8);
                             const int bx = sbx * 32 + (b & 3) * 8;
                             const int by = sby * 16 + (b >> 2) * 8;
-                            for (int r = 0; r < 8; ++r) {
-                                const size_t off = size_t(by + r) * W + bx;
-                                for (int c = 0; c < 8; ++c) {
-                                    const int pred = qsb.is_intra ? 128 : int(ref_y[off + c]);
-                                    next_y[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
+                            if (!any_nz) {
+                                for (int r = 0; r < 8; ++r) {
+                                    const size_t off = size_t(by + r) * W + bx;
+                                    if (qsb.is_intra) std::memset(&next_y[off], 128, 8u);
+                                    else std::memcpy(&next_y[off], &ref_y[off], 8u);
+                                }
+                            } else {
+                                int16_t res[64]{};
+                                inverse_edct8x8(coeff, res, 8);
+                                for (int r = 0; r < 8; ++r) {
+                                    const size_t off = size_t(by + r) * W + bx;
+                                    for (int c = 0; c < 8; ++c) {
+                                        const int pred = qsb.is_intra ? 128 : int(ref_y[off + c]);
+                                        next_y[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
+                                    }
                                 }
                             }
                         }
@@ -848,20 +919,34 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             const uint8_t* rc = (p == 0) ? ref_cb : ref_cr;
                             for (int hb = 0; hb < 2; ++hb) {
                                 const int b = 8 + p * 2 + hb;
-                                int16_t coeff[64]{}, res[64]{};
-                                for (int rk = 0; rk < 64; ++rk) {
-                                    const int lay = (rk < 8) ? 0 : ((rk < 32) ? 1 : 2);
-                                    if (ref_excl_l2 && lay == 2) continue;
-                                    coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qsb.q[b * 64 + rk], duv_lay[lay]);
+                                int16_t coeff[64]{};
+                                bool any_nz = false;
+                                const int16_t* qb = &qsb.q[b * 64];
+                                for (int rk = 0; rk < 32; ++rk) {
+                                    const int16_t qv = qb[rk];
+                                    if (qv != 0) {
+                                        any_nz = true;
+                                        const uint16_t dq4 = (rk < 8) ? duv_lay[0] : duv_lay[1];
+                                        coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
+                                    }
                                 }
-                                inverse_edct8x8(coeff, res, 8);
                                 const int cx = sbx * 16 + hb * 8;
                                 const int cy = sby * 8;
-                                for (int r = 0; r < 8; ++r) {
-                                    const size_t off = size_t(cy + r) * CW + cx;
-                                    for (int c = 0; c < 8; ++c) {
-                                        const int pred = qsb.is_intra ? 128 : int(rc[off + c]);
-                                        dst_c[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
+                                if (!any_nz) {
+                                    for (int r = 0; r < 8; ++r) {
+                                        const size_t off = size_t(cy + r) * CW + cx;
+                                        if (qsb.is_intra) std::memset(&dst_c[off], 128, 8u);
+                                        else std::memcpy(&dst_c[off], &rc[off], 8u);
+                                    }
+                                } else {
+                                    int16_t res[64]{};
+                                    inverse_edct8x8(coeff, res, 8);
+                                    for (int r = 0; r < 8; ++r) {
+                                        const size_t off = size_t(cy + r) * CW + cx;
+                                        for (int c = 0; c < 8; ++c) {
+                                            const int pred = qsb.is_intra ? 128 : int(rc[off + c]);
+                                            dst_c[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
+                                        }
                                     }
                                 }
                             }
@@ -873,15 +958,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             Impl::EncodedFrameJob out_job{};
             out_job.frame_id      = fid;
             out_job.capture_ts_ns = static_cast<uint64_t>(cap_ts);
-            const uint8_t pkt_flags = (is_anchor ? 1u : 0u) | (ref_excl_l2 ? 2u : 0u);
+            const bool tally_air  = (impl_->active_tally_on_air.load(std::memory_order_relaxed) != 0u);
+            const uint8_t pkt_flags = pack_alf_flags(is_anchor, SubbandLayer::L0_Base, 7u, ref_excl_l2, tally_air);
 
-            {
-                std::thread w1([&]() { pin_thread_to_core(5); unpack_and_recon_slice(0, 23); });
-                std::thread w2([&]() { pin_thread_to_core(6); unpack_and_recon_slice(23, 46); });
-                unpack_and_recon_slice(46, SB_ROWS);
-                w1.join();
-                w2.join();
-            }
+            pool.run_3way([&](int wid) {
+                const int y0 = (wid == 0) ? 0 : (wid == 1 ? 23 : 46);
+                const int y1 = (wid == 0) ? 23 : (wid == 1 ? 46 : SB_ROWS);
+                unpack_and_recon_slice(y0, y1);
+            });
 
             // Normative 2-pass deblock (identical to RX 570 HLSL CS 5.0!)
             deblock_8x8_luma_normative(next_y.data(), W, H, W, cur_delta_q4,
@@ -903,7 +987,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             out_job.tx_slot_hash = tx_hash;
 
             // 3T Parallel rANS4 ALF encoding across batches 0..7 (`cpu5, cpu6, cpu7`)
-            auto enc_batches = [&](int b0, int b1) {
+            pool.run_3way([&](int wid) {
+                const int b0 = (wid == 0) ? 0 : (wid == 1 ? 3 : 6);
+                const int b1 = (wid == 0) ? 3 : (wid == 1 ? 6 : 8);
                 for (int b = b0; b < b1; ++b) {
                     const uint16_t sb0 = static_cast<uint16_t>(b * 540);
                     const uint16_t cnt = (b == 7) ? 300u : 540u;
@@ -911,14 +997,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                            cur_delta_q4, static_cast<int16_t>(eff_y_clean), pkt_flags, 8u,
                                            out_job.batch_pkts[b]);
                 }
-            };
-            {
-                std::thread w1([&]() { pin_thread_to_core(5); enc_batches(0, 3); });
-                std::thread w2([&]() { pin_thread_to_core(6); enc_batches(3, 6); });
-                enc_batches(6, 8);
-                w1.join();
-                w2.join();
-            }
+            });
 
             const uint64_t t_end = mono_ns();
             const double rans_ms = double(t_end - t_rans0) * 1e-6;

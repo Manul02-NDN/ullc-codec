@@ -710,10 +710,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 
         auto finalize_current_frame = [&](uint64_t now_ns) {
             if (!has_cur_frame) return;
-            const uint32_t dst_slot = cur_is_anchor ? 0u : rolling_inter_slot;
-            if (!cur_is_anchor) {
-                rolling_inter_slot = (rolling_inter_slot % 4u) + 1u; // cycle slots 1..4, keep slot 0 as S_anchor!
-            }
+            const uint32_t dst_slot = cur_is_anchor ? 0u : (((cur_frame_id - 1u) % 4u) + 1u);
+            (void)rolling_inter_slot;
 
             // Update slot_bank states from `rx_trk` (`Pending/CleanConfirmed` vs `Dirty`)
             uint16_t clean_cnt = 0u;
