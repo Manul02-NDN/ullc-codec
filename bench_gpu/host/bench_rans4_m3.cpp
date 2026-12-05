@@ -19,6 +19,7 @@
 #include "ullc/gf256_ew_rlc.hpp"
 #include "ullc/rans4.hpp"
 #include "ullc/types.hpp"
+#include "ullc/udp_transport.hpp"
 
 namespace {
 
@@ -43,6 +44,9 @@ void pin_current_thread_to_core_or_perf_cluster(int worker_idx = -1) noexcept {
         }
         (void)sched_setaffinity(0, sizeof(mask), &mask);
     }
+#elif defined(_WIN32)
+    (void)worker_idx;
+    ullc::configure_realtime_pacer_thread();
 #else
     (void)worker_idx;
 #endif
@@ -708,6 +712,67 @@ int main(int argc, char** argv) {
                         simd_gbps, percentile_us(fec_enc_us, 50.0),
                         percentile_us(dec_0loss_us, 50.0), dropped_u0 + dropped_u1, percentile_us(dec_5eras_us, 50.0),
                         healed_before_b6);
+
+            // Gate M5 Studio PC 4-Camera Simultaneous Decode Benchmark (4 concurrent streams x 4080 SBs in 32/48 KB L1D!):
+            {
+                std::vector<AlfPacket> flat_pkts;
+                for (const auto& bp : tagged_batches) {
+                    flat_pkts.insert(flat_pkts.end(), bp.begin(), bp.end());
+                }
+                constexpr size_t kNumSimCams = 4u;
+                std::array<std::vector<QuantizedSuperblock>, kNumSimCams> cam_sbs;
+                for (auto& v : cam_sbs) v.resize(kTotalSb);
+                std::vector<double> dec_4cam_us;
+                const int sim_iters = smoke_only ? 3 : 20;
+                dec_4cam_us.reserve(static_cast<size_t>(sim_iters));
+
+                std::atomic<bool>   stop_4cam{false};
+                std::atomic<uint32_t> start_gen{0u};
+                std::atomic<uint32_t> done_cnt{0u};
+                std::array<std::thread, kNumSimCams - 1u> cam_workers;
+                for (size_t c = 1u; c < kNumSimCams; ++c) {
+                    cam_workers[c - 1u] = std::thread([&, c]() {
+                        pin_current_thread_to_core_or_perf_cluster(static_cast<int>(c));
+                        uint32_t seen = 0u;
+                        while (!stop_4cam.load(std::memory_order_acquire)) {
+                            const uint32_t g = start_gen.load(std::memory_order_acquire);
+                            if (g == seen) {
+                                std::this_thread::yield();
+                                continue;
+                            }
+                            seen = g;
+                            if (stop_4cam.load(std::memory_order_relaxed)) break;
+                            for (size_t idx = 0; idx < flat_pkts.size(); ++idx) {
+                                // Offset cyclic packet start per camera so all 4 cores access distinct symbol streams + 2.6 MB SB buffers!
+                                const auto& p = flat_pkts[(idx + c * 17u) % flat_pkts.size()];
+                                (void)decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, cam_sbs[c], nullptr, 0, nullptr);
+                            }
+                            done_cnt.fetch_add(1u, std::memory_order_release);
+                        }
+                    });
+                }
+
+                for (int it = 0; it < sim_iters; ++it) {
+                    done_cnt.store(0u, std::memory_order_relaxed);
+                    const uint64_t s0 = monotonic_ns();
+                    start_gen.fetch_add(1u, std::memory_order_release);
+                    for (const auto& p : flat_pkts) {
+                        (void)decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, cam_sbs[0], nullptr, 0, nullptr);
+                    }
+                    while (done_cnt.load(std::memory_order_acquire) < (kNumSimCams - 1u)) {
+                        std::this_thread::yield();
+                    }
+                    dec_4cam_us.push_back(static_cast<double>(monotonic_ns() - s0) * 1e-3);
+                }
+                stop_4cam.store(true, std::memory_order_release);
+                start_gen.fetch_add(1u, std::memory_order_release);
+                for (auto& th : cam_workers) th.join();
+
+                std::printf("  [4-Cam L1D  ] Simultaneous 4x1080p60 Decode (4 threads, 36.2 KB LUT + 4x SB RAM): P50=%.3f ms (P95=%.3f ms, %.1f%% of 16.67 ms budget)\n",
+                            percentile_us(dec_4cam_us, 50.0) * 1e-3,
+                            percentile_us(dec_4cam_us, 95.0) * 1e-3,
+                            100.0 * (percentile_us(dec_4cam_us, 50.0) * 1e-3) / 16.6667);
+            }
         }
     }
 

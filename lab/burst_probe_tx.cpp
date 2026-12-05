@@ -1,11 +1,15 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sys/resource.h>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 
 #include "ullc/rans4.hpp"
 #include "ullc/tx_pacer.hpp"
@@ -14,6 +18,7 @@
 namespace {
 
 constexpr uint32_t kProbeMagic    = 0x344D5042u; // "BPM4"
+constexpr uint32_t kCtrlEchoMagic = 0x354D5443u; // "CTM5"
 constexpr uint32_t kPhaseEndMagic = 0xFFFFFFFFu;
 
 inline uint64_t mono_ns() noexcept {
@@ -22,11 +27,19 @@ inline uint64_t mono_ns() noexcept {
 }
 
 inline double proc_cpu_us() noexcept {
+#if defined(_WIN32)
+    FILETIME ct{}, et{}, kt{}, ut{};
+    if (!::GetProcessTimes(::GetCurrentProcess(), &ct, &et, &kt, &ut)) return 0.0;
+    const uint64_t k = (uint64_t(kt.dwHighDateTime) << 32u) | uint64_t(kt.dwLowDateTime);
+    const uint64_t u = (uint64_t(ut.dwHighDateTime) << 32u) | uint64_t(ut.dwLowDateTime);
+    return static_cast<double>(k + u) * 0.1; // 100-ns ticks -> us
+#else
     rusage ru{};
     if (::getrusage(RUSAGE_SELF, &ru) != 0) return 0.0;
     const double u = double(ru.ru_utime.tv_sec) * 1e6 + double(ru.ru_utime.tv_usec);
     const double s = double(ru.ru_stime.tv_sec) * 1e6 + double(ru.ru_stime.tv_usec);
     return u + s;
+#endif
 }
 
 inline void write_u16_le(uint8_t* p, uint16_t v) noexcept {
@@ -46,6 +59,21 @@ inline void write_u64_le(uint8_t* p, uint64_t v) noexcept {
     write_u32_le(p + 4u, static_cast<uint32_t>(v >> 32u));
 }
 
+inline uint32_t read_u32_le(const uint8_t* p) noexcept {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
+}
+
+inline uint64_t read_u64_le(const uint8_t* p) noexcept {
+    return static_cast<uint64_t>(read_u32_le(p)) | (static_cast<uint64_t>(read_u32_le(p + 4u)) << 32u);
+}
+
+double pct(std::vector<double>& v, double p) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t idx = std::min<size_t>(v.size() - 1u, static_cast<size_t>((p / 100.0) * double(v.size())));
+    return v[idx];
+}
+
 struct PhaseSpec {
     uint32_t          phase_id;
     const char*       name;
@@ -60,6 +88,7 @@ struct PhaseSpec {
 int main(int argc, char** argv) {
     using namespace ullc;
     configure_realtime_pacer_thread();
+    HighResSubMsSleeper sleeper{};
 
     const char* dst_ip     = "127.0.0.1";
     const char* topology   = "auto";
@@ -94,6 +123,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    ensure_winsock_initialized();
     in_addr parsed_ip{};
     if (::inet_pton(AF_INET, dst_ip, &parsed_ip) != 1) {
         std::fprintf(stderr, "[BurstProbe TX] Invalid destination IPv4: %s\n", dst_ip);
@@ -116,20 +146,20 @@ int main(int argc, char** argv) {
     const int n_u2 = std::max(2, (pkts_per_frame * 14 + 50) / 100);
     const int n_u1 = std::max(2, pkts_per_frame - n_u0 - n_u2);
 
-    std::printf("[Gate M4 BurstProbe TX] Target=%s:%u | Mode=%s | StreamID=%u | CtrlPort=%u (%s) | Rate=%.1f Mbps @ %d fps (%d pkts/f) | SO_SNDBUF=%d B\n",
+    std::printf("[Gate M4/M5 BurstProbe TX] Target=%s:%u | Mode=%s | StreamID=%u | CtrlPort=%u (%s) | Rate=%.1f Mbps @ %d fps (%d pkts/f) | SO_SNDBUF=%d B\n",
                 dst_ip, unsigned(dst_port),
                 is_loopback ? "LOOPBACK_KERNEL_ONLY (NOT radio WMM/NAT)" : topology,
                 unsigned(stream_id), unsigned(transport.canonical_ctrl_port()),
                 ConnectedDscpTransport::uses_unified_cmsg_socket() ? "1-Connected-Sock+cmsg(IP_TOS)+sendmmsg"
-                                                                   : "4-Connected-Socks+XNU-send()+QoS_UI",
+                                                                   : "4-Connected-Socks+send()+QoS",
                 mbps, fps, pkts_per_frame, transport.actual_sndbuf_bytes());
 
     const std::array<PhaseSpec, 5> phases = {{
-        {0u, "P0_FlatCS4_Paced",      DscpProfile::FlatCs4,          TallyState::ProgramOnAir,  true,  false},
-        {1u, "P1_VoU0_CS6_CS4_CS0",   DscpProfile::ExperimentalVoU0, TallyState::ProgramOnAir,  true,  false},
-        {2u, "P2_SafeAmpdu_ProFEC",   DscpProfile::SafeAmpdu,        TallyState::ProgramOnAir,  true,  true },
-        {3u, "P3_Connected_SingleSend",DscpProfile::SafeAmpdu,       TallyState::ProgramOnAir,  false, true },
-        {4u, "P4_PreviewOffAir_Conn", DscpProfile::SafeAmpdu,        TallyState::PreviewOffAir, true,  false}
+        {0u, "P0_FlatCS4_Paced",       DscpProfile::FlatCs4,          TallyState::ProgramOnAir,  true,  false},
+        {1u, "P1_VoU0_CS6_CS4_CS0",    DscpProfile::ExperimentalVoU0, TallyState::ProgramOnAir,  true,  false},
+        {2u, "P2_SafeAmpdu_ProFEC",    DscpProfile::SafeAmpdu,        TallyState::ProgramOnAir,  true,  true },
+        {3u, "P3_Connected_SingleSend",DscpProfile::SafeAmpdu,        TallyState::ProgramOnAir,  false, true },
+        {4u, "P4_PreviewOffAir_Conn",  DscpProfile::SafeAmpdu,        TallyState::PreviewOffAir, true,  false}
     }};
 
     uint64_t send_wall_ns_acc = 0ull;
@@ -139,6 +169,29 @@ int main(int argc, char** argv) {
     for (const PhaseSpec& ph : phases) {
         CapacityPacedTxQueue pacer(cap_mbps * 1'000'000ULL);
         size_t unpaced_sent = 0u, unpaced_eagain = 0u;
+        size_t ctrl_rx_cnt = 0u, ctrl_cs6_cnt = 0u;
+        uint8_t last_ctrl_rx_dscp = 0u;
+        uint32_t last_tdma_phase_us = 0u;
+        std::vector<double> ctrl_rtt_ms;
+
+        auto drain_ctrl_echoes = [&]() noexcept {
+            uint8_t cbuf[64];
+            uint8_t rx_dscp = 0u;
+            while (const size_t cn = transport.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp)) {
+                if (cn < 32u || read_u32_le(cbuf + 0u) != kCtrlEchoMagic) continue;
+                if (read_u32_le(cbuf + 4u) != ph.phase_id) continue;
+                const uint64_t t_rx = mono_ns();
+                const uint64_t t_tx = read_u64_le(cbuf + 16u);
+                ++ctrl_rx_cnt;
+                last_ctrl_rx_dscp  = rx_dscp;
+                last_tdma_phase_us = read_u32_le(cbuf + 24u);
+                if (rx_dscp >= 46u) ++ctrl_cs6_cnt; // CS6 (48) or EF (46)
+                if (t_tx != 0ull && t_rx >= t_tx) {
+                    ctrl_rtt_ms.push_back(static_cast<double>(t_rx - t_tx) * 1e-6);
+                }
+            }
+        };
+
         const size_t   syscalls_before  = transport.syscalls_made();
         const uint64_t send_wall_before = send_wall_ns_acc;
         const double   cpu_us_before    = proc_cpu_us();
@@ -188,7 +241,6 @@ int main(int argc, char** argv) {
                 b[19] = pack_alf_flags(f % 8 == 0, lay, 7u, ref_excl, ph.tally == TallyState::ProgramOnAir);
                 write_u64_le(b + 20u, 0ull);
                 write_u32_le(b + 28u, seq_global++);
-                // Embed canonical `stream_id`, `ctrl_port`, and `t_frame_target` (`tx_birth_ns`) for drift-free RX delay!
                 write_u16_le(b + 32u, stream_id);
                 write_u16_le(b + 34u, transport.canonical_ctrl_port());
                 write_u64_le(b + 36u, t_frame_target);
@@ -226,24 +278,33 @@ int main(int argc, char** argv) {
                 if (ph.use_pacer && !pacer.empty()) {
                     (void)pacer.pump_quantum_unified_mmsg(static_cast<int64_t>(now), pump_fn);
                 }
+                drain_ctrl_echoes();
                 if (now >= t_next_frame) break;
                 const uint64_t rem_ns   = t_next_frame - now;
                 const uint64_t sleep_ns = ph.use_pacer ? std::min<uint64_t>(rem_ns, 450'000ULL) : rem_ns;
-                std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+                sleeper.sleep_ns(sleep_ns);
             }
         }
 
-        const uint64_t drain_end = mono_ns() + 15'000'000ULL;
-        while (ph.use_pacer && !pacer.empty() && mono_ns() < drain_end) {
-            (void)pacer.pump_quantum_unified_mmsg(static_cast<int64_t>(mono_ns()), [&](auto batch, bool& wb) {
-                const uint64_t t0 = mono_ns();
-                const size_t ok = transport.send_mixed_batch(batch, wb, [&](uint8_t* ptr, size_t) {
-                    write_u64_le(ptr + 20u, t0);
+        const uint64_t drain_end = mono_ns() + 18'000'000ULL;
+        while (mono_ns() < drain_end) {
+            if (ph.use_pacer && !pacer.empty()) {
+                (void)pacer.pump_quantum_unified_mmsg(static_cast<int64_t>(mono_ns()), [&](auto batch, bool& wb) {
+                    const uint64_t t0 = mono_ns();
+                    const size_t ok = transport.send_mixed_batch(batch, wb, [&](uint8_t* ptr, size_t) {
+                        write_u64_le(ptr + 20u, t0);
+                    });
+                    send_wall_ns_acc += (mono_ns() - t0);
+                    return ok;
                 });
-                send_wall_ns_acc += (mono_ns() - t0);
-                return ok;
-            });
-            std::this_thread::sleep_for(std::chrono::microseconds(400));
+            }
+            drain_ctrl_echoes();
+            if (!ph.use_pacer || pacer.empty()) {
+                sleeper.sleep_ns(1'500'000ULL);
+                drain_ctrl_echoes();
+                break;
+            }
+            sleeper.sleep_ns(400'000ULL);
         }
 
         const size_t phase_syscalls    = transport.syscalls_made() - syscalls_before;
@@ -251,30 +312,34 @@ int main(int argc, char** argv) {
         const double cpu_us_per_frame  = (proc_cpu_us() - cpu_us_before) / double(frames_ph);
         const double send_us_per_pkt   = double(send_wall_ns_acc - send_wall_before) * 1e-3
                                        / double(std::max<size_t>(1u, ph.use_pacer ? pacer.sent_packets() : unpaced_sent));
+        const double cs6_keep          = (ctrl_rx_cnt > 0u) ? (100.0 * double(ctrl_cs6_cnt) / double(ctrl_rx_cnt)) : 0.0;
 
         if (ph.use_pacer) {
-            std::printf("  [TX %-23s] sent=%zu | syscalls=%zu | send=%.1f us/f (%.2f us/pkt, tot_cpu=%.1f us/f) | shed_L2=%zu | EAGAIN=%zu\n",
+            std::printf("  [TX %-23s] sent=%zu | syscalls=%zu | send=%.1f us/f (%.2f us/pkt, tot_cpu=%.1f us/f) | shed_L2=%zu | EAGAIN=%zu | C(t)_RX=%zu (rx_dscp=%u, CS6_keep=%.0f%%, RTT P50=%.2f P95=%.2f ms, phi=%u us)\n",
                         ph.name, pacer.sent_packets(), phase_syscalls,
                         send_us_per_frame, send_us_per_pkt, cpu_us_per_frame,
-                        pacer.shed_l2_packets(), pacer.would_block_events());
+                        pacer.shed_l2_packets(), pacer.would_block_events(),
+                        ctrl_rx_cnt, unsigned(last_ctrl_rx_dscp), cs6_keep,
+                        pct(ctrl_rtt_ms, 50.0), pct(ctrl_rtt_ms, 95.0), last_tdma_phase_us);
         } else {
-            std::printf("  [TX %-23s] sent=%zu | syscalls=%zu | send=%.1f us/f (%.2f us/pkt, tot_cpu=%.1f us/f) | EAGAIN_drops=%zu\n",
+            std::printf("  [TX %-23s] sent=%zu | syscalls=%zu | send=%.1f us/f (%.2f us/pkt, tot_cpu=%.1f us/f) | EAGAIN_drops=%zu | C(t)_RX=%zu (rx_dscp=%u, CS6_keep=%.0f%%, RTT P50=%.2f ms)\n",
                         ph.name, unpaced_sent, phase_syscalls,
                         send_us_per_frame, send_us_per_pkt, cpu_us_per_frame,
-                        unpaced_eagain);
+                        unpaced_eagain, ctrl_rx_cnt, unsigned(last_ctrl_rx_dscp), cs6_keep,
+                        pct(ctrl_rtt_ms, 50.0));
         }
         std::fflush(stdout);
         if (!smoke_only) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            sleeper.sleep_ns(80'000'000ULL);
         }
     }
 
-    uint8_t fin[36]{};
+    uint8_t fin[48]{};
     write_u32_le(fin + 0u, kProbeMagic);
     write_u32_le(fin + 4u, kPhaseEndMagic);
     for (int k = 0; k < 5; ++k) {
         (void)transport.send_one(fin, sizeof(fin), 32u);
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        sleeper.sleep_ns(5'000'000ULL);
     }
     return 0;
 }

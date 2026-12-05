@@ -1,18 +1,42 @@
 #pragma once
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <span>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mswsock.h>
+#include <qos2.h>
+#include <avrt.h>
+#include <windows.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#ifndef IP_RECVTOS
+#define IP_RECVTOS 40
+#endif
+#else
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <span>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <vector>
+#endif
 
 #if defined(__APPLE__)
 #include <pthread/qos.h>
@@ -25,13 +49,63 @@
 
 namespace ullc {
 
-// Elevates the calling TX pacing thread and isolates its CPU core from `rans4` workers (`Audit §1.2`):
+#if defined(_WIN32)
+using NativeSocket = SOCKET;
+constexpr NativeSocket kInvalidNativeSocket = INVALID_SOCKET;
+
+inline void ensure_winsock_initialized() noexcept {
+    static const bool kInit = []() noexcept {
+        WSADATA wsa{};
+        return ::WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    (void)kInit;
+}
+
+inline void close_native_socket(NativeSocket s) noexcept {
+    if (s != INVALID_SOCKET) {
+        ::closesocket(s);
+    }
+}
+
+// Mandatory Winsock2 guard: prevents a single ICMP Port Unreachable (e.g. during camera app restart)
+// from poisoning the UDP socket with `WSAECONNRESET (10054)` on subsequent reads!
+inline void disable_win32_udp_connreset(NativeSocket s) noexcept {
+    BOOL bNewBehavior     = FALSE;
+    DWORD dwBytesReturned = 0;
+    (void)::WSAIoctl(s, SIO_UDP_CONNRESET, &bNewBehavior, sizeof(bNewBehavior),
+                     nullptr, 0, &dwBytesReturned, nullptr, nullptr);
+}
+#else
+using NativeSocket = int;
+constexpr NativeSocket kInvalidNativeSocket = -1;
+
+inline void ensure_winsock_initialized() noexcept {}
+
+inline void close_native_socket(NativeSocket s) noexcept {
+    if (s >= 0) {
+        ::close(s);
+    }
+}
+#endif
+
+// Elevates the calling TX/RX/C(t) realtime thread and isolates its CPU core where applicable:
+//   - Windows 10/11 (`_WIN32`): Registers in MMCSS (`AvSetMmThreadCharacteristicsW(L"Pro Audio")`) at
+//     `AVRT_PRIORITY_CRITICAL` so DWM/Defender background activity never preempts UDP RX or `C(t)` TX!
 //   - Apple XNU (macOS / iOS): `QOS_CLASS_USER_INTERACTIVE` disables background timer coalescing on 0.5 ms quanta!
-//   - Linux / Android (8-core big.LITTLE, e.g. Exynos 2100 / Tensor G3):
-//     `PR_SET_TIMERSLACK = 1 ns` + pins TX pacer / `dhd_start_xmit` strictly to dedicated `cpu4` (1st Cortex-A78),
-//     leaving `cpu5..7` (2x Cortex-A78 + 1x Cortex-X1) 100% uncontended for the 3-thread `rans4` + `EW-RLC` pool!
+//   - Linux / Android (8-core big.LITTLE): `PR_SET_TIMERSLACK = 1 ns` + pins TX pacer to dedicated `cpu4`.
 inline void configure_realtime_pacer_thread() noexcept {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    ensure_winsock_initialized();
+    thread_local HANDLE tl_mmcss = []() noexcept -> HANDLE {
+        DWORD task_idx = 0;
+        HANDLE h = ::AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+        if (h != nullptr) {
+            (void)::AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL);
+        }
+        return h;
+    }();
+    (void)tl_mmcss;
+#elif defined(__APPLE__)
     (void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #elif defined(__linux__)
 #if defined(PR_SET_TIMERSLACK)
@@ -41,7 +115,7 @@ inline void configure_realtime_pacer_thread() noexcept {
     if (nprocs >= 8) {
         cpu_set_t mask;
         CPU_ZERO(&mask);
-        CPU_SET(4u, &mask); // Dedicated big/mid core `cpu4` for `sendmmsg` + `dhd_start_xmit` IOMMU/PCIe TX!
+        CPU_SET(4u, &mask);
         (void)::sched_setaffinity(0, sizeof(mask), &mask);
     } else if (nprocs >= 6) {
         cpu_set_t mask;
@@ -52,33 +126,359 @@ inline void configure_realtime_pacer_thread() noexcept {
 #endif
 }
 
-// Pins parallel `rans4` worker `worker_idx in [0..2]` onto `cpu7..5` (Prime X1 + 2x Big A78), disjoint from `cpu4` pacer!
+// High-resolution sub-millisecond sleeper (~0.5 ms quantum on Windows 10/11 via
+// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, bypassing the 15.625 ms default NT timer tick!).
+class HighResSubMsSleeper {
+public:
+    HighResSubMsSleeper() noexcept {
+#if defined(_WIN32)
+        // Note: on Windows NT, `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` requires auto-reset (no MANUAL_RESET flag).
+        timer_ = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
+    }
+    HighResSubMsSleeper(const HighResSubMsSleeper&) = delete;
+    HighResSubMsSleeper& operator=(const HighResSubMsSleeper&) = delete;
+
+    ~HighResSubMsSleeper() {
+#if defined(_WIN32)
+        if (timer_) ::CloseHandle(timer_);
+#endif
+    }
+
+    void sleep_ns(uint64_t ns) const noexcept {
+        if (ns == 0ull) return;
+#if defined(_WIN32)
+        if (timer_) {
+            LARGE_INTEGER due{};
+            // Negative `QuadPart` = relative wait in 100-nanosecond ticks
+            const int64_t ticks_100ns = static_cast<int64_t>((ns + 99ull) / 100ull);
+            due.QuadPart = -std::max<int64_t>(1LL, ticks_100ns);
+            if (::SetWaitableTimerEx(timer_, &due, 0, nullptr, nullptr, nullptr, 0)) {
+                (void)::WaitForSingleObject(timer_, INFINITE);
+                return;
+            }
+        }
+#endif
+        std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE timer_ = nullptr;
+#endif
+};
+
+// Pins parallel `rans4` worker `worker_idx in [0..2]` onto `cpu7..5` on 8-core Android SoCs
 inline void configure_rans4_worker_thread(int worker_idx) noexcept {
 #if defined(__linux__)
     const long nprocs = ::sysconf(_SC_NPROCESSORS_ONLN);
     if (nprocs >= 8 && worker_idx >= 0 && worker_idx < 3) {
         cpu_set_t mask;
         CPU_ZERO(&mask);
-        CPU_SET(static_cast<size_t>(nprocs - 1 - worker_idx), &mask); // 0->cpu7(X1), 1->cpu6(A78), 2->cpu5(A78)
+        CPU_SET(static_cast<size_t>(nprocs - 1 - worker_idx), &mask);
         (void)::sched_setaffinity(0, sizeof(mask), &mask);
     }
+#elif defined(_WIN32)
+    (void)worker_idx;
+    configure_realtime_pacer_thread();
 #else
     (void)worker_idx;
 #endif
 }
 
-// Production Connected UDP Transport for ULLC Gate M4 (`Audit §1.1 & §1.2`):
-//   1) Linux / Android (`__linux__`):
-//      Opens ONE SINGLE `connect()`ed non-blocking UDP socket (`fd_unified_`). Per-packet DSCP (`CS6/CS4/CS1/CS0`)
-//      is attached via ancillary `cmsg(IPPROTO_IP, IP_TOS)` inside `sendmmsg()` / `sendmsg()`:
-//        - Zero `setsockopt(IP_TOS)` calls, zero `sk_dst_cache` flushes!
-//        - Single `src_port` -> 100% NIC RSS queue affinity, single firewall/NAT flow, and 1 duplex socket for `C(t)`!
-//        - Coalesces mixed-DSCP quanta (`CS6 + CS4 + CS0`) into ONE single `sendmmsg()` syscall!
-//   2) Apple Darwin / macOS / iOS (`__APPLE__`):
-//      Opens 4 immutable-`IP_TOS` sockets (`fd_cs0, fd_cs1, fd_cs4, fd_cs6`), calls `connect()` ONCE at session start
-//      on all 4 so XNU caches the `NECP` policy verdict & `rtalloc` route in `inpcb`, and sends via fast `::send()`
-//      (`~3.5-4x` faster than unconnected `sendto()`!). `canonical_ctrl_fd()` / `canonical_ctrl_port()` (`fd_cs6`)
-//      provides the single explicit return endpoint for duplex `C(t)` & `NACK` packets while `stream_id` identifies cameras.
+// ==============================================================================
+// Dedicated Duplex `C(t)` & `NACK` Return Sender (`CS6` / `AC_VO`, `DSCP 48`)
+//   - Windows 10/11: Uses Windows `QoS2 API` (`QOSCreateHandle` -> `QOSAddSocketToFlow`
+//     with `QOSTrafficTypeControl` + optional elevated `QOSSetOutgoingDSCPValue = 48`)
+//     because `tcpip.sys` silently zeros `setsockopt(IP_TOS)` to `CS0 (0)`!
+//   - POSIX (macOS / Linux): Uses `IP_TOS = (48 << 2)` (`CS6`).
+// ==============================================================================
+class ControlFeedbackSender {
+public:
+    ControlFeedbackSender() noexcept = default;
+    ControlFeedbackSender(const ControlFeedbackSender&) = delete;
+    ControlFeedbackSender& operator=(const ControlFeedbackSender&) = delete;
+    ~ControlFeedbackSender() { close(); }
+
+    bool open() noexcept {
+        close();
+        ensure_winsock_initialized();
+        sock_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock_ == kInvalidNativeSocket) return false;
+#if defined(_WIN32)
+        disable_win32_udp_connreset(sock_);
+        u_long nb = 1;
+        (void)::ioctlsocket(sock_, FIONBIO, &nb);
+        QOS_VERSION ver{1, 0};
+        if (::QOSCreateHandle(&ver, &qos_handle_) != TRUE) {
+            qos_handle_ = nullptr;
+        }
+#else
+        const int fl = ::fcntl(sock_, F_GETFL, 0);
+        if (fl >= 0) (void)::fcntl(sock_, F_SETFL, fl | O_NONBLOCK);
+        const int tos_cs6 = 48 << 2;
+        (void)::setsockopt(sock_, IPPROTO_IP, IP_TOS, &tos_cs6, sizeof(tos_cs6));
+#endif
+        return true;
+    }
+
+    void close() noexcept {
+#if defined(_WIN32)
+        if (qos_handle_ != nullptr) {
+            for (const auto& f : flows_) {
+                if (f.flow_id != 0 && sock_ != INVALID_SOCKET) {
+                    (void)::QOSRemoveSocketFromFlow(qos_handle_, sock_, f.flow_id, 0);
+                }
+            }
+            ::QOSCloseHandle(qos_handle_);
+            qos_handle_ = nullptr;
+        }
+        flows_.clear();
+#endif
+        close_native_socket(sock_);
+        sock_ = kInvalidNativeSocket;
+    }
+
+    bool send_cs6(const sockaddr_in& peer_ctrl_addr, const uint8_t* data, size_t len) noexcept {
+        if (sock_ == kInvalidNativeSocket) return false;
+#if defined(_WIN32)
+        ensure_qos2_flow(peer_ctrl_addr);
+        const int rc = ::sendto(sock_, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+                                reinterpret_cast<const sockaddr*>(&peer_ctrl_addr), sizeof(peer_ctrl_addr));
+        return rc == static_cast<int>(len);
+#else
+        const ssize_t rc = ::sendto(sock_, data, len, 0,
+                                    reinterpret_cast<const sockaddr*>(&peer_ctrl_addr), sizeof(peer_ctrl_addr));
+        return rc == static_cast<ssize_t>(len);
+#endif
+    }
+
+    bool qos2_active() const noexcept {
+#if defined(_WIN32)
+        return qos_handle_ != nullptr && qos2_flow_ok_;
+#else
+        return true;
+#endif
+    }
+
+private:
+#if defined(_WIN32)
+    struct PeerFlow {
+        uint32_t   ipv4_be = 0u;
+        uint16_t   port_be = 0u;
+        QOS_FLOWID flow_id = 0;
+    };
+
+    void ensure_qos2_flow(const sockaddr_in& dst) noexcept {
+        if (!qos_handle_) return;
+        for (const auto& pf : flows_) {
+            if (pf.ipv4_be == dst.sin_addr.s_addr && pf.port_be == dst.sin_port) return;
+        }
+        if (flows_.size() >= 16u) return;
+        QOS_FLOWID fid = 0;
+        sockaddr_in copy = dst;
+        if (::QOSAddSocketToFlow(qos_handle_, sock_, reinterpret_cast<PSOCKADDR>(&copy),
+                                 QOSTrafficTypeControl, QOS_NON_ADAPTIVE_FLOW, &fid) == TRUE) {
+            qos2_flow_ok_ = true;
+            // Attempt explicit DSCP 48 (`CS6`) override (succeeds when elevated; otherwise `QOSTrafficTypeControl`
+            // already stamps `CS6 (48)` / `802.1p 6–7` via `pacer.sys` without needing Group Policy!).
+            DWORD dscp_val = 48;
+            (void)::QOSSetFlow(qos_handle_, fid, QOSSetOutgoingDSCPValue, sizeof(dscp_val), &dscp_val, 0, nullptr);
+            flows_.push_back({dst.sin_addr.s_addr, dst.sin_port, fid});
+        }
+    }
+
+    HANDLE                qos_handle_   = nullptr;
+    bool                  qos2_flow_ok_ = false;
+    std::vector<PeerFlow> flows_{};
+#endif
+    NativeSocket sock_ = kInvalidNativeSocket;
+};
+
+#if defined(_WIN32)
+// ==============================================================================
+// High-Throughput Winsock2 Overlapped `WSARecvMsg` IOCP Pool (`Gate M5 §2.1`)
+//   - Replaces missing `recvmmsg()` on Windows with `64` pre-posted `WSARecvMsg`
+//     buffers and `GetQueuedCompletionStatusEx` (reaps up to `32` packets per kernel call!),
+//     amortizing Windows Defender (`WFP`) & `afd.sys` transitions at `20,000+ pkt/s`.
+// ==============================================================================
+class Win32UdpIocpRxPool {
+public:
+    static constexpr size_t kPoolSize   = 64u;
+    static constexpr size_t kMaxBatch   = 32u;
+    static constexpr size_t kMaxPktSize = 2048u;
+
+    struct ReceivedDatagram {
+        const uint8_t* data    = nullptr;
+        size_t         len     = 0u;
+        sockaddr_in    peer{};
+        uint8_t        rx_dscp = 0u;
+        size_t         slot_id = 0u;
+    };
+
+    Win32UdpIocpRxPool() noexcept = default;
+    Win32UdpIocpRxPool(const Win32UdpIocpRxPool&) = delete;
+    Win32UdpIocpRxPool& operator=(const Win32UdpIocpRxPool&) = delete;
+    ~Win32UdpIocpRxPool() { close(); }
+
+    bool open(uint16_t listen_port, int rcvbuf_bytes = 4 * 1024 * 1024) noexcept {
+        close();
+        ensure_winsock_initialized();
+
+        sock_ = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED);
+        if (sock_ == INVALID_SOCKET) return false;
+
+        disable_win32_udp_connreset(sock_);
+
+        const BOOL one = TRUE;
+        (void)::setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        (void)::setsockopt(sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf_bytes), sizeof(rcvbuf_bytes));
+        if (::setsockopt(sock_, IPPROTO_IP, IP_RECVTOS, reinterpret_cast<const char*>(&one), sizeof(one)) == 0) {
+            has_recvtos_ = true;
+        }
+
+        GUID guid = WSAID_WSARECVMSG;
+        DWORD bytes_ret = 0;
+        if (::WSAIoctl(sock_, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid),
+                       &fn_wsarecvmsg_, sizeof(fn_wsarecvmsg_), &bytes_ret, nullptr, nullptr) != 0 ||
+            fn_wsarecvmsg_ == nullptr) {
+            close();
+            return false;
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family      = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port        = htons(listen_port);
+        if (::bind(sock_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            close();
+            return false;
+        }
+
+        iocp_ = ::CreateIoCompletionPort(reinterpret_cast<HANDLE>(sock_), nullptr, 0, 1);
+        if (!iocp_) {
+            close();
+            return false;
+        }
+
+        slots_.resize(kPoolSize);
+        for (size_t i = 0u; i < kPoolSize; ++i) {
+            post_slot(i);
+        }
+        return true;
+    }
+
+    void close() noexcept {
+        if (sock_ != INVALID_SOCKET) {
+            ::closesocket(sock_);
+            sock_ = INVALID_SOCKET;
+        }
+        if (iocp_) {
+            ::CloseHandle(iocp_);
+            iocp_ = nullptr;
+        }
+        slots_.clear();
+        fn_wsarecvmsg_ = nullptr;
+        has_recvtos_   = false;
+    }
+
+    // Reaps up to `kMaxBatch` completed datagrams in ONE syscall. Caller MUST call `repost_slot(d.slot_id)` after reading!
+    size_t reap_batch(std::span<ReceivedDatagram> out_batch, uint32_t timeout_ms) noexcept {
+        if (!iocp_ || out_batch.empty()) return 0u;
+        OVERLAPPED_ENTRY entries[kMaxBatch]{};
+        const ULONG max_pull = static_cast<ULONG>(std::min<size_t>(kMaxBatch, out_batch.size()));
+        ULONG removed = 0;
+        if (::GetQueuedCompletionStatusEx(iocp_, entries, max_pull, &removed, timeout_ms, FALSE) != TRUE || removed == 0) {
+            return 0u;
+        }
+
+        size_t valid = 0u;
+        for (ULONG i = 0; i < removed; ++i) {
+            if (!entries[i].lpOverlapped) continue;
+            const auto slot_idx = static_cast<size_t>(entries[i].lpOverlapped - &slots_[0].ov);
+            if (slot_idx >= slots_.size()) continue;
+            Slot& sl = slots_[slot_idx];
+            const size_t nbytes = static_cast<size_t>(entries[i].dwNumberOfBytesTransferred);
+            if (nbytes == 0u || nbytes > kMaxPktSize) {
+                post_slot(slot_idx);
+                continue;
+            }
+
+            uint8_t rx_tos = 0u;
+            for (WSACMSGHDR* cm = WSA_CMSG_FIRSTHDR(&sl.msg); cm != nullptr; cm = WSA_CMSG_NXTHDR(&sl.msg, cm)) {
+                if (cm->cmsg_level == IPPROTO_IP && (cm->cmsg_type == IP_RECVTOS || cm->cmsg_type == IP_TOS)) {
+                    rx_tos = *reinterpret_cast<const uint8_t*>(WSA_CMSG_DATA(cm));
+                }
+            }
+
+            out_batch[valid++] = ReceivedDatagram{
+                sl.data.data(),
+                nbytes,
+                sl.peer,
+                static_cast<uint8_t>(rx_tos >> 2u),
+                slot_idx
+            };
+        }
+        return valid;
+    }
+
+    void repost_slot(size_t slot_idx) noexcept {
+        if (slot_idx < slots_.size() && sock_ != INVALID_SOCKET) {
+            post_slot(slot_idx);
+        }
+    }
+
+    bool has_recvtos() const noexcept { return has_recvtos_; }
+
+private:
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+    struct alignas(64) Slot {
+        WSAOVERLAPPED                    ov{};
+        WSAMSG                           msg{};
+        WSABUF                           iov{};
+        sockaddr_in                      peer{};
+        alignas(8) std::array<char, 128> ctrl{};
+        std::array<uint8_t, kMaxPktSize> data{};
+    };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+    void post_slot(size_t idx) noexcept {
+        Slot& sl = slots_[idx];
+        std::memset(&sl.ov, 0, sizeof(sl.ov));
+        std::memset(&sl.peer, 0, sizeof(sl.peer));
+        std::memset(sl.ctrl.data(), 0, sl.ctrl.size());
+
+        sl.iov.buf = reinterpret_cast<CHAR*>(sl.data.data());
+        sl.iov.len = static_cast<ULONG>(sl.data.size());
+
+        sl.msg.name          = reinterpret_cast<LPSOCKADDR>(&sl.peer);
+        sl.msg.namelen       = sizeof(sl.peer);
+        sl.msg.lpBuffers     = &sl.iov;
+        sl.msg.dwBufferCount = 1;
+        sl.msg.Control.buf   = has_recvtos_ ? sl.ctrl.data() : nullptr;
+        sl.msg.Control.len   = has_recvtos_ ? static_cast<ULONG>(sl.ctrl.size()) : 0;
+        sl.msg.dwFlags       = 0;
+
+        DWORD recvd = 0;
+        (void)fn_wsarecvmsg_(sock_, &sl.msg, &recvd, &sl.ov, nullptr);
+    }
+
+    SOCKET           sock_          = INVALID_SOCKET;
+    HANDLE           iocp_          = nullptr;
+    LPFN_WSARECVMSG  fn_wsarecvmsg_ = nullptr;
+    bool             has_recvtos_   = false;
+    std::vector<Slot> slots_{};
+};
+#endif // defined(_WIN32)
+
+// ==============================================================================
+// Production Connected UDP Transport for ULLC Gate M4 & Gate M5
+// ==============================================================================
 class ConnectedDscpTransport {
 public:
     ConnectedDscpTransport() noexcept = default;
@@ -91,6 +491,7 @@ public:
                         uint16_t dst_port,
                         int sndbuf_bytes = CapacityPacedTxQueue::kRecommendedSocketSndBufBytes) noexcept {
         close_all();
+        ensure_winsock_initialized();
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
         dst.sin_port   = htons(dst_port);
@@ -99,59 +500,89 @@ public:
         }
 
 #if defined(__linux__)
-        const int fd = make_nonblocking_udp(sndbuf_bytes, actual_sndbuf_);
-        if (fd < 0) return false;
-        // Critical Linux/Android kernel insight (`net/ipv4/udp.c` `udp_sendmsg`):
-        // Passing `msg_controllen > 0` (`cmsg(IP_TOS)`) unconditionally sets `connected = 0` for that message,
-        // bypassing `sk_dst_check(sk, 0)` and triggering Android `netd`'s 25-rule FIB policy lookup (~29 us/pkt)!
-        // By setting the socket's baseline `IP_TOS` to `CS4` (32) ONCE before `connect()`, all `CS4` datagrams
-        // (`U0 + U1 + ProactiveFEC` = ~88% of `SafeAmpdu` traffic!) send with `msg_controllen == 0` (`connected == 1`,
-        // lockless `sk_dst_check` hit!), while only minority `CS0`/`CS1`/`CS6` packets attach `cmsg(IP_TOS)` —
-        // preserving 100% single `src_port` (`src_ports == 1`) AND slashing kernel CPU ~5x!
+        const NativeSocket fd = make_nonblocking_udp(sndbuf_bytes, actual_sndbuf_);
+        if (fd == kInvalidNativeSocket) return false;
         const int default_tos = static_cast<int>(kLinuxDefaultDscp) << 2;
         (void)::setsockopt(fd, IPPROTO_IP, IP_TOS, &default_tos, sizeof(default_tos));
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0) {
-            ::close(fd);
+            close_native_socket(fd);
             return false;
         }
-        fds_[3]     = fd; // Unified socket stored at canonical slot 3 (`ctrl_fd`)
-        ctrl_port_  = query_local_port(fd);
+        enable_recvtos_on_ctrl(fd);
+        fds_[3]    = fd;
+        ctrl_port_ = query_local_port(fd);
         return true;
 #else
         static constexpr std::array<uint8_t, 4> kDscp = {0u, 8u, 32u, 48u};
+#if defined(_WIN32)
+        QOS_VERSION qver{1, 0};
+        if (::QOSCreateHandle(&qver, &qos_handle_) != TRUE) {
+            qos_handle_ = nullptr;
+        }
+        static constexpr std::array<QOS_TRAFFIC_TYPE, 4> kQosTypes = {
+            QOSTrafficTypeBestEffort,
+            QOSTrafficTypeBackground,
+            QOSTrafficTypeAudioVideo,
+            QOSTrafficTypeControl
+        };
+#endif
         for (size_t i = 0u; i < 4u; ++i) {
             int got_snd = 0;
-            const int fd = make_nonblocking_udp(sndbuf_bytes, got_snd);
-            if (fd < 0) { close_all(); return false; }
+            const NativeSocket fd = make_nonblocking_udp(sndbuf_bytes, got_snd);
+            if (fd == kInvalidNativeSocket) { close_all(); return false; }
             if (i == 2u) actual_sndbuf_ = got_snd;
+#if defined(_WIN32)
+            if (qos_handle_ != nullptr) {
+                sockaddr_in dcopy = dst;
+                QOS_FLOWID fid = 0;
+                if (::QOSAddSocketToFlow(qos_handle_, fd, reinterpret_cast<PSOCKADDR>(&dcopy),
+                                         kQosTypes[i], QOS_NON_ADAPTIVE_FLOW, &fid) == TRUE) {
+                    DWORD dscp_val = kDscp[i];
+                    (void)::QOSSetFlow(qos_handle_, fid, QOSSetOutgoingDSCPValue, sizeof(dscp_val), &dscp_val, 0, nullptr);
+                    qos_flows_[i] = fid;
+                }
+            }
+#else
             const int tos = static_cast<int>(kDscp[i]) << 2;
             (void)::setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+#endif
             if (::connect(fd, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0) {
-                ::close(fd);
+                close_native_socket(fd);
                 close_all();
                 return false;
             }
             fds_[i] = fd;
         }
-        ctrl_port_ = query_local_port(fds_[3]); // Canonical control & C(t)/NACK return port (`fd_cs6`)
+        enable_recvtos_on_ctrl(fds_[3]);
+        ctrl_port_ = query_local_port(fds_[3]);
         return true;
 #endif
     }
 
     void close_all() noexcept {
-        for (int& fd : fds_) {
-            if (fd >= 0) {
-                ::close(fd);
-                fd = -1;
+#if defined(_WIN32)
+        if (qos_handle_ != nullptr) {
+            for (size_t i = 0u; i < 4u; ++i) {
+                if (qos_flows_[i] != 0 && fds_[i] != INVALID_SOCKET) {
+                    (void)::QOSRemoveSocketFromFlow(qos_handle_, fds_[i], qos_flows_[i], 0);
+                }
+                qos_flows_[i] = 0;
             }
+            ::QOSCloseHandle(qos_handle_);
+            qos_handle_ = nullptr;
+        }
+#endif
+        for (NativeSocket& fd : fds_) {
+            close_native_socket(fd);
+            fd = kInvalidNativeSocket;
         }
         ctrl_port_ = 0u;
     }
 
-    int      canonical_ctrl_fd()   const noexcept { return fds_[3]; }
-    uint16_t canonical_ctrl_port() const noexcept { return ctrl_port_; }
-    int      actual_sndbuf_bytes() const noexcept { return actual_sndbuf_; }
-    size_t   syscalls_made()       const noexcept { return syscalls_; }
+    NativeSocket canonical_ctrl_fd()   const noexcept { return fds_[3]; }
+    uint16_t     canonical_ctrl_port() const noexcept { return ctrl_port_; }
+    int          actual_sndbuf_bytes() const noexcept { return actual_sndbuf_; }
+    size_t       syscalls_made()       const noexcept { return syscalls_; }
 
     static constexpr bool uses_unified_cmsg_socket() noexcept {
 #if defined(__linux__)
@@ -185,20 +616,63 @@ public:
             const ssize_t rc = ::sendmsg(fds_[3], &msg, 0);
             if (rc == static_cast<ssize_t>(len)) return CapacityPacedTxQueue::SendResult::SentOk;
         }
-#else
-        const int fd = fd_for_dscp(dscp);
-        // Connected XNU socket uses cached `inpcb` route & NECP verdict!
-        const ssize_t rc = ::send(fd, buf, len, 0);
-        if (rc == static_cast<ssize_t>(len)) return CapacityPacedTxQueue::SendResult::SentOk;
-#endif
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
             return CapacityPacedTxQueue::SendResult::WouldBlock;
         }
         return CapacityPacedTxQueue::SendResult::FatalError;
+#elif defined(_WIN32)
+        const NativeSocket fd = fd_for_dscp(dscp);
+        const int rc = ::send(fd, reinterpret_cast<const char*>(buf), static_cast<int>(len), 0);
+        if (rc == static_cast<int>(len)) return CapacityPacedTxQueue::SendResult::SentOk;
+        const int err = ::WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAENOBUFS) {
+            return CapacityPacedTxQueue::SendResult::WouldBlock;
+        }
+        return CapacityPacedTxQueue::SendResult::FatalError;
+#else
+        const NativeSocket fd = fd_for_dscp(dscp);
+        const ssize_t rc = ::send(fd, buf, len, 0);
+        if (rc == static_cast<ssize_t>(len)) return CapacityPacedTxQueue::SendResult::SentOk;
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+            return CapacityPacedTxQueue::SendResult::WouldBlock;
+        }
+        return CapacityPacedTxQueue::SendResult::FatalError;
+#endif
     }
 
-    // Sends up to 32 mixed-DSCP datagrams in ONE `sendmmsg` (Linux/Android) or fast `connect()+send()` loop (Darwin/iOS).
-    // `stamp_fn(uint8_t* pkt_bytes, size_t len)` is invoked right before kernel entry if needed.
+    // Non-blocking poll for incoming `C(t) / NACK` feedback datagram on `canonical_ctrl_fd()`, extracting `rx_dscp`.
+    size_t try_recv_ctrl(uint8_t* out_buf, size_t cap, uint8_t& out_rx_dscp) noexcept {
+        out_rx_dscp = 0u;
+        const NativeSocket fd = fds_[3];
+        if (fd == kInvalidNativeSocket) return 0u;
+#if defined(_WIN32)
+        const int rc = ::recv(fd, reinterpret_cast<char*>(out_buf), static_cast<int>(cap), 0);
+        return (rc > 0) ? static_cast<size_t>(rc) : 0u;
+#else
+        iovec iov{out_buf, cap};
+        alignas(8) uint8_t cbuf[128]{};
+        msghdr msg{};
+        msg.msg_iov        = &iov;
+        msg.msg_iovlen     = 1;
+        msg.msg_control    = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        const ssize_t rc = ::recvmsg(fd, &msg, MSG_DONTWAIT);
+        if (rc <= 0) return 0u;
+        for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
+#if defined(IP_RECVTOS)
+            if (cm->cmsg_level == IPPROTO_IP && (cm->cmsg_type == IP_RECVTOS
+#if defined(IP_TOS)
+                || cm->cmsg_type == IP_TOS
+#endif
+            )) {
+                out_rx_dscp = static_cast<uint8_t>((*reinterpret_cast<const uint8_t*>(CMSG_DATA(cm))) >> 2u);
+            }
+#endif
+        }
+        return static_cast<size_t>(rc);
+#endif
+    }
+
     template <typename StampFn>
     size_t send_mixed_batch(std::span<CapacityPacedTxQueue::QueuedDatagram*> batch,
                             bool& out_would_block,
@@ -255,60 +729,83 @@ public:
     }
 
 private:
-    static constexpr uint8_t kLinuxDefaultDscp = 32u; // CS4 (`AC_VI`) — covers 100% of U0 + U1 + ProactiveFEC in SafeAmpdu!
+    static constexpr uint8_t kLinuxDefaultDscp = 32u;
 
-    static int make_nonblocking_udp(int sndbuf_bytes, int& out_actual_sndbuf) noexcept {
-        const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-        if (fd < 0) return -1;
+    static void enable_recvtos_on_ctrl(NativeSocket fd) noexcept {
+#if defined(IP_RECVTOS)
+        const int one = 1;
+        (void)::setsockopt(fd, IPPROTO_IP, IP_RECVTOS, reinterpret_cast<const char*>(&one), sizeof(one));
+#else
+        (void)fd;
+#endif
+    }
+
+    static NativeSocket make_nonblocking_udp(int sndbuf_bytes, int& out_actual_sndbuf) noexcept {
+        const NativeSocket fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (fd == kInvalidNativeSocket) return kInvalidNativeSocket;
+#if defined(_WIN32)
+        disable_win32_udp_connreset(fd);
+        (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf_bytes), sizeof(sndbuf_bytes));
+        int optlen = sizeof(out_actual_sndbuf);
+        (void)::getsockopt(fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&out_actual_sndbuf), &optlen);
+        u_long nb = 1;
+        (void)::ioctlsocket(fd, FIONBIO, &nb);
+#else
         (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf_bytes, sizeof(sndbuf_bytes));
         socklen_t optlen = sizeof(out_actual_sndbuf);
         (void)::getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &out_actual_sndbuf, &optlen);
         const int fl = ::fcntl(fd, F_GETFL, 0);
         if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+#endif
         return fd;
     }
 
-    static uint16_t query_local_port(int fd) noexcept {
+    static uint16_t query_local_port(NativeSocket fd) noexcept {
         sockaddr_in loc{};
+#if defined(_WIN32)
+        int len = sizeof(loc);
+#else
         socklen_t len = sizeof(loc);
+#endif
         if (::getsockname(fd, reinterpret_cast<sockaddr*>(&loc), &len) == 0) {
             return ntohs(loc.sin_port);
         }
         return 0u;
     }
 
-    int fd_for_dscp(uint8_t dscp) const noexcept {
+    NativeSocket fd_for_dscp(uint8_t dscp) const noexcept {
         if (dscp >= 48u) return fds_[3];
         if (dscp >= 32u) return fds_[2];
         if (dscp >= 8u)  return fds_[1];
         return fds_[0];
     }
 
-    std::array<int, 4> fds_{-1, -1, -1, -1};
-    uint16_t           ctrl_port_     = 0u;
-    int                actual_sndbuf_ = 0;
-    size_t             syscalls_      = 0u;
+    std::array<NativeSocket, 4> fds_{kInvalidNativeSocket, kInvalidNativeSocket, kInvalidNativeSocket, kInvalidNativeSocket};
+    uint16_t                    ctrl_port_     = 0u;
+    int                         actual_sndbuf_ = 0;
+    size_t                      syscalls_      = 0u;
+#if defined(_WIN32)
+    HANDLE                      qos_handle_    = nullptr;
+    std::array<QOS_FLOWID, 4>   qos_flows_{0, 0, 0, 0};
+#endif
 };
 
-// Clock-Drift-Compensated Sliding Lower-Envelope One-Way Queueing Delay Estimator (`Audit §3`):
-// Eliminates both arbitrary initial epoch offset between unsynchronized Phone & Mac crystals AND linear/thermal
-// quartz skew (`+-20..80 ppm`), exposing true EDCA / MAC-retx / AWDL queueing stalls that naive `Frame Span`
-// (`t_rx(last) - t_rx(first)`) falsely compresses when buffered packets burst out together after a stall!
+// Clock-Drift-Compensated Sliding Lower-Envelope One-Way Queueing Delay Estimator (`Audit §3`, `T24`):
 class OneWayDelayEnvelope {
 public:
     struct Sample {
-        uint64_t tx_ns        = 0ull; // Sender monotonic timestamp right before syscall
-        uint64_t tx_birth_ns  = 0ull; // Frame birth timestamp on sender
-        uint64_t rx_ns        = 0ull; // Receiver monotonic timestamp right after `recvmsg`
+        uint64_t tx_ns        = 0ull;
+        uint64_t tx_birth_ns  = 0ull;
+        uint64_t rx_ns        = 0ull;
         uint32_t frame_id     = 0u;
-        bool     is_critical  = true; // `U0`, `U1`, or FEC/Control (`sub != 2`)
+        bool     is_critical  = true;
     };
 
     struct Result {
         double              skew_ppm = 0.0;
-        std::vector<double> pkt_queue_delay_ms;       // Per-packet `d_k >= 0` (ms)
-        std::vector<double> frame_first_qdel_ms;      // Queueing delay of 1st packet of each frame (ms)
-        std::vector<double> frame_delivery_u0u1_ms;   // True `t_rx(last U0U1) - (t_birth + baseline)` (ms)
+        std::vector<double> pkt_queue_delay_ms;
+        std::vector<double> frame_first_qdel_ms;
+        std::vector<double> frame_delivery_u0u1_ms;
     };
 
     static Result analyze(std::span<const Sample> samples) {
@@ -332,8 +829,6 @@ public:
             if (t_s > max_t_sec) max_t_sec = t_s;
         }
 
-        // 1) Quartz-bounded (`|alpha| <= 100 ppm`) Theil-Sen median slope over `200 ms` bucket minima:
-        //    Immune to initial/mid/final AWDL 100 ms stalls (`< 29%` stalled buckets) AND short-trace boundary bias!
         double alpha_ns_per_sec = 0.0;
         if (max_t_sec >= 0.40) {
             constexpr double kBucketSec = 0.20;
@@ -355,8 +850,8 @@ public:
                 for (size_t j = i + 1u; j < valid_bkts.size(); ++j) {
                     const double dt = valid_bkts[j].t_sec - valid_bkts[i].t_sec;
                     if (dt < 0.35) continue;
-                    const double sl = (valid_bkts[j].off_ns - valid_bkts[i].off_ns) / dt; // ns/sec (1000 ns/s == 1 ppm)
-                    if (std::abs(sl) <= 100'000.0) { // physical quartz bound: +-100 ppm
+                    const double sl = (valid_bkts[j].off_ns - valid_bkts[i].off_ns) / dt;
+                    if (std::abs(sl) <= 100'000.0) {
                         slopes.push_back(sl);
                     }
                 }
@@ -368,8 +863,6 @@ public:
         }
         res.skew_ppm = alpha_ns_per_sec * 1e-3;
 
-        // 2) Deskew all offsets and compute `1.0 s`-bucketed piecewise minimum floor (absorbs slow thermal quartz curve
-        //    while keeping `100%` of 5-150 ms EDCA/AWDL stalls intact!)
         constexpr double kFloorWinSec = 1.0;
         const size_t n_fw = static_cast<size_t>(std::max(0.0, max_t_sec) / kFloorWinSec) + 1u;
         std::vector<double> win_min(n_fw, 1e30);
@@ -383,7 +876,6 @@ public:
             const size_t w = std::min<size_t>(n_fw - 1u, static_cast<size_t>(std::max(0.0, pts[i].t_sec) / kFloorWinSec));
             if (dsk < win_min[w]) win_min[w] = dsk;
         }
-        // Smooth adjacent 1.0s floor buckets within +-30 us (`30 ppm * 1 s`) so an entire 1.0s congestion burst never lifts the floor!
         for (size_t w = 0u; w < n_fw; ++w) {
             if (win_min[w] > 1e29) win_min[w] = global_deskew_min;
         }

@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -7,21 +6,27 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <set>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <vector>
+#endif
 #if defined(__linux__)
 #include <sched.h>
 #endif
 
+#include "ullc/shm_coordinator.hpp"
 #include "ullc/udp_transport.hpp"
 
 namespace {
 
 constexpr uint32_t kProbeMagic    = 0x344D5042u; // "BPM4"
+constexpr uint32_t kCtrlEchoMagic = 0x354D5443u; // "CTM5" — Gate M5 Duplex C(t) CS6 echo
 constexpr uint32_t kPhaseEndMagic = 0xFFFFFFFFu;
 constexpr uint32_t kMaxPhases     = 5u;
 
@@ -42,6 +47,23 @@ inline uint64_t read_u64_le(const uint8_t* p) noexcept {
     return static_cast<uint64_t>(read_u32_le(p)) | (static_cast<uint64_t>(read_u32_le(p + 4u)) << 32u);
 }
 
+inline void write_u16_le(uint8_t* p, uint16_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+inline void write_u32_le(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+inline void write_u64_le(uint8_t* p, uint64_t v) noexcept {
+    write_u32_le(p + 0u, static_cast<uint32_t>(v & 0xFFFFFFFFull));
+    write_u32_le(p + 4u, static_cast<uint32_t>(v >> 32u));
+}
+
 struct FrameWindow {
     uint64_t first_rx_ns      = 0ull;
     uint64_t last_rx_ns       = 0ull;
@@ -49,7 +71,7 @@ struct FrameWindow {
     uint16_t expected_pkts    = 0u;
     uint16_t rx_pkts          = 0u;
     uint16_t rx_u0u1_pkts     = 0u;
-    uint16_t exp_u0u1_pkts    = 0u;
+    bool     ctrl_sent        = false;
 };
 
 struct PhaseStats {
@@ -62,8 +84,8 @@ struct PhaseStats {
 
     uint64_t prev_rx_ns          = 0ull;
     uint32_t cur_ampdu_train     = 0u;
-    std::vector<uint32_t> ampdu_trains;       // consecutive packets arriving within <= 35 us (1 Wi-Fi A-MPDU!)
-    std::vector<uint32_t> u0_ampdu_trains;    // A-MPDU trains specifically during U0 sublayer!
+    std::vector<uint32_t> ampdu_trains;
+    std::vector<uint32_t> u0_ampdu_trains;
     uint64_t prev_u0_rx_ns       = 0ull;
     uint32_t cur_u0_train        = 0u;
 
@@ -72,15 +94,16 @@ struct PhaseStats {
     uint32_t min_seq             = 0u;
     size_t   out_of_order_pkts   = 0u;
     size_t   max_burst_gap       = 0u;
-    std::vector<uint32_t> rx_seqs;            // exact received sequence numbers to compute true post-WMM-reorder erasures!
-    std::vector<uint8_t>  rx_seq_sub;         // sublayer of each received sequence
-    std::vector<uint32_t> burst_loss_lengths; // TRUE erasure burst lengths (excluding WMM CS4-ahead-of-CS0 reordering!)
+    std::vector<uint32_t> rx_seqs;
+    std::vector<uint8_t>  rx_seq_sub;
+    std::vector<uint32_t> burst_loss_lengths;
     std::set<uint16_t>    seen_src_ports;
-    uint16_t stream_id           = 0u;
-    uint16_t advertised_ctrl_port= 0u;
-    size_t   gaps_gt_25ms        = 0u;
-    size_t   gaps_gt_80ms        = 0u; // AWDL 100-150 ms off-channel blackout signature!
-    double   max_silence_ms      = 0.0;
+    uint16_t stream_id            = 0u;
+    uint16_t advertised_ctrl_port = 0u;
+    size_t   ctrl_echoes_sent     = 0u;
+    size_t   gaps_gt_25ms         = 0u;
+    size_t   gaps_gt_80ms         = 0u;
+    double   max_silence_ms       = 0.0;
 
     std::vector<ullc::OneWayDelayEnvelope::Sample> owd_samples;
     std::map<uint32_t, FrameWindow> frames;
@@ -110,6 +133,7 @@ uint32_t pct_u32(std::vector<uint32_t> v, double p) {
 } // namespace
 
 int main(int argc, char** argv) {
+    ullc::configure_realtime_pacer_thread();
 #if defined(__linux__)
     {
         cpu_set_t mask;
@@ -120,131 +144,68 @@ int main(int argc, char** argv) {
 #endif
     uint16_t listen_port    = 51220u;
     int      idle_timeout_s = 10;
+    bool     echo_ctrl_cs6  = true;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             listen_port = static_cast<uint16_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--timeout-sec") == 0 && i + 1 < argc) {
             idle_timeout_s = std::max(2, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--no-ctrl-echo") == 0) {
+            echo_ctrl_cs6 = false;
         }
     }
 
-    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        std::perror("socket");
-        return 1;
+    ullc::ControlFeedbackSender ctrl_tx{};
+    if (echo_ctrl_cs6) {
+        (void)ctrl_tx.open();
     }
-
-    const int one = 1;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    const int rcvbuf = 4 * 1024 * 1024;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-
-    bool has_recvtos = false;
-#if defined(IP_RECVTOS)
-    if (::setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof(one)) == 0) {
-        has_recvtos = true;
-    }
-#endif
-
-    sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port        = htons(listen_port);
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-        std::perror("bind");
-        ::close(fd);
-        return 1;
-    }
-
-    std::printf("[Gate M4 BurstProbe RX] Listening on UDP *:%u | IP_RECVTOS=%s | IdleTimeout=%d s\n",
-                unsigned(listen_port), has_recvtos ? "ENABLED" : "UNAVAILABLE", idle_timeout_s);
-    std::fflush(stdout);
+    ullc::UllcSharedTdmaRegistry tdma_reg{};
+    (void)tdma_reg.open();
 
     std::array<PhaseStats, kMaxPhases> stats{};
     bool started = false;
     uint64_t last_pkt_ns = mono_ns();
 
-    uint8_t buf[2048];
-    alignas(8) uint8_t cbuf[256];
-
-    while (true) {
-        pollfd pfd{fd, POLLIN, 0};
-        const int wait_ms = started ? 1500 : (idle_timeout_s * 1000);
-        const int prc = ::poll(&pfd, 1, wait_ms);
-        if (prc == 0) {
-            if (started || (mono_ns() - last_pkt_ns) >= static_cast<uint64_t>(idle_timeout_s) * 1'000'000'000ULL) {
-                break;
-            }
-            continue;
-        }
-        if (prc < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-
-        sockaddr_in peer{};
-        iovec iov{buf, sizeof(buf)};
-        msghdr msg{};
-        msg.msg_name       = &peer;
-        msg.msg_namelen    = sizeof(peer);
-        msg.msg_iov        = &iov;
-        msg.msg_iovlen     = 1;
-        msg.msg_control    = cbuf;
-        msg.msg_controllen = sizeof(cbuf);
-
-        const ssize_t n = ::recvmsg(fd, &msg, 0);
-        const uint64_t rx_ns = mono_ns();
-        if (n < 44) continue;
-        if (read_u32_le(buf + 0u) != kProbeMagic) continue;
+    auto ingest_packet = [&](const uint8_t* buf, size_t n, const sockaddr_in& peer, uint8_t rx_dscp, uint64_t rx_ns) -> bool {
+        if (n < 44u) return false;
+        if (read_u32_le(buf + 0u) != kProbeMagic) return false;
 
         const uint32_t phase_id = read_u32_le(buf + 4u);
         if (phase_id == kPhaseEndMagic) {
-            break;
+            return true; // signal end-of-run
         }
-        if (phase_id >= kMaxPhases) continue;
+        if (phase_id >= kMaxPhases) return false;
 
         started     = true;
         last_pkt_ns = rx_ns;
 
-        uint8_t rx_tos = 0u;
-        for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
-#if defined(IP_RECVTOS)
-            if (cm->cmsg_level == IPPROTO_IP && (cm->cmsg_type == IP_RECVTOS
-#if defined(IP_TOS)
-                || cm->cmsg_type == IP_TOS
-#endif
-            )) {
-                rx_tos = *reinterpret_cast<const uint8_t*>(CMSG_DATA(cm));
-            }
-#endif
-        }
-        const uint8_t rx_dscp = rx_tos >> 2u;
-
         const uint32_t frame_id    = read_u32_le(buf +  8u);
+        const uint16_t pi          = read_u16_le(buf + 12u);
         const uint16_t tot_f       = read_u16_le(buf + 14u);
         const uint8_t  sub         = std::min<uint8_t>(4u, buf[16]);
         const uint8_t  tx_dscp     = buf[17];
         const uint8_t  topo        = buf[18];
         const uint64_t tx_send_ns  = read_u64_le(buf + 20u);
         const uint32_t seq         = read_u32_le(buf + 28u);
+        const uint16_t sid         = read_u16_le(buf + 32u);
+        const uint16_t ctrl_port   = read_u16_le(buf + 34u);
         const uint64_t tx_birth_ns = read_u64_le(buf + 36u);
 
         PhaseStats& ps = stats[phase_id];
         if (tx_send_ns != 0ull) {
             ps.owd_samples.push_back({tx_send_ns, tx_birth_ns, rx_ns, frame_id, sub != 2u});
         }
-        ps.topo_code = topo;
+        ps.topo_code            = topo;
         ps.seen_src_ports.insert(ntohs(peer.sin_port));
-        ps.stream_id            = read_u16_le(buf + 32u);
-        ps.advertised_ctrl_port = read_u16_le(buf + 34u);
+        ps.stream_id            = sid;
+        ps.advertised_ctrl_port = ctrl_port;
         ++ps.rx_pkts_sub[sub];
         ps.last_tx_dscp[sub] = tx_dscp;
         ps.last_rx_dscp[sub] = rx_dscp;
         if (rx_dscp == tx_dscp) ++ps.dscp_preserved[sub];
         if (tx_dscp != 0u && rx_dscp == 0u) ++ps.dscp_bleached0[sub];
 
-        // Inter-packet arrival & Wi-Fi A-MPDU micro-train detection (<= 35 us = unpacked from same hardware A-MPDU!)
         if (ps.prev_rx_ns != 0ull) {
             const uint64_t dt_ns = rx_ns - ps.prev_rx_ns;
             const double   dt_ms = static_cast<double>(dt_ns) * 1e-6;
@@ -297,13 +258,154 @@ int main(int argc, char** argv) {
         }
         fw.last_rx_ns = std::max(fw.last_rx_ns, rx_ns);
         ++fw.rx_pkts;
-        if (sub != 2u) { // U0, U1, or UrgentRepair
+        if (sub != 2u) {
             fw.last_u0u1_rx_ns = std::max(fw.last_u0u1_rx_ns, rx_ns);
             ++fw.rx_u0u1_pkts;
         }
+
+        // Send duplex `C(t)` feedback packet (`CS6` / Windows `QoS2 QOSTrafficTypeControl`) once per frame
+        // upon receiving the first packet of each frame (or mid-frame `pi == 0`) to measure true `C(t)` RTT & DSCP!
+        if (echo_ctrl_cs6 && ctrl_port != 0u && !fw.ctrl_sent && (pi == 0u || fw.rx_u0u1_pkts == 4u)) {
+            fw.ctrl_sent = true;
+            tdma_reg.heartbeat_stream_owner(sid, rx_ns);
+            const auto assign = tdma_reg.compute_assignment(sid, rx_ns);
+
+            uint8_t cmsg_pkt[32]{};
+            write_u32_le(cmsg_pkt +  0u, kCtrlEchoMagic);
+            write_u32_le(cmsg_pkt +  4u, phase_id);
+            write_u32_le(cmsg_pkt +  8u, frame_id);
+            write_u16_le(cmsg_pkt + 12u, sid);
+            cmsg_pkt[14] = 48u; // Expected TX DSCP (`CS6`)
+            cmsg_pkt[15] = static_cast<uint8_t>(assign.active_count);
+            write_u64_le(cmsg_pkt + 16u, tx_send_ns); // Echo sender timestamp for exact 1-clock RTT on phone!
+            write_u32_le(cmsg_pkt + 24u, assign.phase_offset_us);
+            write_u32_le(cmsg_pkt + 28u, 0x1Fu);      // 5-slot `ack_slot_mask`
+
+            sockaddr_in ctrl_dst = peer;
+            ctrl_dst.sin_port    = htons(ctrl_port);
+            if (ctrl_tx.send_cs6(ctrl_dst, cmsg_pkt, sizeof(cmsg_pkt))) {
+                ++ps.ctrl_echoes_sent;
+            }
+        }
+        return false;
+    };
+
+#if defined(_WIN32)
+    ullc::Win32UdpIocpRxPool rx_pool{};
+    if (!rx_pool.open(listen_port)) {
+        std::fprintf(stderr, "[BurstProbe RX] Failed to open Win32 IOCP WSARecvMsg pool on port %u\n", unsigned(listen_port));
+        return 1;
+    }
+    std::printf("[Gate M4/M5 BurstProbe RX] Win32 IOCP WSARecvMsg(64) on UDP *:%u | IP_RECVTOS=%s | QoS2_CS6=%s | IdleTimeout=%d s\n",
+                unsigned(listen_port),
+                rx_pool.has_recvtos() ? "ENABLED" : "UNAVAILABLE",
+                echo_ctrl_cs6 ? "ENABLED" : "OFF",
+                idle_timeout_s);
+    std::fflush(stdout);
+
+    std::array<ullc::Win32UdpIocpRxPool::ReceivedDatagram, ullc::Win32UdpIocpRxPool::kMaxBatch> batch{};
+    bool done = false;
+    while (!done) {
+        const uint32_t wait_ms = started ? 1500u : static_cast<uint32_t>(idle_timeout_s * 1000);
+        const size_t got = rx_pool.reap_batch(batch, wait_ms);
+        const uint64_t rx_ns = mono_ns();
+        if (got == 0u) {
+            if (started || (rx_ns - last_pkt_ns) >= static_cast<uint64_t>(idle_timeout_s) * 1'000'000'000ULL) {
+                break;
+            }
+            continue;
+        }
+        for (size_t i = 0u; i < got; ++i) {
+            if (ingest_packet(batch[i].data, batch[i].len, batch[i].peer, batch[i].rx_dscp, rx_ns)) {
+                done = true;
+            }
+            rx_pool.repost_slot(batch[i].slot_id);
+        }
+    }
+    rx_pool.close();
+#else
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        std::perror("socket");
+        return 1;
+    }
+    const int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    const int rcvbuf = 4 * 1024 * 1024;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+    bool has_recvtos = false;
+#if defined(IP_RECVTOS)
+    if (::setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof(one)) == 0) {
+        has_recvtos = true;
+    }
+#endif
+
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(listen_port);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::perror("bind");
+        ::close(fd);
+        return 1;
     }
 
+    std::printf("[Gate M4/M5 BurstProbe RX] Listening on UDP *:%u | IP_RECVTOS=%s | DuplexCtrlCS6=%s | IdleTimeout=%d s\n",
+                unsigned(listen_port), has_recvtos ? "ENABLED" : "UNAVAILABLE",
+                echo_ctrl_cs6 ? "ENABLED" : "OFF", idle_timeout_s);
+    std::fflush(stdout);
+
+    uint8_t buf[2048];
+    alignas(8) uint8_t cbuf[256];
+
+    while (true) {
+        pollfd pfd{fd, POLLIN, 0};
+        const int wait_ms = started ? 1500 : (idle_timeout_s * 1000);
+        const int prc = ::poll(&pfd, 1, wait_ms);
+        if (prc == 0) {
+            if (started || (mono_ns() - last_pkt_ns) >= static_cast<uint64_t>(idle_timeout_s) * 1'000'000'000ULL) {
+                break;
+            }
+            continue;
+        }
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        sockaddr_in peer{};
+        iovec iov{buf, sizeof(buf)};
+        msghdr msg{};
+        msg.msg_name       = &peer;
+        msg.msg_namelen    = sizeof(peer);
+        msg.msg_iov        = &iov;
+        msg.msg_iovlen     = 1;
+        msg.msg_control    = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+
+        const ssize_t n = ::recvmsg(fd, &msg, 0);
+        const uint64_t rx_ns = mono_ns();
+        if (n < 44) continue;
+
+        uint8_t rx_tos = 0u;
+        for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
+#if defined(IP_RECVTOS)
+            if (cm->cmsg_level == IPPROTO_IP && (cm->cmsg_type == IP_RECVTOS
+#if defined(IP_TOS)
+                || cm->cmsg_type == IP_TOS
+#endif
+            )) {
+                rx_tos = *reinterpret_cast<const uint8_t*>(CMSG_DATA(cm));
+            }
+#endif
+        }
+        if (ingest_packet(buf, static_cast<size_t>(n), peer, static_cast<uint8_t>(rx_tos >> 2u), rx_ns)) {
+            break;
+        }
+    }
     ::close(fd);
+#endif
 
     static const char* kPhaseNames[kMaxPhases] = {
         "P0_FlatCS4_Paced",
@@ -314,17 +416,18 @@ int main(int argc, char** argv) {
     };
     static const char* kTopoDesc[4] = {
         "LOOPBACK_KERNEL_ONLY (127.0.0.1 / lo — socket/syscall test ONLY; NOT over-the-air WMM/NAT!)",
-        "TOPOLOGY_A_STUDIO_ETH (Phone Wi-Fi -> Router -> PC Ethernet: 1.0x R airtime, canonical Gate M4)",
+        "TOPOLOGY_A_STUDIO_ETH (Phone Wi-Fi -> Router -> PC Ethernet: 1.0x R airtime, canonical Gate M4/M5)",
         "TOPOLOGY_B_WIFI_RELAY (Phone Wi-Fi -> Router -> Laptop Wi-Fi: >=2.0x R airtime + AP AC_VI preemption)",
-        "LIVE_LAN_UNSPECIFIED  (Specify --topology studio_eth or wifi_relay for Gate M4 certification)"
+        "LIVE_LAN_UNSPECIFIED  (Specify --topology studio_eth or wifi_relay for Gate M4/M5 certification)"
     };
 
     uint8_t seen_topo = 0u;
     for (const auto& ps : stats) {
         if (ps.rx_pkts_sub[0] > 0u) { seen_topo = std::min<uint8_t>(3u, ps.topo_code); break; }
     }
-    std::printf("\n==================== GATE M4 ULLC BURST PROBE REPORT ====================\n");
-    std::printf("[Transport ] %s\n", kTopoDesc[seen_topo]);
+    std::printf("\n==================== GATE M4/M5 ULLC BURST PROBE REPORT ====================\n");
+    std::printf("[Transport ] %s | QoS2_CS6_Flow=%s\n",
+                kTopoDesc[seen_topo], ctrl_tx.qos2_active() ? "ACTIVE" : "FALLBACK/OFF");
     for (uint32_t pid = 0u; pid < kMaxPhases; ++pid) {
         PhaseStats& ps = stats[pid];
         if (ps.cur_ampdu_train > 0u) ps.ampdu_trains.push_back(ps.cur_ampdu_train);
@@ -335,7 +438,6 @@ int main(int argc, char** argv) {
         if (rx_tot == 0u) continue;
 
         const size_t exp_tot = ps.has_seq ? static_cast<size_t>(ps.max_seq - ps.min_seq + 1u) : rx_tot;
-        // Compute TRUE post-reorder packet erasures via exact sequence bitmap (immune to WMM CS4 overtaking CS0!)
         ps.burst_loss_lengths.clear();
         ps.max_burst_gap = 0u;
         size_t true_lost_pkts = 0u;
@@ -379,8 +481,9 @@ int main(int argc, char** argv) {
             return c;
         };
         auto owd = ullc::OneWayDelayEnvelope::analyze(ps.owd_samples);
-        std::printf("\n[%s] Stream=%u (CtrlPort=%u, src_ports=%zu) | RX=%zu/%zu (loss=%.2f%%, max_burst=%zu, OoO=%zu) | Silence max=%.2f ms (>=80ms AWDL:%zu)\n",
-                    kPhaseNames[pid], unsigned(ps.stream_id), unsigned(ps.advertised_ctrl_port), ps.seen_src_ports.size(),
+        std::printf("\n[%s] Stream=%u (CtrlPort=%u, src_ports=%zu, C(t)_sent=%zu) | RX=%zu/%zu (loss=%.2f%%, max_burst=%zu, OoO=%zu) | Silence max=%.2f ms (>=80ms AWDL:%zu)\n",
+                    kPhaseNames[pid], unsigned(ps.stream_id), unsigned(ps.advertised_ctrl_port),
+                    ps.seen_src_ports.size(), ps.ctrl_echoes_sent,
                     rx_tot, exp_tot, loss_pct, ps.max_burst_gap, ps.out_of_order_pkts,
                     ps.max_silence_ms, ps.gaps_gt_80ms);
         std::printf("  [Burst Loss ] Events=%zu | N(L>=1)=%zu, N(L>=2)=%zu, N(L>=4)=%zu, N(L>=8)=%zu, N(L>=16)=%zu\n",

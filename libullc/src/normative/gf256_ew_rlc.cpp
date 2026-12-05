@@ -2,8 +2,14 @@
 
 #if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
 #include <arm_neon.h>
-#elif defined(__SSSE3__)
+#elif defined(__SSSE3__) || defined(_M_X64) || defined(_M_AMD64)
+#define ULLC_HAS_X86_SSSE3 1
 #include <tmmintrin.h>
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to alignas(16)
 #endif
 
 #include <algorithm>
@@ -107,6 +113,10 @@ inline uint32_t fnv1a_32_wire(const uint8_t* data, size_t len, uint32_t hash = 0
 inline uint32_t ctz_u64_nz(uint64_t x) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     return static_cast<uint32_t>(__builtin_ctzll(x));
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64) || defined(_M_ARM64))
+    unsigned long idx = 0ul;
+    _BitScanForward64(&idx, x);
+    return static_cast<uint32_t>(idx);
 #else
     uint32_t n = 0u;
     while ((x & 1ull) == 0ull) { x >>= 1u; ++n; }
@@ -147,7 +157,21 @@ void gf256_mul_add_region(uint8_t* dst, const uint8_t* src, uint8_t coeff, size_
         for (; i + 16u <= len; i += 16u) {
             vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), vld1q_u8(src + i)));
         }
-#elif defined(__SSSE3__)
+#elif defined(ULLC_HAS_X86_SSSE3)
+        for (; i + 64u <= len; i += 64u) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i +  0u),
+                             _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i +  0u)),
+                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i +  0u))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 16u),
+                             _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i + 16u)),
+                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16u))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 32u),
+                             _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i + 32u)),
+                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 32u))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 48u),
+                             _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i + 48u)),
+                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 48u))));
+        }
         for (; i + 16u <= len; i += 16u) {
             const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
             const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
@@ -186,10 +210,34 @@ void gf256_mul_add_region(uint8_t* dst, const uint8_t* src, uint8_t coeff, size_
         const uint8x16_t p = veorq_u8(vqtbl1q_u8(tbl_lo, vandq_u8(s, mask0f)), vqtbl1q_u8(tbl_hi, vshrq_n_u8(s, 4)));
         vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), p));
     }
-#elif defined(__SSSE3__)
+#elif defined(ULLC_HAS_X86_SSSE3)
     const __m128i tbl_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(rom.mul_lo[coeff]));
     const __m128i tbl_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(rom.mul_hi[coeff]));
     const __m128i mask0f = _mm_set1_epi8(0x0F);
+    for (; i + 64u <= len; i += 64u) {
+        const __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i +  0u));
+        const __m128i s1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16u));
+        const __m128i s2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 32u));
+        const __m128i s3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 48u));
+
+        const __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, _mm_and_si128(s0, mask0f)),
+                                         _mm_shuffle_epi8(tbl_hi, _mm_and_si128(_mm_srli_epi16(s0, 4), mask0f)));
+        const __m128i p1 = _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, _mm_and_si128(s1, mask0f)),
+                                         _mm_shuffle_epi8(tbl_hi, _mm_and_si128(_mm_srli_epi16(s1, 4), mask0f)));
+        const __m128i p2 = _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, _mm_and_si128(s2, mask0f)),
+                                         _mm_shuffle_epi8(tbl_hi, _mm_and_si128(_mm_srli_epi16(s2, 4), mask0f)));
+        const __m128i p3 = _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, _mm_and_si128(s3, mask0f)),
+                                         _mm_shuffle_epi8(tbl_hi, _mm_and_si128(_mm_srli_epi16(s3, 4), mask0f)));
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i +  0u),
+                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i +  0u)), p0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 16u),
+                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i + 16u)), p1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 32u),
+                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i + 32u)), p2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 48u),
+                         _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i + 48u)), p3));
+    }
     for (; i + 16u <= len; i += 16u) {
         const __m128i s  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
         const __m128i lo = _mm_and_si128(s, mask0f);
@@ -223,7 +271,7 @@ void gf256_mul_scale_region(uint8_t* buf, uint8_t coeff, size_t len) noexcept {
         const uint8x16_t s = vld1q_u8(buf + i);
         vst1q_u8(buf + i, veorq_u8(vqtbl1q_u8(tbl_lo, vandq_u8(s, mask0f)), vqtbl1q_u8(tbl_hi, vshrq_n_u8(s, 4))));
     }
-#elif defined(__SSSE3__)
+#elif defined(ULLC_HAS_X86_SSSE3)
     const __m128i tbl_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(rom.mul_lo[coeff]));
     const __m128i tbl_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(rom.mul_hi[coeff]));
     const __m128i mask0f = _mm_set1_epi8(0x0F);
@@ -783,14 +831,8 @@ bool EwRlcDecoder::ingest_repair_packet(std::span<const uint8_t> datagram, std::
     return true;
 }
 
-inline uint32_t ctz_u64_nz(uint64_t x) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-    return static_cast<uint32_t>(__builtin_ctzll(x));
-#else
-    uint32_t n = 0u;
-    while ((x & 1ull) == 0ull) { x >>= 1u; ++n; }
-    return n;
+#if defined(_MSC_VER)
+#pragma warning(pop)
 #endif
-}
 
 } // namespace ullc

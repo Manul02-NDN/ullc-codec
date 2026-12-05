@@ -17,7 +17,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(ULLC_BUILD_TESTS     "Build libullc deterministic unit tests" ON)
 option(ULLC_BUILD_LAB       "Build Gate M1 raw capture & RT-paced HW replay harness" ON)
-option(ULLC_BUILD_GPU_BENCH "Build standalone Metal / Vulkan 32x16 superblock microbenchmark" ${APPLE})
+set(_ULLC_DEFAULT_BENCH OFF)
+if(APPLE OR WIN32)
+  set(_ULLC_DEFAULT_BENCH ON)
+endif()
+option(ULLC_BUILD_GPU_BENCH "Build standalone CPU/GPU microbenchmarks (Gate M2/M3/M5)" ${_ULLC_DEFAULT_BENCH})
 
 find_package(Threads REQUIRED)
 
@@ -69,6 +73,9 @@ target_include_directories(ullc PUBLIC
   $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(ullc PUBLIC ullc_normative Threads::Threads)
+if(WIN32)
+  target_link_libraries(ullc PUBLIC ws2_32 qwave avrt)
+endif()
 
 if(MSVC)
   target_compile_options(ullc PRIVATE /W4 /WX /permissive-)
@@ -79,7 +86,7 @@ endif()
 # ==============================================================================
 # 3. Gate M1 Hardware Metrology & Replay Harness (ullc_lab)
 # ==============================================================================
-if(ULLC_BUILD_LAB)
+if(ULLC_BUILD_LAB AND NOT WIN32)
   set(ULLC_LAB_SOURCES
     lab/ullc_hw_replay.hpp
     lab/ullc_capture.hpp
@@ -144,7 +151,11 @@ if(ULLC_BUILD_GPU_BENCH)
   add_executable(ullc_bench_rans4_m3
     bench_gpu/host/bench_rans4_m3.cpp
   )
-  target_compile_options(ullc_bench_rans4_m3 PRIVATE -Wall -Wextra -Werror)
+  if(MSVC)
+    target_compile_options(ullc_bench_rans4_m3 PRIVATE /W4 /WX /permissive-)
+  else()
+    target_compile_options(ullc_bench_rans4_m3 PRIVATE -Wall -Wextra -Werror)
+  endif()
   target_link_libraries(ullc_bench_rans4_m3 PRIVATE ullc Threads::Threads)
   if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
     add_test(NAME ullc_rans4_m3_smoke COMMAND ullc_bench_rans4_m3 --smoke)
@@ -180,7 +191,11 @@ if(ULLC_BUILD_GPU_BENCH)
       add_executable(ullc_bench_vulkan_probe
         bench_gpu/host/bench_vulkan_probe.cpp
       )
-      target_compile_options(ullc_bench_vulkan_probe PRIVATE -Wall -Wextra -Werror)
+      if(MSVC)
+        target_compile_options(ullc_bench_vulkan_probe PRIVATE /W4 /WX /permissive-)
+      else()
+        target_compile_options(ullc_bench_vulkan_probe PRIVATE -Wall -Wextra -Werror)
+      endif()
       target_link_libraries(ullc_bench_vulkan_probe PRIVATE ullc Vulkan::Vulkan)
       if(ULLC_BUILD_TESTS)
         add_test(NAME ullc_vulkan_probe_smoke COMMAND ullc_bench_vulkan_probe --smoke)
@@ -190,22 +205,30 @@ if(ULLC_BUILD_GPU_BENCH)
 endif()
 
 # ==============================================================================
-# 6. Gate M4 Wireless Radio Reconnaissance Suite (ULLC Burst Probe TX & RX)
+# 6. Gate M4 & M5 Wireless Radio Reconnaissance Suite (ULLC Burst Probe TX & RX)
 # ==============================================================================
-if(UNIX)
+if(UNIX OR WIN32)
   add_executable(ullc_burst_probe_tx
     lab/burst_probe_tx.cpp
   )
-  target_compile_options(ullc_burst_probe_tx PRIVATE -Wall -Wextra -Werror)
+  if(MSVC)
+    target_compile_options(ullc_burst_probe_tx PRIVATE /W4 /WX /permissive-)
+  else()
+    target_compile_options(ullc_burst_probe_tx PRIVATE -Wall -Wextra -Werror)
+  endif()
   target_link_libraries(ullc_burst_probe_tx PRIVATE ullc Threads::Threads)
 
   add_executable(ullc_burst_probe_rx
     lab/burst_probe_rx.cpp
   )
-  target_compile_options(ullc_burst_probe_rx PRIVATE -Wall -Wextra -Werror)
+  if(MSVC)
+    target_compile_options(ullc_burst_probe_rx PRIVATE /W4 /WX /permissive-)
+  else()
+    target_compile_options(ullc_burst_probe_rx PRIVATE -Wall -Wextra -Werror)
+  endif()
   target_link_libraries(ullc_burst_probe_rx PRIVATE ullc Threads::Threads)
 
-  if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
+  if(UNIX AND ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
     add_test(
       NAME ullc_burst_probe_loopback_smoke
       COMMAND /bin/sh -c "$<TARGET_FILE:ullc_burst_probe_rx> --port 51299 --timeout-sec 5 & RX_PID=$!; sleep 0.2; $<TARGET_FILE:ullc_burst_probe_tx> --dst 127.0.0.1 --port 51299 --smoke; wait $RX_PID"

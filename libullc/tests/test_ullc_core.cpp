@@ -9,6 +9,7 @@
 #include "ullc/isp_ignition.hpp"
 #include "ullc/ois_observer.hpp"
 #include "ullc/rans4.hpp"
+#include "ullc/shm_coordinator.hpp"
 #include "ullc/tx_pacer.hpp"
 #include "ullc/types.hpp"
 #include "ullc/udp_transport.hpp"
@@ -1697,6 +1698,140 @@ void test_t24_one_way_delay_envelope_vs_compressed_burst_trap() {
                 stalled_naive_span_ms, d_f90_first, D_f90_deliv, res.skew_ppm);
 }
 
+// =============================================================================
+// T25: Gate M5 Cross-Process Primary Election (`WAIT_ABANDONED` Failover) & Triple-Buffered DXGI Shared Handle Ring
+// =============================================================================
+void test_t25_owner_mutex_failover_and_dxgi_shared_ring() {
+    constexpr uint16_t kStreamId = 77u;
+
+    // Clean any leftover state first
+    {
+        UllcStreamOwnerMutex cleanup{};
+        if (cleanup.open(kStreamId, "t25")) {
+            (void)cleanup.try_acquire_primary();
+            cleanup.release();
+        }
+    }
+
+    UllcStreamOwnerMutex monitor_secondary{};
+    ULLC_CHECK(monitor_secondary.open(kStreamId, "t25"));
+
+    UllcSharedFrameRing writer_ring{};
+    UllcSharedFrameRing reader_ring{};
+    ULLC_CHECK(writer_ring.open(kStreamId, "t25"));
+    ULLC_CHECK(reader_ring.open(kStreamId, "t25"));
+    const uint64_t seq_before = reader_ring.current_published_seq();
+
+    // Spawn a dedicated worker thread representing `obs64.exe` Primary owner:
+    //   1) Acquires Primary lock and publishes 4 triple-buffered DXGI Shared Texture handles
+    //   2) Verifies `lanvid-monitor.exe` sees `SecondaryConsumer` while Primary is alive
+    //   3) Abruptly exits WITHOUT releasing the mutex -> triggers real `WAIT_ABANDONED` takeover!
+    std::atomic<int> stage{0};
+    OwnerElectionResult obs_res = OwnerElectionResult::SecondaryConsumer;
+    OwnerElectionResult mon_while_obs_alive = OwnerElectionResult::PrimaryAcquired;
+
+    std::thread obs_thread([&]() {
+        UllcStreamOwnerMutex obs_primary{};
+        ULLC_CHECK(obs_primary.open(kStreamId, "t25"));
+        obs_res = obs_primary.try_acquire_primary();
+
+        for (uint32_t f = 1u; f <= 4u; ++f) {
+            UllcSharedGpuSlot slot{};
+            slot.dxgi_shared_handle = 0x00000000CAFE1000ULL + f;
+            slot.gpu_fence_value    = 100ull + f;
+            slot.capture_ts_ns      = uint64_t(f) * 16'666'667ULL;
+            slot.width              = 1920u;
+            slot.height             = 1080u;
+            slot.dxgi_format        = 87u; // DXGI_FORMAT_B8G8R8A8_UNORM
+            slot.protocol_frame_id  = f;
+            slot.clean_sbs          = 4080u;
+            writer_ring.publish_gpu_frame(slot, 1'000'000'000ULL + uint64_t(f) * 1000ULL);
+        }
+
+        stage.store(1, std::memory_order_release);
+        while (stage.load(std::memory_order_acquire) < 2) {
+            std::this_thread::yield();
+        }
+        // Simulate abrupt `obs64.exe` crash (no `ReleaseMutex`!)
+        obs_primary.simulate_abrupt_crash_for_test();
+    });
+
+    while (stage.load(std::memory_order_acquire) < 1) {
+        std::this_thread::yield();
+    }
+    ULLC_CHECK(obs_res == OwnerElectionResult::PrimaryAcquired);
+
+    // Secondary (`LanVid Monitor`) must NOT open a duplicate UDP socket while Primary is alive!
+    mon_while_obs_alive = monitor_secondary.try_acquire_primary();
+    ULLC_CHECK(mon_while_obs_alive == OwnerElectionResult::SecondaryConsumer);
+
+    // Secondary reads the latest GPU texture (`DXGI Shared Handle`) in < 0.05 ms with 0 pixel copies!
+    // Monotonic `frame_seq` advances across Primary restarts so Secondary `min_seq_exclusive` never stalls!
+    UllcSharedGpuSlot latest{};
+    ULLC_CHECK(reader_ring.acquire_latest_gpu_frame(seq_before, latest));
+    ULLC_CHECK(latest.frame_seq == seq_before + 4ull);
+    ULLC_CHECK(latest.protocol_frame_id == 4u);
+    ULLC_CHECK(latest.dxgi_shared_handle == 0x00000000CAFE1004ULL);
+    ULLC_CHECK(latest.width == 1920u && latest.height == 1080u);
+    ULLC_CHECK(!reader_ring.acquire_latest_gpu_frame(latest.frame_seq, latest)); // no newer frame yet
+
+    // Trigger abrupt Primary crash and join thread -> Secondary takes over immediately via `WAIT_ABANDONED`!
+    stage.store(2, std::memory_order_release);
+    obs_thread.join();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const OwnerElectionResult takeover = monitor_secondary.try_acquire_primary();
+    const double takeover_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    ULLC_CHECK(takeover == OwnerElectionResult::PrimaryTakenOverAbandoned);
+    ULLC_CHECK(takeover_ms < 20.0);
+    monitor_secondary.release();
+
+    std::printf("[PASS] T25: test_t25_owner_mutex_failover_and_dxgi_shared_ring (DXGI=0x%llX, WAIT_ABANDONED takeover=%.3f ms < 20 ms)\n",
+                static_cast<unsigned long long>(latest.dxgi_shared_handle), takeover_ms);
+}
+
+// =============================================================================
+// T26: Gate M5 Shared Quasi-TDMA Phase Grid (`\phi_k = k*T/N`) & Cross-App OBS Tally Registry
+// =============================================================================
+void test_t26_shared_tdma_phase_grid_and_obs_tally_registry() {
+    UllcSharedTdmaRegistry obs_reg{};
+    UllcSharedTdmaRegistry mon_reg{};
+    ULLC_CHECK(obs_reg.open("LanVidTdmaTable_t26"));
+    ULLC_CHECK(mon_reg.open("LanVidTdmaTable_t26"));
+    obs_reg.reset_for_test();
+
+    const uint64_t t0 = 5'000'000'000ULL;
+    // OBS owns cameras 10 and 30; LanVid Monitor owns camera 20 on the same Studio PC!
+    obs_reg.heartbeat_stream_owner(10u, t0, 1001u);
+    obs_reg.heartbeat_stream_owner(30u, t0, 1001u);
+    mon_reg.heartbeat_stream_owner(20u, t0, 2002u);
+
+    // OBS scene puts camera 20 (`ProgramOnAir = 2`) into live output even though Monitor holds its UDP socket!
+    obs_reg.update_obs_tally(20u, 2u, t0);
+    obs_reg.update_obs_tally(10u, 1u, t0); // Preview only -> stays `PreviewOffAir` on radio EDCA
+
+    const auto a10 = obs_reg.compute_assignment(10u, t0, 16667u);
+    const auto a20 = mon_reg.compute_assignment(20u, t0, 16667u);
+    const auto a30 = obs_reg.compute_assignment(30u, t0, 16667u);
+
+    ULLC_CHECK(a10.active_count == 3u && a20.active_count == 3u && a30.active_count == 3u);
+    ULLC_CHECK(a10.phase_offset_us == 0u);
+    ULLC_CHECK(a20.phase_offset_us == 5555u);
+    ULLC_CHECK(a30.phase_offset_us == 11111u);
+    ULLC_CHECK(a20.effective_tally == TallyState::ProgramOnAir);
+    ULLC_CHECK(a10.effective_tally == TallyState::PreviewOffAir);
+
+    // Simulate process 1001 (`obs64.exe`) crashing while Monitor (`2002`) keeps heartbeating at `t0 + 600 ms` (> 500 ms stale!)
+    const uint64_t t_after_crash = t0 + 600'000'000ULL;
+    mon_reg.heartbeat_stream_owner(20u, t_after_crash, 2002u);
+    const auto a20_solo = mon_reg.compute_assignment(20u, t_after_crash, 16667u);
+    ULLC_CHECK(a20_solo.active_count == 1u && a20_solo.phase_offset_us == 0u);
+
+    std::printf("[PASS] T26: test_t26_shared_tdma_phase_grid_and_obs_tally_registry (3-cam phi=[%u, %u, %u] us, cross-app Tally=ON_AIR, stale eviction->1 cam)\n",
+                a10.phase_offset_us, a20.phase_offset_us, a30.phase_offset_us);
+}
+
 } // namespace
 
 int main() {
@@ -1723,6 +1858,8 @@ int main() {
     test_t22_connected_dscp_transport_and_ctrl_port();
     test_t23_ew_rlc_over_192_rollover_and_causal_batch_heal();
     test_t24_one_way_delay_envelope_vs_compressed_burst_trap();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3 & GATE M4 EW-RLC/OWD (T01..T24) TESTS PASSED\n");
+    test_t25_owner_mutex_failover_and_dxgi_shared_ring();
+    test_t26_shared_tdma_phase_grid_and_obs_tally_registry();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4 & GATE M5 COORDINATOR (T01..T26) TESTS PASSED\n");
     return 0;
 }

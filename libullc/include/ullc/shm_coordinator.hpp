@@ -1,0 +1,544 @@
+#pragma once
+
+// Gate M5 Cross-Process Receiver Coordination (`obs-lanvid` + `LanVid Monitor`):
+//   1. `UllcStreamOwnerMutex` (`Local\LanVidUllcOwner_<stream_id>`):
+//      Elects strictly ONE Primary UDP/C(t) owner per `stream_id` on a Windows Studio PC.
+//      If the Primary (`obs64.exe`) exits or crashes, Windows NT hands `WAIT_ABANDONED` immediately (< 1 ms)
+//      to `lanvid-monitor.exe` so socket + `C(t)` ownership transfers seamlessly in < 20 ms with 1.0x Wi-Fi airtime.
+//   2. `UllcSharedFrameRing` (`Local\LanVidUllcShm_<stream_id>`, <= 4 KB):
+//      Lock-free triple-buffered `DXGI Shared Handle` (`ID3D11Texture2D`, `DXGI_FORMAT_B8G8R8A8_UNORM`) ring
+//      allowing secondary local apps to bind the already-reconstructed GPU texture in < 0.05 ms with 0 PCIe copies
+//      and 0 duplicate `rans4`/GPU decoding.
+//   3. `UllcSharedTdmaRegistry` (`Local\LanVidTdmaTable`, <= 1 KB):
+//      Shared multi-process camera registry & OBS Tally aggregator computing a unified collision-free Quasi-TDMA
+//      phase grid `\phi_k = floor(k * T_frame_us / N_active)` across all active cameras regardless of owning process.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "ullc/rans4.hpp"
+
+namespace ullc {
+
+enum class OwnerElectionResult : uint8_t {
+    SecondaryConsumer         = 0, // Another live local process owns the UDP socket & C(t) loop
+    PrimaryAcquired           = 1, // Cleanly elected Primary owner
+    PrimaryTakenOverAbandoned = 2  // Previous Primary crashed (`WAIT_ABANDONED`); immediately take over UDP socket!
+};
+
+class UllcStreamOwnerMutex {
+public:
+    UllcStreamOwnerMutex() noexcept = default;
+    UllcStreamOwnerMutex(const UllcStreamOwnerMutex&) = delete;
+    UllcStreamOwnerMutex& operator=(const UllcStreamOwnerMutex&) = delete;
+
+    ~UllcStreamOwnerMutex() { release(); }
+
+    bool open(uint16_t stream_id, const char* tag_suffix = "") noexcept {
+        release();
+        stream_id_ = stream_id;
+#if defined(_WIN32)
+        wchar_t wname[128]{};
+        if (tag_suffix && tag_suffix[0] != '\0') {
+            std::swprintf(wname, 128, L"Local\\LanVidUllcOwner_%u_%hs", unsigned(stream_id), tag_suffix);
+        } else {
+            std::swprintf(wname, 128, L"Local\\LanVidUllcOwner_%u", unsigned(stream_id));
+        }
+        mutex_ = ::CreateMutexW(nullptr, FALSE, wname);
+        return mutex_ != nullptr;
+#else
+        char path[128]{};
+        if (tag_suffix && tag_suffix[0] != '\0') {
+            std::snprintf(path, sizeof(path), "/tmp/lanvid_ullc_owner_%u_%s.lock", unsigned(stream_id), tag_suffix);
+        } else {
+            std::snprintf(path, sizeof(path), "/tmp/lanvid_ullc_owner_%u.lock", unsigned(stream_id));
+        }
+        fd_ = ::open(path, O_CREAT | O_RDWR, 0666);
+        return fd_ >= 0;
+#endif
+    }
+
+    OwnerElectionResult try_acquire_primary() noexcept {
+        if (owns_primary_) return OwnerElectionResult::PrimaryAcquired;
+#if defined(_WIN32)
+        if (!mutex_) return OwnerElectionResult::SecondaryConsumer;
+        const DWORD rc = ::WaitForSingleObject(mutex_, 0);
+        if (rc == WAIT_OBJECT_0) {
+            owns_primary_ = true;
+            return OwnerElectionResult::PrimaryAcquired;
+        }
+        if (rc == WAIT_ABANDONED) {
+            owns_primary_ = true;
+            return OwnerElectionResult::PrimaryTakenOverAbandoned;
+        }
+        return OwnerElectionResult::SecondaryConsumer;
+#else
+        if (fd_ < 0) return OwnerElectionResult::SecondaryConsumer;
+        if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) {
+            uint8_t prev_dirty = 0u;
+            (void)::pread(fd_, &prev_dirty, 1u, 0);
+            const uint8_t live_mark = 1u;
+            (void)::pwrite(fd_, &live_mark, 1u, 0);
+            owns_primary_ = true;
+            return (prev_dirty == 1u) ? OwnerElectionResult::PrimaryTakenOverAbandoned
+                                      : OwnerElectionResult::PrimaryAcquired;
+        }
+        return OwnerElectionResult::SecondaryConsumer;
+#endif
+    }
+
+    // Simulates an abrupt process/thread termination WITHOUT `ReleaseMutex`:
+    //   - On Windows: exiting a worker thread while holding `mutex_` (without `ReleaseMutex`) causes the NT kernel
+    //     to mark the mutex abandoned and wake the secondary waiter with `WAIT_ABANDONED` in < 0.1 ms!
+    //   - On POSIX: closing `fd_` without clearing `live_mark == 1u` releases `flock` immediately with dirty state.
+    void simulate_abrupt_crash_for_test() noexcept {
+#if defined(_WIN32)
+        // Intentionally omit `ReleaseMutex(mutex_)` — caller thread exits right after this to trigger real NT `WAIT_ABANDONED`!
+        mutex_ = nullptr;
+#else
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+        owns_primary_ = false;
+    }
+
+    void release() noexcept {
+#if defined(_WIN32)
+        if (mutex_) {
+            if (owns_primary_) {
+                (void)::ReleaseMutex(mutex_);
+            }
+            ::CloseHandle(mutex_);
+            mutex_ = nullptr;
+        }
+#else
+        if (fd_ >= 0) {
+            if (owns_primary_) {
+                const uint8_t clean_mark = 0u;
+                (void)::pwrite(fd_, &clean_mark, 1u, 0);
+                (void)::flock(fd_, LOCK_UN);
+            }
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+        owns_primary_ = false;
+    }
+
+    bool is_primary() const noexcept { return owns_primary_; }
+    uint16_t stream_id() const noexcept { return stream_id_; }
+
+private:
+    uint16_t stream_id_    = 0u;
+    bool     owns_primary_ = false;
+#if defined(_WIN32)
+    HANDLE   mutex_        = nullptr;
+#else
+    int      fd_           = -1;
+#endif
+};
+
+// ==============================================================================
+// Shared Triple-Buffered DXGI Texture Ring (`Local\LanVidUllcShm_<stream_id>`, <= 4 KB)
+// ==============================================================================
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+
+struct alignas(64) UllcSharedGpuSlot {
+    uint64_t dxgi_shared_handle = 0ull; // `IDXGIResource::GetSharedHandle` (`D3D11_RESOURCE_MISC_SHARED`)
+    uint64_t gpu_fence_value    = 0ull; // Optional `ID3D11Fence` monotonic value
+    uint64_t frame_seq          = 0ull; // Monotonic published sequence >= 1
+    uint64_t capture_ts_ns      = 0ull; // Camera timestamp
+    uint64_t publish_qpc_ns     = 0ull; // Studio PC monotonic timestamp when GPU CS 5.0 finished
+    uint32_t width              = 0u;
+    uint32_t height             = 0u;
+    uint32_t dxgi_format        = 87u;  // `DXGI_FORMAT_B8G8R8A8_UNORM = 87`
+    uint32_t protocol_frame_id  = 0u;
+    uint16_t clean_sbs          = 0u;
+    uint16_t total_sbs          = 4080u;
+    uint32_t flags              = 0u;   // bit0 = anchor, bit1 = ref_excludes_l2
+};
+
+struct alignas(64) UllcShmRingLayout {
+    static constexpr uint32_t kMagic     = 0x5246564Cu; // "LVFR"
+    static constexpr uint32_t kVersion   = 1u;
+    static constexpr size_t   kSlotCount = 3u;          // Lock-free triple buffer (0 `IDXGIKeyedMutex` stalls!)
+
+    uint32_t              magic               = 0u;
+    uint32_t              version             = 0u;
+    uint16_t              stream_id           = 0u;
+    uint16_t              listen_port         = 0u;
+    uint32_t              primary_pid         = 0u;
+    std::atomic<uint64_t> primary_heartbeat_ns{0ull};
+    std::atomic<uint64_t> published_seq{0ull};
+    std::atomic<uint32_t> latest_slot{0u};
+    uint32_t              adapter_luid_low    = 0u; // Verifies Secondary is on the same physical D3D11 adapter!
+    int32_t               adapter_luid_high   = 0;
+    uint32_t              reserved_hdr[3]{};
+
+    std::array<UllcSharedGpuSlot, kSlotCount> slots{};
+};
+
+static_assert(sizeof(UllcShmRingLayout) <= 4096u, "UllcShmRingLayout must fit inside one 4 KB shared page");
+
+// ==============================================================================
+// Shared Quasi-TDMA & OBS Tally Registry (`Local\LanVidTdmaTable`, <= 1 KB)
+// ==============================================================================
+struct UllcTdmaSlotEntry {
+    std::atomic<uint32_t> stream_id{0u};            // 0 = free slot
+    std::atomic<uint32_t> owner_pid{0u};            // Process holding UDP socket & sending C(t)
+    std::atomic<uint64_t> owner_heartbeat_ns{0ull}; // Evicted if stale > 500 ms
+    std::atomic<uint64_t> tally_heartbeat_ns{0ull}; // OBS scene bridge heartbeat
+    std::atomic<uint8_t>  obs_tally_state{0u};      // 0 = Standby/PreviewOffAir, 1 = Preview, 2 = ProgramOnAir
+    std::atomic<uint8_t>  monitor_active{0u};       // 1 = Viewed in LanVid Monitor
+    uint8_t               reserved[6]{};
+};
+
+struct alignas(64) UllcTdmaTableLayout {
+    static constexpr uint32_t kMagic      = 0x414D4454u; // "TDMA"
+    static constexpr uint32_t kVersion    = 1u;
+    static constexpr size_t   kMaxStreams = 16u;
+
+    std::atomic<uint32_t> magic{0u};
+    uint32_t              version = 1u;
+    std::atomic<uint64_t> generation{0ull};
+    uint8_t               reserved_hdr[48]{};
+
+    std::array<UllcTdmaSlotEntry, kMaxStreams> entries{};
+};
+
+static_assert(sizeof(UllcTdmaTableLayout) <= 1024u, "UllcTdmaTableLayout must fit inside 1 KB shared memory");
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+namespace detail {
+
+inline uint32_t current_process_id() noexcept {
+#if defined(_WIN32)
+    return static_cast<uint32_t>(::GetCurrentProcessId());
+#else
+    return static_cast<uint32_t>(::getpid());
+#endif
+}
+
+class RawSharedMapping {
+public:
+    RawSharedMapping() noexcept = default;
+    RawSharedMapping(const RawSharedMapping&) = delete;
+    RawSharedMapping& operator=(const RawSharedMapping&) = delete;
+    ~RawSharedMapping() { close(); }
+
+    bool open_or_create(const char* base_name, size_t bytes, bool& out_created) noexcept {
+        close();
+        size_        = bytes;
+        out_created  = false;
+#if defined(_WIN32)
+        wchar_t wname[128]{};
+        std::swprintf(wname, 128, L"Local\\%hs", base_name);
+        handle_ = ::CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                       0, static_cast<DWORD>(bytes), wname);
+        if (!handle_) return false;
+        out_created = (::GetLastError() != ERROR_ALREADY_EXISTS);
+        view_ = ::MapViewOfFile(handle_, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
+        if (!view_) {
+            ::CloseHandle(handle_);
+            handle_ = nullptr;
+            return false;
+        }
+        return true;
+#else
+        std::snprintf(posix_path_, sizeof(posix_path_), "/tmp/%s.shm", base_name);
+        fd_ = ::open(posix_path_, O_CREAT | O_RDWR, 0666);
+        if (fd_ < 0) return false;
+        struct stat st{};
+        if (::fstat(fd_, &st) == 0 && static_cast<size_t>(st.st_size) < bytes) {
+            if (::ftruncate(fd_, static_cast<off_t>(bytes)) != 0) {
+                ::close(fd_);
+                fd_ = -1;
+                return false;
+            }
+            out_created = true;
+        }
+        view_ = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+        if (view_ == MAP_FAILED) {
+            view_ = nullptr;
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        return true;
+#endif
+    }
+
+    void close() noexcept {
+#if defined(_WIN32)
+        if (view_) {
+            ::UnmapViewOfFile(view_);
+            view_ = nullptr;
+        }
+        if (handle_) {
+            ::CloseHandle(handle_);
+            handle_ = nullptr;
+        }
+#else
+        if (view_) {
+            (void)::munmap(view_, size_);
+            view_ = nullptr;
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+        size_ = 0u;
+    }
+
+    void* data() const noexcept { return view_; }
+
+private:
+    void*  view_ = nullptr;
+    size_t size_ = 0u;
+#if defined(_WIN32)
+    HANDLE handle_ = nullptr;
+#else
+    int    fd_ = -1;
+    char   posix_path_[160]{};
+#endif
+};
+
+} // namespace detail
+
+class UllcSharedFrameRing {
+public:
+    bool open(uint16_t stream_id, const char* tag_suffix = "") noexcept {
+        char name[96]{};
+        if (tag_suffix && tag_suffix[0] != '\0') {
+            std::snprintf(name, sizeof(name), "LanVidUllcShm_%u_%s", unsigned(stream_id), tag_suffix);
+        } else {
+            std::snprintf(name, sizeof(name), "LanVidUllcShm_%u", unsigned(stream_id));
+        }
+        bool created = false;
+        if (!map_.open_or_create(name, 4096u, created)) return false;
+        hdr_ = static_cast<UllcShmRingLayout*>(map_.data());
+        if (created || hdr_->magic != UllcShmRingLayout::kMagic) {
+            std::memset(hdr_, 0, sizeof(UllcShmRingLayout));
+            hdr_->version   = UllcShmRingLayout::kVersion;
+            hdr_->stream_id = stream_id;
+            hdr_->magic     = UllcShmRingLayout::kMagic;
+        }
+        return true;
+    }
+
+    void publish_gpu_frame(const UllcSharedGpuSlot& slot_meta, uint64_t now_ns) noexcept {
+        if (!hdr_) return;
+        const uint64_t next_seq = hdr_->published_seq.load(std::memory_order_relaxed) + 1ull;
+        const uint32_t slot_idx = static_cast<uint32_t>(next_seq % UllcShmRingLayout::kSlotCount);
+        UllcSharedGpuSlot copy  = slot_meta;
+        copy.frame_seq          = next_seq;
+        copy.publish_qpc_ns     = now_ns;
+        hdr_->slots[slot_idx]   = copy;
+        hdr_->primary_pid       = detail::current_process_id();
+        hdr_->primary_heartbeat_ns.store(now_ns, std::memory_order_relaxed);
+        hdr_->latest_slot.store(slot_idx, std::memory_order_release);
+        hdr_->published_seq.store(next_seq, std::memory_order_release);
+    }
+
+    bool acquire_latest_gpu_frame(uint64_t min_seq_exclusive, UllcSharedGpuSlot& out_slot) const noexcept {
+        if (!hdr_ || hdr_->magic != UllcShmRingLayout::kMagic) return false;
+        const uint64_t seq = hdr_->published_seq.load(std::memory_order_acquire);
+        if (seq == 0ull || seq <= min_seq_exclusive) return false;
+        const uint32_t idx = hdr_->latest_slot.load(std::memory_order_acquire) % UllcShmRingLayout::kSlotCount;
+        out_slot = hdr_->slots[idx];
+        const uint64_t seq_after = hdr_->published_seq.load(std::memory_order_acquire);
+        return (out_slot.frame_seq == seq) && (seq_after - seq < UllcShmRingLayout::kSlotCount);
+    }
+
+    uint64_t current_published_seq() const noexcept {
+        return (hdr_ && hdr_->magic == UllcShmRingLayout::kMagic)
+                   ? hdr_->published_seq.load(std::memory_order_acquire)
+                   : 0ull;
+    }
+
+    UllcShmRingLayout* raw_header() const noexcept { return hdr_; }
+
+private:
+    detail::RawSharedMapping map_{};
+    UllcShmRingLayout*       hdr_ = nullptr;
+};
+
+class UllcSharedTdmaRegistry {
+public:
+    static constexpr uint64_t kStaleTimeoutNs = 500'000'000ULL; // 500 ms heartbeat expiry
+
+    struct StreamAssignment {
+        uint16_t   stream_id       = 0u;
+        uint32_t   active_count    = 1u;
+        uint32_t   rank_index      = 0u;
+        uint32_t   phase_offset_us = 0u; // `\phi_k = floor(k * T_frame_us / N_active)`
+        TallyState effective_tally = TallyState::PreviewOffAir;
+    };
+
+    bool open(const char* table_name = "LanVidTdmaTable") noexcept {
+        bool created = false;
+        if (!map_.open_or_create(table_name, 1024u, created)) return false;
+        tbl_ = static_cast<UllcTdmaTableLayout*>(map_.data());
+        if (created || tbl_->magic.load(std::memory_order_acquire) != UllcTdmaTableLayout::kMagic) {
+            std::memset(tbl_, 0, sizeof(UllcTdmaTableLayout));
+            tbl_->version = UllcTdmaTableLayout::kVersion;
+            tbl_->magic.store(UllcTdmaTableLayout::kMagic, std::memory_order_release);
+        }
+        return true;
+    }
+
+    // Called by the Primary UDP socket owner (`obs64.exe` or `lanvid-monitor.exe`) every frame / heartbeat
+    void heartbeat_stream_owner(uint16_t stream_id, uint64_t now_ns, uint32_t pid_override = 0u) noexcept {
+        if (!tbl_ || stream_id == 0u) return;
+        evict_stale(now_ns);
+        const uint32_t pid = (pid_override != 0u) ? pid_override : detail::current_process_id();
+        UllcTdmaSlotEntry* slot = find_or_claim(stream_id);
+        if (!slot) return;
+        slot->owner_pid.store(pid, std::memory_order_relaxed);
+        slot->owner_heartbeat_ns.store(now_ns, std::memory_order_release);
+    }
+
+    // Called by OBS Tally Bridge (`obs_tally_bridge.cpp`) regardless of whether OBS or Monitor holds the UDP socket!
+    // `obs_level`: 0 = Standby, 1 = Preview, 2 = ProgramOnAir
+    void update_obs_tally(uint16_t stream_id, uint8_t obs_level, uint64_t now_ns) noexcept {
+        if (!tbl_ || stream_id == 0u) return;
+        UllcTdmaSlotEntry* slot = find_or_claim(stream_id);
+        if (!slot) return;
+        slot->obs_tally_state.store(obs_level, std::memory_order_relaxed);
+        slot->tally_heartbeat_ns.store(now_ns, std::memory_order_release);
+    }
+
+    void unregister_stream_owner(uint16_t stream_id, uint32_t pid_override = 0u) noexcept {
+        if (!tbl_ || stream_id == 0u) return;
+        const uint32_t pid = (pid_override != 0u) ? pid_override : detail::current_process_id();
+        for (auto& e : tbl_->entries) {
+            if (e.stream_id.load(std::memory_order_acquire) == stream_id &&
+                e.owner_pid.load(std::memory_order_relaxed) == pid) {
+                e.owner_heartbeat_ns.store(0ull, std::memory_order_release);
+                e.stream_id.store(0u, std::memory_order_release);
+            }
+        }
+    }
+
+    // Computes unified Quasi-TDMA phase `\phi_k = floor(k * frame_period_us / N_active)` & effective Tally for `C(t)`!
+    StreamAssignment compute_assignment(uint16_t stream_id,
+                                        uint64_t now_ns,
+                                        uint32_t frame_period_us = 16667u) noexcept {
+        StreamAssignment out{};
+        out.stream_id = stream_id;
+        if (!tbl_ || stream_id == 0u) return out;
+
+        evict_stale(now_ns);
+
+        std::array<uint16_t, UllcTdmaTableLayout::kMaxStreams> active_ids{};
+        size_t n_active = 0u;
+        TallyState eff_tally = TallyState::PreviewOffAir;
+
+        for (const auto& e : tbl_->entries) {
+            const uint32_t sid = e.stream_id.load(std::memory_order_acquire);
+            if (sid == 0u) continue;
+            const uint64_t hb = e.owner_heartbeat_ns.load(std::memory_order_acquire);
+            if (hb == 0ull || (now_ns > hb && (now_ns - hb) > kStaleTimeoutNs)) continue;
+            active_ids[n_active++] = static_cast<uint16_t>(sid);
+
+            if (sid == stream_id) {
+                const uint64_t thb = e.tally_heartbeat_ns.load(std::memory_order_acquire);
+                const bool tally_fresh = (thb != 0ull) && (now_ns <= thb || (now_ns - thb) <= kStaleTimeoutNs);
+                if (tally_fresh && e.obs_tally_state.load(std::memory_order_relaxed) >= 2u) {
+                    eff_tally = TallyState::ProgramOnAir;
+                }
+            }
+        }
+
+        if (n_active == 0u) return out;
+        std::sort(active_ids.begin(), active_ids.begin() + n_active);
+        n_active = static_cast<size_t>(std::unique(active_ids.begin(), active_ids.begin() + n_active) - active_ids.begin());
+
+        uint32_t rank = 0u;
+        for (size_t i = 0u; i < n_active; ++i) {
+            if (active_ids[i] == stream_id) {
+                rank = static_cast<uint32_t>(i);
+                break;
+            }
+        }
+        out.active_count    = static_cast<uint32_t>(n_active);
+        out.rank_index      = rank;
+        out.phase_offset_us = static_cast<uint32_t>((uint64_t(rank) * uint64_t(frame_period_us)) / uint64_t(n_active));
+        out.effective_tally = eff_tally;
+        return out;
+    }
+
+    void reset_for_test() noexcept {
+        if (!tbl_) return;
+        for (auto& e : tbl_->entries) {
+            e.owner_heartbeat_ns.store(0ull, std::memory_order_relaxed);
+            e.tally_heartbeat_ns.store(0ull, std::memory_order_relaxed);
+            e.obs_tally_state.store(0u, std::memory_order_relaxed);
+            e.stream_id.store(0u, std::memory_order_release);
+        }
+    }
+
+private:
+    void evict_stale(uint64_t now_ns) noexcept {
+        for (auto& e : tbl_->entries) {
+            const uint32_t sid = e.stream_id.load(std::memory_order_acquire);
+            if (sid == 0u) continue;
+            const uint64_t hb = e.owner_heartbeat_ns.load(std::memory_order_acquire);
+            if (hb != 0ull && now_ns > hb && (now_ns - hb) > kStaleTimeoutNs) {
+                e.stream_id.store(0u, std::memory_order_release);
+            }
+        }
+    }
+
+    UllcTdmaSlotEntry* find_or_claim(uint16_t stream_id) noexcept {
+        for (auto& e : tbl_->entries) {
+            if (e.stream_id.load(std::memory_order_acquire) == stream_id) return &e;
+        }
+        for (auto& e : tbl_->entries) {
+            uint32_t expected = 0u;
+            if (e.stream_id.compare_exchange_strong(expected, stream_id, std::memory_order_acq_rel)) {
+                e.owner_heartbeat_ns.store(0ull, std::memory_order_relaxed);
+                e.tally_heartbeat_ns.store(0ull, std::memory_order_relaxed);
+                e.obs_tally_state.store(0u, std::memory_order_relaxed);
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    detail::RawSharedMapping map_{};
+    UllcTdmaTableLayout*     tbl_ = nullptr;
+};
+
+} // namespace ullc
