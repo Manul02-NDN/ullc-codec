@@ -1,0 +1,190 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_vote       : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered  : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+
+// ULLC Gate M2 Stage B — Dedicated 1/4 Stratified Checkerboard (1020 WG) 6-Point R(Δ) Probe
+// Dispatched ONLY for the 1020 checkerboard superblocks (zero wasted WG launches!), reading warm L2/SLC `CoeffOut`
+// directly into registers (0 KB coefficient shared memory!) and accumulating into 32 DEVICE_LOCAL cache lines.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, std430) readonly buffer CoeffIn {
+    int coeff_packed[];
+};
+
+layout(set = 0, binding = 2, std430) buffer ProbeOut {
+    uint global_probe_stripes[];
+};
+
+layout(set = 0, binding = 3, std140) uniform ProbeParams {
+    uvec4 u_dims;
+    uvec4 u_inv_delta_y_q16[6];
+    uvec4 u_delta_y_q4[6];
+    uvec4 u_inv_delta_uv_q16[6];
+    uvec4 u_delta_uv_q4[6];
+    uvec4 u_xi_theta_q16;
+    vec4  u_lambda_fdct_y[2];
+    vec4  u_lambda_fdct_uv[2];
+    uvec4 u_rans_lut[16];
+    uvec4 u_freq_rank[4];
+};
+
+shared uint s_rans_lut[64];
+shared uint s_cluster_bits_q8[4][6];
+shared uint s_cluster_nz_mask[4][6];
+
+int unpack_lo_i16(int p) { return (p << 16) >> 16; }
+int unpack_hi_i16(int p) { return p >> 16; }
+
+uint codelen_rans_shared_q8(uint s_bin, uint ctx, uint a) {
+    uint packed = s_rans_lut[(s_bin << 2u) | ctx];
+    uint c0_q8  = (packed & 0x7FFu) << 1u;
+    if (a == 0u) return c0_q8;
+    if (a < 32u) return c0_q8 + a * (((packed >> 11u) & 0x7FFu) << 1u) + 256u;
+    return ((packed >> 22u) << 2u) + ((2u * uint(max(findMSB(a - 31u), 0)) + 2u) << 8u);
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x; // 0 .. (4080 >> sub_shift) - 1
+    uint sub_shift   = (u_dims.w >> 8u) & 0xFFu;
+    uint stripe_mask = u_dims.w & 0xFFu;
+
+    uint sb_idx = wg;
+    if (sub_shift == 2u) {
+        // 1020 WGs -> 34 even rows x 30 staggered cols
+        uint row_pair = wg / 30u;
+        uint col_half = wg % 30u;
+        uint sby      = row_pair * 2u;
+        uint sbx      = col_half * 2u + (row_pair & 1u);
+        sb_idx        = sby * u_dims.x + sbx;
+    } else if (sub_shift == 3u) {
+        // 510 WGs -> 34 even rows x 15 staggered cols
+        uint row_pair = wg / 15u;
+        uint col_qtr  = wg % 15u;
+        uint sby      = row_pair * 2u;
+        uint sbx      = col_qtr * 4u + (row_pair & 1u) * 2u;
+        sb_idx        = sby * u_dims.x + sbx;
+    }
+    if (sb_idx >= u_dims.x * u_dims.y) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    s_rans_lut[tid] = u_rans_lut[tid >> 2u][tid & 3u];
+    barrier();
+
+    uint hw_lane      = gl_SubgroupInvocationID;
+    uint sub_lane     = hw_lane & 15u;
+    uint cluster_base = hw_lane & ~15u;
+    uint cluster_id   = (gl_SubgroupID * (gl_SubgroupSize >> 4u)) + (hw_lane >> 4u);
+    uint r            = sub_lane >> 2u;
+    uint pc           = sub_lane & 3u;
+    uint left_lane    = cluster_base | ((sub_lane - 1u) & 15u);
+    uint top_lane     = cluster_base | ((sub_lane - 4u) & 15u);
+
+    uint base_packed          = sb_idx * 384u;
+    uint cluster_bits_q8[6]   = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
+    uint cluster_nz[6]        = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
+    uint theta_q16            = u_xi_theta_q16.w;
+    uint bit_depth            = u_dims.z;
+
+    for (uint iter = 0u; iter < 6u; ++iter) {
+        uint g            = iter * 4u + cluster_id;
+        bool is_uv        = (g >= 16u);
+        uint lay          = is_uv ? ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u))
+                                  : ((g < 2u)   ? 0u : ((g < 8u)  ? 1u : 2u));
+        bool is_dc        = (g == 0u && r == 0u);
+        bool can_rdo_zero = is_uv ? (g >= 17u) : (g >= 2u);
+
+        int  pair   = coeff_packed[base_packed + g * 16u + sub_lane];
+        int  c0     = unpack_lo_i16(pair);
+        int  c1     = unpack_hi_i16(pair);
+        uint mag_c0 = uint(abs(c0)), mag_c1 = uint(abs(c1));
+        int  sgn_c0 = (c0 < 0) ? -1 : 1, sgn_c1 = (c1 < 0) ? -1 : 1;
+        uint xi_q16 = (lay == 0u) ? u_xi_theta_q16.x : ((lay == 1u) ? u_xi_theta_q16.y : u_xi_theta_q16.z);
+
+        for (uint p = 0u; p < 6u; ++p) {
+            uvec4 iy = u_inv_delta_y_q16[p], dy = u_delta_y_q4[p];
+            uvec4 ic = u_inv_delta_uv_q16[p], dc = u_delta_uv_q4[p];
+            uint inv_y = (lay == 0u) ? (is_dc ? iy.w : iy.x) : ((lay == 1u) ? iy.y : iy.z);
+            uint dq_y  = (lay == 0u) ? (is_dc ? dy.w : dy.x) : ((lay == 1u) ? dy.y : dy.z);
+            uint inv_u = (lay == 0u) ? ic.x : ((lay == 1u) ? ic.y : ic.z);
+            uint dq_u  = (lay == 0u) ? dc.x : ((lay == 1u) ? dc.y : dc.z);
+            uint inv_d = is_uv ? inv_u : inv_y;
+            uint dq4   = is_uv ? dq_u  : dq_y;
+
+            uint a0 = (mag_c0 == 0u) ? 0u : min((mag_c0 * inv_d + xi_q16) >> 16u, 32767u);
+            uint a1 = (mag_c1 == 0u) ? 0u : min((mag_c1 * inv_d + xi_q16) >> 16u, 32767u);
+
+            if (subgroupAll((a0 | a1) == 0u)) {
+                if (sub_lane == 0u) for (uint rem = p; rem < 6u; ++rem) cluster_bits_q8[rem] += 256u;
+                break;
+            }
+            uint sum_a = subgroupClusteredAdd(a0 + a1, 16u);
+            if (sum_a == 0u) {
+                if (sub_lane == 0u) for (uint rem = p; rem < 6u; ++rem) cluster_bits_q8[rem] += 256u;
+                break;
+            }
+
+            uint max_a   = subgroupClusteredMax(max(a0, a1), 16u);
+            uint sh_left = subgroupShuffle(a1, left_lane);
+            uint sh_top  = subgroupShuffle((a1 << 16u) | a0, top_lane);
+
+            uint pair_bits_q8 = 0u;
+            if ((max_a >= (1u << (bit_depth + 2u))) || (sum_a > 2048u)) {
+                if (sub_lane == 0u) pair_bits_q8 = (4u + 32u * (uint(findMSB(max_a)) + 2u)) << 8u;
+            } else {
+                uint s_bin = min(uint(findMSB(sum_a)), 15u);
+                uint left0 = (pc > 0u) ? sh_left : 0u;
+                uint top_p = (r  > 0u) ? sh_top  : 0u;
+                uint ctx0  = min(uint(findMSB(1u + left0 + (top_p & 0xFFFFu))), 3u);
+                uint ctx1  = min(uint(findMSB(1u + a0    + (top_p >> 16u))),    3u);
+                pair_bits_q8 = codelen_rans_shared_q8(s_bin, ctx0, a0) + codelen_rans_shared_q8(s_bin, ctx1, a1);
+            }
+
+            float gain_ssd = 0.0;
+            if (a0 != 0u) {
+                int r0 = sgn_c0 * int(min((((a0 << 16u) + theta_q16) * dq4 + (1u << 19u)) >> 20u, 32767u));
+                gain_ssd += float(r0) * float(2 * c0 - r0);
+            }
+            if (a1 != 0u) {
+                int r1 = sgn_c1 * int(min((((a1 << 16u) + theta_q16) * dq4 + (1u << 19u)) >> 20u, 32767u));
+                gain_ssd += float(r1) * float(2 * c1 - r1);
+            }
+
+            pair_bits_q8 = subgroupClusteredAdd(pair_bits_q8, 16u);
+            gain_ssd     = subgroupClusteredAdd(gain_ssd, 16u);
+
+            if (sub_lane == 0u) {
+                uint total_grp_q8 = pair_bits_q8 + (7u << 8u);
+                float net_bits = float(total_grp_q8 - 256u) * (1.0 / 256.0);
+                float lam  = is_uv ? u_lambda_fdct_uv[p >> 2u][p & 3u] : u_lambda_fdct_y[p >> 2u][p & 3u];
+                if (can_rdo_zero && gain_ssd <= lam * net_bits) {
+                    total_grp_q8 = 256u;
+                } else {
+                    cluster_nz[p] = 1u;
+                }
+                cluster_bits_q8[p] += total_grp_q8;
+            }
+        }
+    }
+
+    if (sub_lane == 0u) {
+        for (uint p = 0u; p < 6u; ++p) {
+            s_cluster_bits_q8[cluster_id][p] = cluster_bits_q8[p];
+            s_cluster_nz_mask[cluster_id][p] = cluster_nz[p];
+        }
+    }
+    barrier();
+
+    if (tid < 6u) {
+        uint any_nz = s_cluster_nz_mask[0][tid] | s_cluster_nz_mask[1][tid]
+                    | s_cluster_nz_mask[2][tid] | s_cluster_nz_mask[3][tid];
+        uint wg_bits_q8 = (any_nz == 0u)
+                        ? 256u
+                        : (256u + s_cluster_bits_q8[0][tid] + s_cluster_bits_q8[1][tid]
+                                + s_cluster_bits_q8[2][tid] + s_cluster_bits_q8[3][tid]);
+        uint stripe_base = (wg & stripe_mask) * 16u;
+        atomicAdd(global_probe_stripes[stripe_base + tid], ((wg_bits_q8 + 128u) >> 8u) << sub_shift);
+    }
+}

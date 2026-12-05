@@ -338,6 +338,156 @@ void test_t08_deblock_blackout_wave_and_batch_isolation() {
                 static_cast<unsigned long long>(hash_blackout));
 }
 
+// =============================================================================
+// T09: 100-Frame C(t) Feedback Blackout Encoder <-> Decoder Convergence Gate
+// =============================================================================
+// Simulates 100 consecutive frames where 100% of reverse feedback packets C(t)
+// (PC -> phone ACKs) are lost while forward video packets arrive at the PC:
+//   - Starting from completely diverged slot buffers (prior packet loss),
+//   - Phone encoder keeps all sent wave superblocks in `Pending` (never receives ACK!),
+//   - PC decoder marks all received superblocks `CleanConfirmed`,
+//   - Verifies that `deblock_8x8_luma_normative` treats `Pending == CleanConfirmed`
+//     inside [0 .. eff_y_clean) and isolates `y == eff_y_clean`, achieving 100%
+//     bit-exact FNV-1a-64 slot convergence across all frames after one wave sweep!
+void test_t09_100frame_feedback_blackout_convergence() {
+    constexpr int W = 128, H = 96; // 4 x 6 superblocks (3 batches of height 32 px)
+    constexpr int BATCH_H = 32;
+    constexpr int SB_COLS = W / kSuperblockW; // 4
+    constexpr int SB_ROWS = H / kSuperblockH; // 6
+    constexpr uint16_t DELTA_Q4 = 144u;       // 9.0 px -> active deblocking (beta=13, tc=3)
+
+    // Diverged initial reference slots before wave recovery starts:
+    std::vector<uint8_t> enc_slot(W * H, 112u);
+    std::vector<uint8_t> dec_slot(W * H, 219u); // Severe prior corruption on decoder!
+
+    ReferenceSlotBank enc_bank(W, H);
+    ReferenceSlotBank dec_bank(W, H);
+    enc_bank.invalidate_slot(0); // All Dirty initially
+    dec_bank.invalidate_slot(0);
+
+    int eff_y_clean = 0;
+
+    for (int f = 0; f < 100; ++f) {
+        // Synthetic live camera frame `f` with smooth + blocky detail that triggers 8x8 deblocking across SB borders
+        std::vector<uint8_t> cam_y(W * H, 0u);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int v = 124 + ((x * 7 + y * 5 + f * 13) % 21) - 10 + (((x / 8 + y / 8 + f) & 1) ? 3 : -3);
+                cam_y[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>(v);
+            }
+        }
+
+        // Rolling refresh wave advances 1 superblock row (16 px) per frame until full height H is clean
+        const int wave_y0 = (f % SB_ROWS) * 16;
+        const int wave_y1 = wave_y0 + 16;
+        if (eff_y_clean < H) {
+            eff_y_clean = std::min(H, eff_y_clean + 16);
+        }
+
+        std::vector<uint8_t> enc_next(W * H, 0u);
+        std::vector<uint8_t> dec_next(W * H, 0u);
+
+        for (int sby = 0; sby < SB_ROWS; ++sby) {
+            const int py0 = sby * 16;
+            const bool is_wave_intra = (py0 >= wave_y0 && py0 < wave_y1) && (f < SB_ROWS || (f % 19 == 0));
+            const bool in_clean_zone = (py0 + 16 <= eff_y_clean);
+
+            for (int sbx = 0; sbx < SB_COLS; ++sbx) {
+                const int sb_idx = sby * SB_COLS + sbx;
+                if (!in_clean_zone) {
+                    // Below wave front before first full sweep: still Dirty on both sides
+                    for (int r = 0; r < 16; ++r) {
+                        std::memcpy(&enc_next[static_cast<size_t>((py0 + r) * W + sbx * 32)],
+                                    &enc_slot[static_cast<size_t>((py0 + r) * W + sbx * 32)], 32);
+                        std::memcpy(&dec_next[static_cast<size_t>((py0 + r) * W + sbx * 32)],
+                                    &dec_slot[static_cast<size_t>((py0 + r) * W + sbx * 32)], 32);
+                    }
+                    continue;
+                }
+
+                // Phone encoder marks sent superblock `Pending` (NEVER receives C(t) ACK for all 100 frames!);
+                // PC decoder receives forward packet and marks it `CleanConfirmed`!
+                enc_bank.mark_sent_pending(0, sb_idx);
+                dec_bank.set_state_direct(0, sb_idx, SuperblockCleanState::CleanConfirmed);
+
+                // Predict strictly from [0 .. eff_y_clean) (clamping vertical coord above eff_y_clean)
+                const int clamp_h = eff_y_clean;
+                const int16_t mv_c[2] = {static_cast<int16_t>((f & 3) - 1), 0};
+                uint8_t enc_pred[16 * 32]{}, dec_pred[16 * 32]{};
+                if (!is_wave_intra) {
+                    for (int sub = 0; sub < 2; ++sub) {
+                        obmc_luma_block_16x16_14b(enc_slot.data(), W, clamp_h, W, sbx * 32 + sub * 16, py0,
+                                                  0, 0, nullptr, nullptr, mv_c, mv_c, mv_c, mv_c, mv_c,
+                                                  false, enc_pred + sub * 16, 32);
+                        obmc_luma_block_16x16_14b(dec_slot.data(), W, clamp_h, W, sbx * 32 + sub * 16, py0,
+                                                  0, 0, nullptr, nullptr, mv_c, mv_c, mv_c, mv_c, mv_c,
+                                                  false, dec_pred + sub * 16, 32);
+                    }
+                }
+
+                // Encode residual on phone encoder (normative E-DCT + deadzone + MMSE dequant) and transmit q64 to PC
+                for (int by = 0; by < 2; ++by) {
+                    for (int bx = 0; bx < 4; ++bx) {
+                        int16_t res[64], coeff[64], rc[64], rec_res[64];
+                        for (int r = 0; r < 8; ++r) {
+                            for (int c = 0; c < 8; ++c) {
+                                const int y = py0 + by * 8 + r;
+                                const int x = sbx * 32 + bx * 8 + c;
+                                const int pr = is_wave_intra ? 128 : static_cast<int>(enc_pred[(by * 8 + r) * 32 + (bx * 8 + c)]);
+                                res[r * 8 + c] = static_cast<int16_t>(static_cast<int>(cam_y[static_cast<size_t>(y * W + x)]) - pr);
+                            }
+                        }
+                        forward_edct8x8(res, coeff, 8);
+                        for (int k = 0; k < 64; ++k) {
+                            const uint16_t dq4 = static_cast<uint16_t>(DELTA_Q4 * 32u);
+                            const int16_t q = quantize_deadzone_q4(coeff[k], dq4, 14418u);
+                            rc[k] = dequantize_centroid_q4(q, dq4);
+                        }
+                        inverse_edct8x8(rc, rec_res, 8);
+
+                        for (int r = 0; r < 8; ++r) {
+                            for (int c = 0; c < 8; ++c) {
+                                const int y = py0 + by * 8 + r;
+                                const int x = sbx * 32 + bx * 8 + c;
+                                const int pe = is_wave_intra ? 128 : static_cast<int>(enc_pred[(by * 8 + r) * 32 + (bx * 8 + c)]);
+                                const int pd = is_wave_intra ? 128 : static_cast<int>(dec_pred[(by * 8 + r) * 32 + (bx * 8 + c)]);
+                                const int rr = static_cast<int>(rec_res[r * 8 + c]);
+                                enc_next[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>(std::clamp(pe + rr, 0, 255));
+                                dec_next[static_cast<size_t>(y * W + x)] = static_cast<uint8_t>(std::clamp(pd + rr, 0, 255));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Normative in-loop deblocking executed independently on phone (all Pending!) and PC (all CleanConfirmed!)
+        deblock_8x8_luma_normative(enc_next.data(), W, H, W, DELTA_Q4, BATCH_H, eff_y_clean, &enc_bank, 0);
+        deblock_8x8_luma_normative(dec_next.data(), W, H, W, DELTA_Q4, BATCH_H, eff_y_clean, &dec_bank, 0);
+
+        enc_slot.swap(enc_next);
+        dec_slot.swap(dec_next);
+
+        // Verify encoder states really remained Pending (0 ACKs received!)
+        ULLC_CHECK(enc_bank.state(0, 0) == SuperblockCleanState::Pending);
+        ULLC_CHECK(dec_bank.state(0, 0) == SuperblockCleanState::CleanConfirmed);
+
+        // At every step during the wave sweep, [0 .. eff_y_clean) must ALREADY match bit-for-bit!
+        const size_t clean_bytes = static_cast<size_t>(eff_y_clean * W);
+        ULLC_CHECK(ReferenceSlotBank::fnv1a_hash64({enc_slot.data(), clean_bytes}) ==
+                   ReferenceSlotBank::fnv1a_hash64({dec_slot.data(), clean_bytes}));
+
+        // Once the wave finishes 1 full sweep (f >= SB_ROWS - 1 == 5), the ENTIRE slot hash MUST match across all 100 frames!
+        if (f >= SB_ROWS - 1) {
+            ULLC_CHECK(ReferenceSlotBank::fnv1a_hash64(enc_slot) == ReferenceSlotBank::fnv1a_hash64(dec_slot));
+        }
+    }
+
+    const uint64_t final_hash = ReferenceSlotBank::fnv1a_hash64(enc_slot);
+    std::printf("[PASS] T09: test_t09_100frame_feedback_blackout_convergence (100f 0-ACK converged hash=0x%016llX)\n",
+                static_cast<unsigned long long>(final_hash));
+}
+
 } // namespace
 
 int main() {
@@ -348,6 +498,7 @@ int main() {
     test_obmc_14b_identity_sbskip_and_temporal_mvp();
     test_4dof_virtual_ois_observer_and_h5_whip_gate();
     test_t08_deblock_blackout_wave_and_batch_isolation();
-    std::printf("ALL ULLC v12.2 CORE & T08 ISOLATION TESTS PASSED\n");
+    test_t09_100frame_feedback_blackout_convergence();
+    std::printf("ALL ULLC v12.2 CORE, T08 & T09 ISOLATION TESTS PASSED\n");
     return 0;
 }

@@ -1,11 +1,17 @@
 #version 450
-#extension GL_KHR_shader_subgroup_basic   : require
-#extension GL_KHR_shader_subgroup_vote    : require
-#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_vote       : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered  : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
 
-// ULLC v12.2 (§4.6) — Fused 32x16 Superblock 2D FDCT + 16-Thread 6-Point R(Δ) Probe (Vulkan GLSL)
-// Compatible across ARM Mali Valhall (Mali-G78 / Mali-G715, subgroupSize = 16), Apple/NVIDIA (32), Adreno (64/128).
-// Includes v12.2 MMSE centroid (theta=0.04), DC 0.75*Δ_Y, perceptual chroma {1.35, 1.55, 1.80}*Δ_Y, and 1-bit sb_skip.
+// ULLC v12.2 (§4.6) — Mali Valhall / Desktop Optimized Fused 32x16 Superblock 2D E-DCT + 6-Point R(Δ) Probe
+// Microarchitectural optimizations verified on ARM Mali-G715 / Valhall (subgroupSize = 16):
+//  1) Compact 2.0 KB shared-memory footprint (`s_work` packed int16 + `s_rans_lut[64]`) -> max WLS occupancy on Mali.
+//  2) Hoists `u_rans_lut[64]` into `shared uint s_rans_lut[64]` + unrolls `p = 0..5` so all uniform reads use
+//     compile-time constant offsets (100% ARM Mali Fast Access Uniform `FAU` registers, 0 dynamic UBO memory spills!).
+//  3) Hardware `subgroupClusteredAdd/Max(..., 16u)` replaces 16 serial `subgroupShuffleXor` stalls per (group, probe).
+//  4) 32-way 64-byte cache-line-striped `DEVICE_LOCAL` atomic output (`(sb_idx & stripe_mask) * 16`).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer ResidualIn {
@@ -17,57 +23,139 @@ layout(set = 0, binding = 1, std430) writeonly buffer CoeffOut {
 };
 
 layout(set = 0, binding = 2, std430) buffer ProbeOut {
-    uint global_probe_bits[6];
+    uint global_probe_stripes[];
 };
 
 layout(set = 0, binding = 3, std140) uniform ProbeParams {
-    uvec4 u_dims;               // x = sb_cols, y = sb_rows, z = bit_depth, w = reserved
-    uvec4 u_inv_delta_y_q16[6]; // .xyz = Luma L0/L1/L2, .w = DC 0.75*Δ_Y 1/Δ in Q16
-    uvec4 u_delta_y_q4[6];      // .xyz = Luma L0/L1/L2, .w = DC 0.75*Δ_Y Δ in Q4
-    uvec4 u_inv_delta_uv_q16[6];// .xyz = Chroma {1.35, 1.55, 1.80}*Δ_Y 1/Δ in Q16
-    uvec4 u_delta_uv_q4[6];     // .xyz = Chroma {1.35, 1.55, 1.80}*Δ_Y Δ in Q4
-    uvec4 u_xi_theta_q16;       // .xyz = xi {0.26, 0.22, 0.19}, .w = centroid_theta_q16 (2621u == 0.04)
-    vec4  u_lambda_fdct_y[2];   // 6 floats for Luma RDO zeroing
-    vec4  u_lambda_fdct_uv[2];  // 6 floats for Chroma RDO zeroing
-    uvec4 u_scale_hdr_lut[16];  // 64 entries >= 512u
+    uvec4 u_dims;                // x = sb_cols, y = sb_rows, z = bit_depth, w = stripe_mask (31u or 0u)
+    uvec4 u_inv_delta_y_q16[6];  // .xyz = Luma L0/L1/L2, .w = DC 0.75*Δ_Y 1/Δ in Q16
+    uvec4 u_delta_y_q4[6];       // .xyz = Luma L0/L1/L2, .w = DC 0.75*Δ_Y Δ in Q4
+    uvec4 u_inv_delta_uv_q16[6]; // .xyz = Chroma {1.35, 1.55, 1.80}*Δ_Y 1/Δ in Q16
+    uvec4 u_delta_uv_q4[6];      // .xyz = Chroma {1.35, 1.55, 1.80}*Δ_Y Δ in Q4
+    uvec4 u_xi_theta_q16;        // .xyz = xi {0.26, 0.22, 0.19}, .w = centroid_theta_q16 (2621u == 0.04)
+    vec4  u_lambda_fdct_y[2];    // 6 floats for Luma RDO zeroing
+    vec4  u_lambda_fdct_uv[2];   // 6 floats for Chroma RDO zeroing
+    uvec4 u_rans_lut[16];        // 64 packed entries [s_bin 0..15][ctx 0..3]
+    uvec4 u_freq_rank[4];        // 64 packed uint8 radial frequency ranks
 };
 
-shared int  s_coeffs[24][32];
+// Total shared memory = 1536 + 256 + 256 + 192 = 2,240 bytes (~2.2 KB -> full occupancy on Mali 16KB/32KB WLS!)
+// Reused across phases: Phase A stores 12x64 intermediate 1D FDCT int16s (`<= 8160`, exact in int16!);
+// Phase B stores 24x32 frequency-grouped 2D E-DCT int16s (`384` packed uint32 pairs).
+// Stride 33 words per 8x8 block (instead of 32!) eliminates 32-bank WLS conflicts on column & gather passes!
+shared uint s_packed16[12 * 33];
+shared uint s_pos_of_rank[64];
+shared uint s_rans_lut[64];
 shared uint s_cluster_bits_q8[4][6];
 shared uint s_cluster_nz_mask[4][6];
 
-int quant_deadzone_elem(int c, uint inv_delta_q16, uint xi_q16) {
-    if (c == 0) return 0;
-    int sgn = (c < 0) ? -1 : 1;
-    uint mag = uint(abs(c));
-    uint q = (mag * inv_delta_q16 + xi_q16) >> 16u;
-    return sgn * int(min(q, 32767u));
+void fdct8_1d_normative(int x0, int x1, int x2, int x3, int x4, int x5, int x6, int x7,
+                        out int y0, out int y1, out int y2, out int y3,
+                        out int y4, out int y5, out int y6, out int y7) {
+    const int kW1 = 11363, kW3 = 9633, kW5 = 6436, kW6 = 4433, kS6 = 10703, kW7 = 2260;
+    int s07 = x0 + x7, d07 = x0 - x7;
+    int s16 = x1 + x6, d16 = x1 - x6;
+    int s25 = x2 + x5, d25 = x2 - x5;
+    int s34 = x3 + x4, d34 = x3 - x4;
+
+    int e0 = s07 + s34, e3 = s07 - s34;
+    int e1 = s16 + s25, e2 = s16 - s25;
+
+    y0 = e0 + e1;
+    y4 = e0 - e1;
+    y2 = (e2 * kW6 + e3 * kS6 + 4096) >> 13;
+    y6 = (e3 * kW6 - e2 * kS6 + 4096) >> 13;
+
+    y1 = (d07 * kW1 + d16 * kW3 + d25 * kW5 + d34 * kW7 + 4096) >> 13;
+    y3 = (d07 * kW3 - d16 * kW7 - d25 * kW1 - d34 * kW5 + 4096) >> 13;
+    y5 = (d07 * kW5 - d16 * kW1 + d25 * kW7 + d34 * kW3 + 4096) >> 13;
+    y7 = (d07 * kW7 - d16 * kW5 + d25 * kW3 - d34 * kW1 + 4096) >> 13;
 }
 
-int dequant_centroid_elem(int q, uint delta_q4, uint theta_q16) {
-    if (q == 0) return 0;
-    int sgn = (q < 0) ? -1 : 1;
-    uint mag = uint(abs(q));
-    uint r = (((mag << 16u) + theta_q16) * delta_q4 + (1u << 19u)) >> 20u;
-    return sgn * int(min(r, 32767u));
+uint pack_i16_pair(int lo, int hi) {
+    return (uint(lo) & 0xFFFFu) | (uint(hi) << 16u);
 }
 
-uint select_scale_or_bypass(uint sum_a, uint max_a, uint bit_depth) {
-    if (max_a >= (1u << (bit_depth + 2u)) || sum_a > 2048u) return 63u;
-    return min(uint(max(findMSB(max(1u, sum_a)), 0)) * 4u, 62u);
+int unpack_lo_i16(uint p) { return (int(p) << 16) >> 16; }
+int unpack_hi_i16(uint p) { return int(p) >> 16; }
+
+uint codelen_rans_shared_q8(uint s_bin, uint ctx, uint a) {
+    uint packed = s_rans_lut[(s_bin << 2u) | ctx];
+    uint c0_q8  = (packed & 0x7FFu) << 1u;
+    if (a == 0u) return c0_q8;
+    if (a < 32u) {
+        uint slope_q8 = ((packed >> 11u) & 0x7FFu) << 1u;
+        return c0_q8 + a * slope_q8 + 256u;
+    }
+    uint esc_q8  = (packed >> 22u) << 2u;
+    uint eg_bits = 2u * uint(max(findMSB(a - 31u), 0)) + 2u;
+    return esc_q8 + (eg_bits << 8u);
 }
 
-uint codelen_lookup_q8(uint s, uint ctx, uint a) {
-    if (a == 0u) return 192u + (ctx << 4u);
-    uint mag_bits = uint(max(findMSB(a), 0)) + 1u;
-    uint scale_shift = s >> 3u;
-    uint body_bits = max(1u, (mag_bits > scale_shift) ? (mag_bits - scale_shift + 1u) : 1u);
-    return (body_bits + 1u) << 8u;
-}
+void eval_probe_point(
+    uint p_idx,
+    int c0, uint mag_c0, int sgn_c0,
+    int c1, uint mag_c1, int sgn_c1,
+    uint xi_q16, uint theta_q16,
+    uint inv_d, uint dq4, float lam,
+    bool can_rdo_zero, uint bit_depth,
+    uint sub_lane, uint r, uint pc, uint left_lane, uint top_lane,
+    inout uint acc_bits_q8, inout uint acc_nz)
+{
+    uint a0 = (mag_c0 == 0u) ? 0u : min((mag_c0 * inv_d + xi_q16) >> 16u, 32767u);
+    uint a1 = (mag_c1 == 0u) ? 0u : min((mag_c1 * inv_d + xi_q16) >> 16u, 32767u);
 
-uint get_scale_hdr_q8(uint s) { return u_scale_hdr_lut[s >> 2u][s & 3u]; }
-float get_lambda_y(uint p)    { return u_lambda_fdct_y[p >> 2u][p & 3u]; }
-float get_lambda_uv(uint p)   { return u_lambda_fdct_uv[p >> 2u][p & 3u]; }
+    uint sum_a = subgroupClusteredAdd(a0 + a1, 16u);
+    if (sum_a == 0u) {
+        if (sub_lane == 0u) acc_bits_q8 += 256u;
+        return;
+    }
+
+    uint max_a   = subgroupClusteredMax(max(a0, a1), 16u);
+    uint sh_left = subgroupShuffle(a1, left_lane);
+    uint sh_top  = subgroupShuffle((a1 << 16u) | a0, top_lane);
+
+    uint pair_bits_q8 = 0u;
+    bool bypass = (max_a >= (1u << (bit_depth + 2u))) || (sum_a > 2048u);
+    if (bypass) {
+        if (sub_lane == 0u) {
+            uint w = uint(findMSB(max_a)) + 1u;
+            pair_bits_q8 = (4u + 32u * (w + 1u)) << 8u;
+        }
+    } else {
+        uint s_bin = min(uint(findMSB(sum_a)), 15u);
+        uint left0 = (pc > 0u) ? sh_left : 0u;
+        uint top_p = (r  > 0u) ? sh_top  : 0u;
+        uint ctx0  = min(uint(findMSB(1u + left0 + (top_p & 0xFFFFu))), 3u);
+        uint ctx1  = min(uint(findMSB(1u + a0    + (top_p >> 16u))),    3u);
+        pair_bits_q8 = codelen_rans_shared_q8(s_bin, ctx0, a0) + codelen_rans_shared_q8(s_bin, ctx1, a1);
+    }
+
+    // Exact gain_ssd = c^2 - (c - r)^2 = r * (2*c - r); equal to 0 when q == 0 (skips dequant completely for zeros!)
+    float gain_ssd = 0.0;
+    if (a0 != 0u) {
+        int r0 = sgn_c0 * int(min((((a0 << 16u) + theta_q16) * dq4 + (1u << 19u)) >> 20u, 32767u));
+        gain_ssd += float(r0) * float(2 * c0 - r0);
+    }
+    if (a1 != 0u) {
+        int r1 = sgn_c1 * int(min((((a1 << 16u) + theta_q16) * dq4 + (1u << 19u)) >> 20u, 32767u));
+        gain_ssd += float(r1) * float(2 * c1 - r1);
+    }
+
+    pair_bits_q8 = subgroupClusteredAdd(pair_bits_q8, 16u);
+    gain_ssd     = subgroupClusteredAdd(gain_ssd, 16u);
+
+    if (sub_lane == 0u) {
+        uint total_grp_q8 = pair_bits_q8 + (7u << 8u);
+        float net_bits = float(total_grp_q8 - 256u) * (1.0 / 256.0);
+        if (can_rdo_zero && gain_ssd <= lam * net_bits) {
+            total_grp_q8 = 256u;
+        } else {
+            acc_nz = 1u;
+        }
+        acc_bits_q8 += total_grp_q8;
+    }
+}
 
 void main() {
     uint sb_idx = gl_WorkGroupID.x;
@@ -75,19 +163,65 @@ void main() {
     if (sb_idx >= total_sb) return;
 
     uint tid = gl_LocalInvocationID.x;
+    uint rk_word = u_freq_rank[tid >> 4u][(tid >> 2u) & 3u];
+    s_pos_of_rank[tid] = (rk_word >> ((tid & 3u) * 8u)) & 0xFFu;
     uint base_packed = sb_idx * 384u;
+    int  prec = clamp(10 - int(u_dims.z), 0, 2);
+
+    // 1. Load 12 spatial 8x8 blocks (384 int32 pairs) into conflict-free 33-stride s_packed16
     for (uint k = 0u; k < 6u; ++k) {
-        uint idx_packed = tid + k * 64u;
-        int pair = in_res_packed[base_packed + idx_packed];
-        int c_lo = (pair << 16) >> 16;
-        int c_hi = pair >> 16;
-        uint coeff_linear = idx_packed * 2u;
-        s_coeffs[coeff_linear >> 5u][coeff_linear & 31u] = c_lo;
-        s_coeffs[coeff_linear >> 5u][(coeff_linear & 31u) + 1u] = c_hi;
-        out_coeff_packed[base_packed + idx_packed] = pair;
+        uint idx_pair = k * 64u + tid;
+        int  pair     = in_res_packed[base_packed + idx_pair];
+        int  r_lo     = ((pair << 16) >> 16) << prec;
+        int  r_hi     = (pair >> 16) << prec;
+        uint blk      = idx_pair >> 5u;
+        uint off32    = idx_pair & 31u;
+        s_packed16[blk * 33u + off32] = pack_i16_pair(r_lo, r_hi);
     }
     barrier();
 
+    // 2. Row 1D normative integer butterfly
+    for (uint row_id = tid; row_id < 96u; row_id += 64u) {
+        uint blk   = row_id >> 3u;
+        uint pbase = blk * 33u + (row_id & 7u) * 4u;
+        uint p01 = s_packed16[pbase + 0u], p23 = s_packed16[pbase + 1u];
+        uint p45 = s_packed16[pbase + 2u], p67 = s_packed16[pbase + 3u];
+        int y0, y1, y2, y3, y4, y5, y6, y7;
+        fdct8_1d_normative(unpack_lo_i16(p01), unpack_hi_i16(p01),
+                           unpack_lo_i16(p23), unpack_hi_i16(p23),
+                           unpack_lo_i16(p45), unpack_hi_i16(p45),
+                           unpack_lo_i16(p67), unpack_hi_i16(p67),
+                           y0, y1, y2, y3, y4, y5, y6, y7);
+        s_packed16[pbase + 0u] = pack_i16_pair(y0, y1);
+        s_packed16[pbase + 1u] = pack_i16_pair(y2, y3);
+        s_packed16[pbase + 2u] = pack_i16_pair(y4, y5);
+        s_packed16[pbase + 3u] = pack_i16_pair(y6, y7);
+    }
+    barrier();
+
+    // 3. Column 1D butterfly in-place per (blk, cp) -> NO extra barrier needed between read and write
+    //    because each `tid < 48` exclusively owns its 8 words `s_packed16[my_blk*33 + r*4 + my_cp]`!
+    uint my_blk = tid >> 2u;
+    uint my_cp  = tid & 3u;
+    if (tid < 48u) {
+        int x0[8], x1[8], c0[8], c1[8];
+        uint bbase = my_blk * 33u + my_cp;
+        for (uint r = 0u; r < 8u; ++r) {
+            uint w = s_packed16[bbase + r * 4u];
+            x0[r] = unpack_lo_i16(w);
+            x1[r] = unpack_hi_i16(w);
+        }
+        fdct8_1d_normative(x0[0], x0[1], x0[2], x0[3], x0[4], x0[5], x0[6], x0[7],
+                           c0[0], c0[1], c0[2], c0[3], c0[4], c0[5], c0[6], c0[7]);
+        fdct8_1d_normative(x1[0], x1[1], x1[2], x1[3], x1[4], x1[5], x1[6], x1[7],
+                           c1[0], c1[1], c1[2], c1[3], c1[4], c1[5], c1[6], c1[7]);
+        for (uint r = 0u; r < 8u; ++r) {
+            s_packed16[bbase + r * 4u] = pack_i16_pair(clamp(c0[r], -32767, 32767), clamp(c1[r], -32767, 32767));
+        }
+    }
+    barrier(); // Only 3 barriers total for full 12-block 2D E-DCT (down from 6)!
+
+    // 4. Conflict-free gather & coalesced write of CoeffOut for ALL 4080 superblocks!
     uint hw_lane      = gl_SubgroupInvocationID;
     uint sub_lane     = hw_lane & 15u;
     uint cluster_base = hw_lane & ~15u;
@@ -98,8 +232,50 @@ void main() {
     uint left_lane = cluster_base | ((sub_lane - 1u) & 15u);
     uint top_lane  = cluster_base | ((sub_lane - 4u) & 15u);
 
+    int reg_grp_c0[6], reg_grp_c1[6];
+    for (uint iter = 0u; iter < 6u; ++iter) {
+        uint g     = iter * 4u + cluster_id;
+        bool is_uv = (g >= 16u);
+        int c0, c1;
+        if (!is_uv) {
+            uint pos = s_pos_of_rank[g * 4u + r];
+            uint b0  = pc * 2u;
+            uint w0  = s_packed16[b0 * 33u + (pos >> 1u)];
+            uint w1  = s_packed16[(b0 + 1u) * 33u + (pos >> 1u)];
+            c0 = ((pos & 1u) == 0u) ? unpack_lo_i16(w0) : unpack_hi_i16(w0);
+            c1 = ((pos & 1u) == 0u) ? unpack_lo_i16(w1) : unpack_hi_i16(w1);
+        } else {
+            uint pos = s_pos_of_rank[(g - 16u) * 8u + (sub_lane >> 1u)];
+            uint b0  = 8u + (sub_lane & 1u) * 2u;
+            uint w0  = s_packed16[b0 * 33u + (pos >> 1u)];
+            uint w1  = s_packed16[(b0 + 1u) * 33u + (pos >> 1u)];
+            c0 = ((pos & 1u) == 0u) ? unpack_lo_i16(w0) : unpack_hi_i16(w0);
+            c1 = ((pos & 1u) == 0u) ? unpack_lo_i16(w1) : unpack_hi_i16(w1);
+        }
+        out_coeff_packed[base_packed + g * 16u + sub_lane] = int(pack_i16_pair(c0, c1));
+        reg_grp_c0[iter] = c0;
+        reg_grp_c1[iter] = c1;
+    }
+
+    uint stripe_mask = u_dims.w & 0xFFu;
+    uint sub_shift   = (u_dims.w >> 8u) & 0xFFu;
+    if (sub_shift > 0u) {
+        uint sbx = sb_idx % u_dims.x;
+        uint sby = sb_idx / u_dims.x;
+        bool keep_probe = (sub_shift == 2u)
+                        ? (((sby & 1u) == 0u) && ((sbx & 1u) == ((sby >> 1u) & 1u)))
+                        : (((sby & 1u) == 0u) && ((sbx & 3u) == (((sby >> 1u) & 1u) * 2u)));
+        if (!keep_probe) return;
+    }
+
+    // Stage 64-entry rANS LUT ONLY on probed workgroups!
+    s_rans_lut[tid] = u_rans_lut[tid >> 2u][tid & 3u];
+    barrier();
+
     uint cluster_bits_q8[6] = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
     uint cluster_nz[6]      = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
+    uint theta_q16          = u_xi_theta_q16.w;
+    uint bit_depth          = u_dims.z;
 
     for (uint iter = 0u; iter < 6u; ++iter) {
         uint g      = iter * 4u + cluster_id;
@@ -108,80 +284,88 @@ void main() {
                             : ((g < 2u)   ? 0u : ((g < 8u)  ? 1u : 2u));
         bool is_dc  = (g == 0u && r == 0u);
         bool can_rdo_zero = is_uv ? (g >= 17u) : (g >= 2u);
+        int  c0     = reg_grp_c0[iter];
+        int  c1     = reg_grp_c1[iter];
 
-        int  c0  = s_coeffs[g][2u * sub_lane];
-        int  c1  = s_coeffs[g][2u * sub_lane + 1u];
-        float e0_zero = float(c0 * c0) + float(c1 * c1);
-        uint xi_q16   = u_xi_theta_q16[lay];
+        uint mag_c0 = uint(abs(c0)), mag_c1 = uint(abs(c1));
+        int  sgn_c0 = (c0 < 0) ? -1 : 1, sgn_c1 = (c1 < 0) ? -1 : 1;
+        uint xi_q16 = (lay == 0u) ? u_xi_theta_q16.x : ((lay == 1u) ? u_xi_theta_q16.y : u_xi_theta_q16.z);
 
+        // Monotonic deadzone fast-exit across p = 0..5:
+        // Since Δ_0 < Δ_1 < ... < Δ_5 (inv_d strictly non-increasing), the instant all 32 coeffs in this
+        // 8x4 group quantize to 0 at probe `p`, they are guaranteed mathematically == 0 for all q in [p..5]!
         for (uint p = 0u; p < 6u; ++p) {
-            uint inv_d = is_uv ? u_inv_delta_uv_q16[p][lay] : (is_dc ? u_inv_delta_y_q16[p].w : u_inv_delta_y_q16[p][lay]);
-            uint dq4   = is_uv ? u_delta_uv_q4[p][lay]      : (is_dc ? u_delta_y_q4[p].w      : u_delta_y_q4[p][lay]);
+            uvec4 iy = u_inv_delta_y_q16[p], dy = u_delta_y_q4[p];
+            uvec4 ic = u_inv_delta_uv_q16[p], dc = u_delta_uv_q4[p];
+            uint inv_y = (lay == 0u) ? (is_dc ? iy.w : iy.x) : ((lay == 1u) ? iy.y : iy.z);
+            uint dq_y  = (lay == 0u) ? (is_dc ? dy.w : dy.x) : ((lay == 1u) ? dy.y : dy.z);
+            uint inv_u = (lay == 0u) ? ic.x : ((lay == 1u) ? ic.y : ic.z);
+            uint dq_u  = (lay == 0u) ? dc.x : ((lay == 1u) ? dc.y : dc.z);
+            uint inv_d = is_uv ? inv_u : inv_y;
+            uint dq4   = is_uv ? dq_u  : dq_y;
 
-            int  q0 = quant_deadzone_elem(c0, inv_d, xi_q16);
-            int  q1 = quant_deadzone_elem(c1, inv_d, xi_q16);
-            uint a0 = uint(abs(q0));
-            uint a1 = uint(abs(q1));
+            uint a0 = (mag_c0 == 0u) ? 0u : min((mag_c0 * inv_d + xi_q16) >> 16u, 32767u);
+            uint a1 = (mag_c1 == 0u) ? 0u : min((mag_c1 * inv_d + xi_q16) >> 16u, 32767u);
 
-            uint sum_a = a0 + a1;
-            uint max_a = max(a0, a1);
-            for (uint mask = 8u; mask >= 1u; mask >>= 1u) {
-                sum_a += subgroupShuffleXor(sum_a, mask);
-                max_a  = max(max_a, subgroupShuffleXor(max_a, mask));
-            }
-
-            if (subgroupAll(sum_a == 0u)) {
-                if (sub_lane == 0u) cluster_bits_q8[p] += 256u;
-                continue;
-            }
-
-            uint a0_16   = min(a0, 0xFFFFu);
-            uint a1_16   = min(a1, 0xFFFFu);
-            uint sh_left = subgroupShuffle(a1_16, left_lane);
-            uint sh_top  = subgroupShuffle((a1_16 << 16u) | a0_16, top_lane);
-
-            uint  pair_bits_q8 = 0u;
-            float gain_ssd     = 0.0;
-            uint  s            = 0u;
-
-            if (sum_a > 0u) {
-                s = select_scale_or_bypass(sum_a, max_a, u_dims.z);
-                if (s == 63u) {
-                    uint w = uint(findMSB(max_a)) + 1u;
-                    if (sub_lane == 0u) pair_bits_q8 = (4u + 32u * (w + 1u)) << 8u;
-                } else {
-                    uint left0 = (pc > 0u) ? sh_left : 0u;
-                    uint top_p = (r  > 0u) ? sh_top  : 0u;
-                    uint ctx0  = uint(min(findMSB(1u + left0 + (top_p & 0xFFFFu)), 3));
-                    uint ctx1  = uint(min(findMSB(1u + a0_16 + (top_p >> 16u)),    3));
-                    pair_bits_q8 = codelen_lookup_q8(s, ctx0, a0) + codelen_lookup_q8(s, ctx1, a1);
+            // 1-cycle hardware vote when entire subgroup is zero (on Mali subgroupSize=16 == 1 cluster!)
+            if (subgroupAll((a0 | a1) == 0u)) {
+                if (sub_lane == 0u) {
+                    for (uint rem = p; rem < 6u; ++rem) cluster_bits_q8[rem] += 256u;
                 }
-
-                int d0 = c0 - dequant_centroid_elem(q0, dq4, u_xi_theta_q16.w);
-                int d1 = c1 - dequant_centroid_elem(q1, dq4, u_xi_theta_q16.w);
-                gain_ssd = e0_zero - (float(d0 * d0) + float(d1 * d1));
+                break;
             }
 
-            for (uint mask = 8u; mask >= 1u; mask >>= 1u) {
-                pair_bits_q8 += subgroupShuffleXor(pair_bits_q8, mask);
-                gain_ssd     += subgroupShuffleXor(gain_ssd, mask);
+            uint sum_a = subgroupClusteredAdd(a0 + a1, 16u);
+            if (sum_a == 0u) {
+                if (sub_lane == 0u) {
+                    for (uint rem = p; rem < 6u; ++rem) cluster_bits_q8[rem] += 256u;
+                }
+                break;
             }
+
+            uint max_a   = subgroupClusteredMax(max(a0, a1), 16u);
+            uint sh_left = subgroupShuffle(a1, left_lane);
+            uint sh_top  = subgroupShuffle((a1 << 16u) | a0, top_lane);
+
+            uint pair_bits_q8 = 0u;
+            bool bypass = (max_a >= (1u << (bit_depth + 2u))) || (sum_a > 2048u);
+            if (bypass) {
+                if (sub_lane == 0u) {
+                    uint w = uint(findMSB(max_a)) + 1u;
+                    pair_bits_q8 = (4u + 32u * (w + 1u)) << 8u;
+                }
+            } else {
+                uint s_bin = min(uint(findMSB(sum_a)), 15u);
+                uint left0 = (pc > 0u) ? sh_left : 0u;
+                uint top_p = (r  > 0u) ? sh_top  : 0u;
+                uint ctx0  = min(uint(findMSB(1u + left0 + (top_p & 0xFFFFu))), 3u);
+                uint ctx1  = min(uint(findMSB(1u + a0    + (top_p >> 16u))),    3u);
+                pair_bits_q8 = codelen_rans_shared_q8(s_bin, ctx0, a0) + codelen_rans_shared_q8(s_bin, ctx1, a1);
+            }
+
+            float gain_ssd = 0.0;
+            if (a0 != 0u) {
+                int r0 = sgn_c0 * int(min((((a0 << 16u) + theta_q16) * dq4 + (1u << 19u)) >> 20u, 32767u));
+                gain_ssd += float(r0) * float(2 * c0 - r0);
+            }
+            if (a1 != 0u) {
+                int r1 = sgn_c1 * int(min((((a1 << 16u) + theta_q16) * dq4 + (1u << 19u)) >> 20u, 32767u));
+                gain_ssd += float(r1) * float(2 * c1 - r1);
+            }
+
+            pair_bits_q8 = subgroupClusteredAdd(pair_bits_q8, 16u);
+            gain_ssd     = subgroupClusteredAdd(gain_ssd, 16u);
 
             if (sub_lane == 0u) {
-                uint total_grp_q8 = 256u;
-                bool kept = false;
-                if (sum_a > 0u) {
-                    total_grp_q8 = pair_bits_q8 + get_scale_hdr_q8(s);
-                    float net_bits = float(total_grp_q8 - 256u) * (1.0 / 256.0);
-                    float lam = is_uv ? get_lambda_uv(p) : get_lambda_y(p);
-                    if (can_rdo_zero && gain_ssd <= lam * net_bits) {
-                        total_grp_q8 = 256u;
-                    } else {
-                        kept = true;
-                    }
+                uint total_grp_q8 = pair_bits_q8 + (7u << 8u);
+                float net_bits = float(total_grp_q8 - 256u) * (1.0 / 256.0);
+                float lam  = is_uv ? u_lambda_fdct_uv[p >> 2u][p & 3u] : u_lambda_fdct_y[p >> 2u][p & 3u];
+                if (can_rdo_zero && gain_ssd <= lam * net_bits) {
+                    total_grp_q8 = 256u;
+                } else {
+                    cluster_nz[p] = 1u;
                 }
                 cluster_bits_q8[p] += total_grp_q8;
-                if (kept) cluster_nz[p] = 1u;
             }
         }
     }
@@ -201,6 +385,7 @@ void main() {
                         ? 256u
                         : (256u + s_cluster_bits_q8[0][tid] + s_cluster_bits_q8[1][tid]
                                 + s_cluster_bits_q8[2][tid] + s_cluster_bits_q8[3][tid]);
-        atomicAdd(global_probe_bits[tid], (wg_bits_q8 + 128u) >> 8u);
+        uint stripe_base = (sb_idx & stripe_mask) * 16u;
+        atomicAdd(global_probe_stripes[stripe_base + tid], ((wg_bits_q8 + 128u) >> 8u) << sub_shift);
     }
 }

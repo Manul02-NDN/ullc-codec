@@ -159,7 +159,7 @@ if(ULLC_BUILD_GPU_BENCH)
       bench_gpu/host/bench_vulkan_probe.cpp
     )
     target_compile_options(ullc_bench_vulkan_probe PRIVATE -Wall -Wextra -Werror)
-    target_link_libraries(ullc_bench_vulkan_probe PRIVATE ullc vulkan log)
+    target_link_libraries(ullc_bench_vulkan_probe PRIVATE ullc vulkan log dl)
   elseif(NOT APPLE)
     find_package(Vulkan QUIET)
     if(Vulkan_FOUND)

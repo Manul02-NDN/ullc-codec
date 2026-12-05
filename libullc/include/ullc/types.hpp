@@ -110,7 +110,8 @@ private:
 // Normative 2-tap integer 8x8 in-loop deblocking with strict isolation invariants (v12.2 §4.7):
 //  1) Strict execution order: Pass V (vertical edges x = 8, 16, ...) -> Pass H (horizontal edges y = 8, 16, ...)
 //  2) Zero horizontal filtering across batch boundaries (y % batch_height_px == 0)
-//  3) Zero filtering (d = 0) across wave boundary y == eff_y_clean and across any superblock != CleanConfirmed (T08)
+//  3) Zero filtering (d = 0) across wave boundary y == eff_y_clean and across any genuinely lost superblock
+//     (state == Dirty; T08), while filtering Pending == CleanConfirmed during C(t) feedback blackouts (T09).
 void deblock_8x8_luma_normative(
     uint8_t* img,
     int width,

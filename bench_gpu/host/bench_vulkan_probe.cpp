@@ -1,10 +1,12 @@
 #include <vulkan/vulkan.h>
 
-#include <algorithm>
-#include <array>
+#ifdef __linux__
+#include <dlfcn.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
+
 #include <chrono>
-#include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,8 +14,7 @@
 #include <thread>
 #include <vector>
 
-#include "ullc/delta_solver.hpp"
-#include "ullc/types.hpp"
+#include "probe_host_common.hpp"
 #include "../shaders/obmc_fdct_probe_spv.hpp"
 
 #define ULLC_VK_CHECK(expr)                                                                      \
@@ -28,39 +29,101 @@
 
 namespace {
 
-// Matches std140 layout of `uniform ProbeParams` in bench_gpu/shaders/obmc_fdct_probe.comp 1-to-1
-struct alignas(16) ProbeParamsVulkanHost {
-    uint32_t dims[4];                // sb_cols, sb_rows, bit_depth, 0
-    uint32_t inv_delta_y_q16[6][4];  // [p][lay], .w = DC 0.75 * d_Y
-    uint32_t delta_y_q4[6][4];       // [p][lay], .w = DC 0.75 * d_Y
-    uint32_t inv_delta_uv_q16[6][4]; // [p][lay] {1.35, 1.55, 1.80} * d_Y
-    uint32_t delta_uv_q4[6][4];      // [p][lay]
-    uint32_t xi_theta_q16[4];        // xi_L0, xi_L1, xi_L2, theta_q16 (2621u == 0.04)
-    float    lambda_fdct_y[8];       // vec4[2]: [0..5] active
-    float    lambda_fdct_uv[8];      // vec4[2]: [0..5] active
-    uint32_t scale_hdr_q8[64];       // uvec4[16]: 64 entries >= 512u
-};
-
 uint64_t monotonic_ns() noexcept {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 }
 
-double percentile_us(std::vector<double> v, double p) {
-    if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
-    const size_t idx = std::min<size_t>(
-        v.size() - 1u,
-        static_cast<size_t>(std::llround((p / 100.0) * static_cast<double>(v.size() - 1u))));
-    return v[idx];
+// Android 12+ ADPF (Android Dynamic Performance Framework) user-space hint session via libandroid.so
+struct AdpfHintGuard {
+    void* lib = nullptr;
+    void* session = nullptr;
+    using ReportFn = void (*)(void*, int64_t);
+    using CloseFn  = void (*)(void*);
+    ReportFn report_fn = nullptr;
+    CloseFn  close_fn  = nullptr;
+
+    explicit AdpfHintGuard(int64_t target_ns) noexcept {
+#ifdef __ANDROID__
+        lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return;
+        using GetMgrFn    = void* (*)();
+        using CreateSesFn = void* (*)(void*, const int32_t*, size_t, int64_t);
+        auto get_mgr = reinterpret_cast<GetMgrFn>(dlsym(lib, "APerformanceHint_getManager"));
+        auto create_s = reinterpret_cast<CreateSesFn>(dlsym(lib, "APerformanceHint_createSession"));
+        report_fn = reinterpret_cast<ReportFn>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+        close_fn  = reinterpret_cast<CloseFn>(dlsym(lib, "APerformanceHint_closeSession"));
+        if (get_mgr && create_s && report_fn && close_fn) {
+            void* mgr = get_mgr();
+            if (mgr) {
+                const int32_t tid = static_cast<int32_t>(gettid());
+                session = create_s(mgr, &tid, 1u, target_ns);
+            }
+        }
+#else
+        (void)target_ns;
+#endif
+    }
+    void report(int64_t actual_ns) const noexcept {
+        if (session && report_fn) report_fn(session, actual_ns);
+    }
+    ~AdpfHintGuard() {
+        if (session && close_fn) close_fn(session);
+#ifdef __ANDROID__
+        if (lib) dlclose(lib);
+#endif
+    }
+};
+
+// Pins benchmark host thread to big/mid performance cores on big.LITTLE Android SoCs (avoids 1-2 ms A510 futex wake lag)
+void pin_to_performance_cores() noexcept {
+#ifdef __linux__
+    const long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nprocs >= 6) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        for (long c = 4; c < nprocs; ++c) {
+            CPU_SET(static_cast<size_t>(c), &mask);
+        }
+        (void)sched_setaffinity(0, sizeof(mask), &mask);
+    }
+#endif
+}
+
+// Reads current mobile GPU clock in MHz from world-readable sysfs (Samsung Exynos, Google Tensor, or Qualcomm KGSL)
+double read_gpu_freq_mhz() noexcept {
+    static const char* const kPaths[] = {
+        "/sys/kernel/gpu/gpu_clock",
+        "/sys/class/misc/mali0/device/clock",
+        "/sys/class/misc/mali0/device/cur_freq",
+        "/sys/class/kgsl/kgsl-3d0/gpuclk"
+    };
+    for (int i = 0; i < 4; ++i) {
+        FILE* fp = std::fopen(kPaths[i], "r");
+        if (fp) {
+            unsigned long long v = 0;
+            const int ok = std::fscanf(fp, "%llu", &v);
+            std::fclose(fp);
+            if (ok == 1 && v > 0ull) {
+                return (v > 10'000'000ull) ? (static_cast<double>(v) * 1e-6) : (static_cast<double>(v) * 1e-3);
+            }
+        }
+    }
+    return 0.0;
 }
 
 uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties& mem_props,
                           uint32_t type_bits,
-                          VkMemoryPropertyFlags req_flags) {
+                          VkMemoryPropertyFlags req_flags,
+                          VkMemoryPropertyFlags avoid_flags = 0) {
     for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-        if ((type_bits & (1u << i)) != 0u &&
-            (mem_props.memoryTypes[i].propertyFlags & req_flags) == req_flags) {
+        const VkMemoryPropertyFlags f = mem_props.memoryTypes[i].propertyFlags;
+        if ((type_bits & (1u << i)) != 0u && (f & req_flags) == req_flags && (f & avoid_flags) == 0u) {
+            return i;
+        }
+    }
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) != 0u && (mem_props.memoryTypes[i].propertyFlags & req_flags) == req_flags) {
             return i;
         }
     }
@@ -68,8 +131,8 @@ uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties& mem_props,
 }
 
 struct BufferAlloc {
-    VkBuffer       buf = VK_NULL_HANDLE;
-    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkBuffer       buf    = VK_NULL_HANDLE;
+    VkDeviceMemory mem    = VK_NULL_HANDLE;
     void*          mapped = nullptr;
 };
 
@@ -77,7 +140,8 @@ VkResult create_buffer(VkDevice dev,
                        const VkPhysicalDeviceMemoryProperties& mem_props,
                        VkDeviceSize size,
                        VkBufferUsageFlags usage,
-                       VkMemoryPropertyFlags props,
+                       VkMemoryPropertyFlags req_props,
+                       VkMemoryPropertyFlags avoid_props,
                        BufferAlloc& out) {
     VkBufferCreateInfo bci{};
     bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -89,11 +153,7 @@ VkResult create_buffer(VkDevice dev,
 
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(dev, out.buf, &req);
-    uint32_t mtype = find_memory_type(mem_props, req.memoryTypeBits, props);
-    if (mtype == UINT32_MAX && (props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-        mtype = find_memory_type(mem_props, req.memoryTypeBits,
-                                 props & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    }
+    uint32_t mtype = find_memory_type(mem_props, req.memoryTypeBits, req_props, avoid_props);
     if (mtype == UINT32_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
 
     VkMemoryAllocateInfo mai{};
@@ -106,37 +166,40 @@ VkResult create_buffer(VkDevice dev,
     r = vkBindBufferMemory(dev, out.buf, out.mem, 0);
     if (r != VK_SUCCESS) return r;
 
-    if (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+    if (req_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
         r = vkMapMemory(dev, out.mem, 0, size, 0, &out.mapped);
     }
     return r;
 }
 
 void destroy_buffer(VkDevice dev, BufferAlloc& b) {
-    if (b.mapped) {
-        vkUnmapMemory(dev, b.mem);
-        b.mapped = nullptr;
-    }
-    if (b.buf != VK_NULL_HANDLE) {
-        vkDestroyBuffer(dev, b.buf, nullptr);
-        b.buf = VK_NULL_HANDLE;
-    }
-    if (b.mem != VK_NULL_HANDLE) {
-        vkFreeMemory(dev, b.mem, nullptr);
-        b.mem = VK_NULL_HANDLE;
-    }
+    if (b.mapped) { vkUnmapMemory(dev, b.mem); b.mapped = nullptr; }
+    if (b.buf != VK_NULL_HANDLE) { vkDestroyBuffer(dev, b.buf, nullptr); b.buf = VK_NULL_HANDLE; }
+    if (b.mem != VK_NULL_HANDLE) { vkFreeMemory(dev, b.mem, nullptr); b.mem = VK_NULL_HANDLE; }
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    bool smoke_only = false;
-    int sustained_sec = 0;
+    using namespace ullc::bench;
+    pin_to_performance_cores();
+    bool smoke_only      = false;
+    bool compare_atomic  = false;
+    bool subframe_ticks  = false;
+    int  sustained_sec   = 0;
+    std::string res_bin_path;
+
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke") == 0) {
             smoke_only = true;
+        } else if (std::strcmp(argv[i], "--compare-atomic") == 0) {
+            compare_atomic = true;
+        } else if (std::strcmp(argv[i], "--subframe-ticks") == 0) {
+            subframe_ticks = true;
         } else if (std::strcmp(argv[i], "--sustained-sec") == 0 && i + 1 < argc) {
             sustained_sec = std::max(0, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--residual-bin") == 0 && i + 1 < argc) {
+            res_bin_path = argv[++i];
         }
     }
 
@@ -178,7 +241,8 @@ int main(int argc, char** argv) {
     const VkPhysicalDeviceProperties& dp = props2.properties;
 
     const VkSubgroupFeatureFlags req_sg =
-        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+        VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
     std::printf("[Vulkan] Device: %s | API %u.%u.%u | subgroupSize=%u | subgroupOps=0x%X | tsPeriod=%.3f ns\n",
                 dp.deviceName,
                 VK_API_VERSION_MAJOR(dp.apiVersion),
@@ -189,8 +253,7 @@ int main(int argc, char** argv) {
                 static_cast<double>(dp.limits.timestampPeriod));
 
     if ((subgroup_props.supportedOperations & req_sg) != req_sg || subgroup_props.subgroupSize < 16u) {
-        std::fprintf(stderr, "[FAIL] Device lacks required 16-wide subgroup vote+shuffle (size=%u, ops=0x%X)\n",
-                     subgroup_props.subgroupSize, subgroup_props.supportedOperations);
+        std::fprintf(stderr, "[FAIL] Device lacks required 16-wide subgroup vote+shuffle\n");
         vkDestroyInstance(instance, nullptr);
         return 1;
     }
@@ -201,16 +264,9 @@ int main(int argc, char** argv) {
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, qfs.data());
     uint32_t compute_qf = UINT32_MAX;
     for (uint32_t i = 0; i < qf_count; ++i) {
-        if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-            compute_qf = i;
-            break;
-        }
+        if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { compute_qf = i; break; }
     }
-    if (compute_qf == UINT32_MAX) {
-        std::fprintf(stderr, "[FAIL] No Vulkan compute queue family found.\n");
-        vkDestroyInstance(instance, nullptr);
-        return 1;
-    }
+    if (compute_qf == UINT32_MAX) return 1;
     const bool has_gpu_timestamps = (qfs[compute_qf].timestampValidBits > 0u) && (dp.limits.timestampPeriod > 0.0f);
 
     const float q_prio = 1.0f;
@@ -233,68 +289,40 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceMemoryProperties mem_props{};
     vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
 
-    constexpr uint32_t kSbCols      = 1920u / 32u; // 60
-    constexpr uint32_t kSbRows      = 1088u / 16u; // 68
-    constexpr uint32_t kTotalSb     = kSbCols * kSbRows; // 4080 workgroups @ 1080p
-    constexpr size_t   kTotalCoeffs = static_cast<size_t>(kTotalSb) * 768u; // 3,133,440 int16 (6.27 MB)
+    const VkMemoryPropertyFlags host_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkDeviceSize coeff_bytes = kTotalCoeffs * sizeof(int16_t);
+    const VkDeviceSize probe_bytes = kProbeBufWords * sizeof(uint32_t); // 2048 B (32 x 64B cache lines)
 
-    const VkMemoryPropertyFlags host_coh =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    // Staging + true DEVICE_LOCAL GPU buffers (preferring non-HOST_COHERENT cached/local memory on UMA/Mali!)
+    BufferAlloc stg_in{}, dev_in{}, dev_out{}, stg_out{}, dev_probe{}, read_probe{}, coh_probe{}, buf_param{};
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_coh, 0, stg_in));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_in));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_out));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_coh, 0, stg_out));
 
-    BufferAlloc buf_in{}, buf_out{}, buf_probe{}, buf_param{};
-    ULLC_VK_CHECK(create_buffer(dev, mem_props, kTotalCoeffs * sizeof(int16_t),
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_coh, buf_in));
-    ULLC_VK_CHECK(create_buffer(dev, mem_props, kTotalCoeffs * sizeof(int16_t),
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, buf_out));
-    ULLC_VK_CHECK(create_buffer(dev, mem_props, 6u * sizeof(uint32_t),
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                host_coh, buf_probe));
-    ULLC_VK_CHECK(create_buffer(dev, mem_props, sizeof(ProbeParamsVulkanHost),
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_coh, buf_param));
+    // Fast DEVICE_LOCAL 32-stripe atomic target + 2 KB host-visible readback vs legacy HOST_COHERENT 1-line target
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, probe_bytes,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_probe));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, probe_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_coh, 0, read_probe));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, probe_bytes,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_coh, 0, coh_probe));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, sizeof(ProbeParamsHost), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_coh, 0, buf_param));
 
-    // Populate identical deterministic synthetic 1080p E-DCT spectrum as bench_metal_probe.mm!
-    auto* in_ptr = static_cast<int16_t*>(buf_in.mapped);
-    for (size_t i = 0; i < kTotalCoeffs; ++i) {
-        const uint32_t grp = static_cast<uint32_t>((i % 768u) >> 5u);
-        const int32_t amp = (grp < 3u) ? 950 : ((grp < 12u) ? 260 : 85);
-        const int32_t raw = static_cast<int32_t>((i * 1103515245u + 12345u) >> 16u) % (2 * amp + 1) - amp;
-        in_ptr[i] = static_cast<int16_t>(raw);
-    }
-
-    const auto grid_q4 = ullc::build_delta_probe_grid_q4(192u, 16u, 768u);
-    auto* params = static_cast<ProbeParamsVulkanHost*>(buf_param.mapped);
-    std::memset(params, 0, sizeof(ProbeParamsVulkanHost));
-    params->dims[0] = kSbCols;
-    params->dims[1] = kSbRows;
-    params->dims[2] = 8u;
-    params->xi_theta_q16[0] = 17039u; // 0.26 in Q16
-    params->xi_theta_q16[1] = 14418u; // 0.22 in Q16
-    params->xi_theta_q16[2] = 12452u; // 0.19 in Q16
-    params->xi_theta_q16[3] = ullc::kDefaultCentroidThetaQ16; // 2621u == 0.04
-
-    static constexpr double kYMul[3]  = {0.85, 1.00, 1.20};
-    static constexpr double kUvMul[3] = {1.35, 1.55, 1.80};
-    for (size_t p = 0; p < ullc::kProbeCount; ++p) {
-        const double d_real = static_cast<double>(grid_q4[p]) / 16.0;
-        for (size_t lay = 0; lay < 3u; ++lay) {
-            const uint32_t dy_q4  = static_cast<uint32_t>(std::max(16.0, std::round(d_real * kYMul[lay]  * 16.0)));
-            const uint32_t duv_q4 = static_cast<uint32_t>(std::max(16.0, std::round(d_real * kUvMul[lay] * 16.0)));
-            params->delta_y_q4[p][lay]       = dy_q4;
-            params->inv_delta_y_q16[p][lay]  = static_cast<uint32_t>(std::max(1.0, std::round((65536.0 * 16.0) / static_cast<double>(dy_q4))));
-            params->delta_uv_q4[p][lay]      = duv_q4;
-            params->inv_delta_uv_q16[p][lay] = static_cast<uint32_t>(std::max(1.0, std::round((65536.0 * 16.0) / static_cast<double>(duv_q4))));
+    auto* in_ptr = static_cast<int16_t*>(stg_in.mapped);
+    if (!res_bin_path.empty()) {
+        if (!load_spatial_residual_bin(res_bin_path, in_ptr)) {
+            std::fprintf(stderr, "[FAIL] Cannot load residual binary '%s'\n", res_bin_path.c_str());
+            return 1;
         }
-        const uint32_t dc_q4 = static_cast<uint32_t>(std::max(16.0, std::round(d_real * 0.75 * 16.0)));
-        params->delta_y_q4[p][3]      = dc_q4;
-        params->inv_delta_y_q16[p][3] = static_cast<uint32_t>(std::max(1.0, std::round((65536.0 * 16.0) / static_cast<double>(dc_q4))));
-        params->lambda_fdct_y[p]  = static_cast<float>(0.085 * 1024.0 * d_real * d_real);
-        params->lambda_fdct_uv[p] = static_cast<float>(0.085 * 1024.0 * (1.55 * d_real) * (1.55 * d_real));
-    }
-    for (uint32_t s = 0; s < 64u; ++s) {
-        params->scale_hdr_q8[s] = (7u << 8u);
+        std::printf("[Input] Loaded REAL 1080p camera OBMC spatial residual: %s\n", res_bin_path.c_str());
+    } else {
+        build_natural_ar1_spatial_residual(in_ptr);
+        std::printf("[Input] Generated natural 2D AR(1)+Laplacian 1080p spatial residual\n");
     }
 
-    // Descriptor set layout & pipeline
     VkDescriptorSetLayoutBinding bindings[4]{};
     for (uint32_t b = 0; b < 4u; ++b) {
         bindings[b].binding         = b;
@@ -302,240 +330,415 @@ int main(int argc, char** argv) {
         bindings[b].descriptorCount = 1;
         bindings[b].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    VkDescriptorSetLayoutCreateInfo dslci{};
-    dslci.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = 4;
-    dslci.pBindings    = bindings;
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bindings};
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     ULLC_VK_CHECK(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl));
 
-    VkPipelineLayoutCreateInfo plci{};
-    plci.sType          = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plci.setLayoutCount = 1;
-    plci.pSetLayouts    = &dsl;
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
     VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
     ULLC_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &pipe_layout));
 
-    VkShaderModuleCreateInfo smci{};
-    smci.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize = ullc::kObmcFdctProbeSpvWordCount * sizeof(uint32_t);
-    smci.pCode    = ullc::kObmcFdctProbeSpv;
-    VkShaderModule shader_mod = VK_NULL_HANDLE;
-    ULLC_VK_CHECK(vkCreateShaderModule(dev, &smci, nullptr, &shader_mod));
-
-    VkComputePipelineCreateInfo cpci{};
-    cpci.sType              = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpci.stage.sType        = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpci.stage.stage        = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpci.stage.module       = shader_mod;
-    cpci.stage.pName        = "main";
-    cpci.layout             = pipe_layout;
-    VkPipeline pipeline     = VK_NULL_HANDLE;
-    ULLC_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline));
-
-    VkDescriptorPoolSize pool_sizes[2]{
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}
+    auto make_pipe = [&](const uint32_t* spv, size_t words, VkShaderModule& mod_out, VkPipeline& pipe_out) -> VkResult {
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, words * sizeof(uint32_t), spv};
+        VkResult r = vkCreateShaderModule(dev, &smci, nullptr, &mod_out);
+        if (r != VK_SUCCESS) return r;
+        VkComputePipelineCreateInfo cpci{};
+        cpci.sType              = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.stage.sType        = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpci.stage.stage        = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module       = mod_out;
+        cpci.stage.pName        = "main";
+        cpci.layout             = pipe_layout;
+        return vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe_out);
     };
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets       = 1;
-    dpci.poolSizeCount = 2;
-    dpci.pPoolSizes    = pool_sizes;
+
+    VkShaderModule shader_mod = VK_NULL_HANDLE, mod_edct = VK_NULL_HANDLE, mod_probe = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE, pipe_edct = VK_NULL_HANDLE, pipe_probe = VK_NULL_HANDLE;
+    ULLC_VK_CHECK(make_pipe(ullc::kObmcFdctProbeSpv, ullc::kObmcFdctProbeSpvWordCount, shader_mod, pipeline));
+    ULLC_VK_CHECK(make_pipe(ullc::kEdctOnlySpv,      ullc::kEdctOnlySpvWordCount,      mod_edct,   pipe_edct));
+    ULLC_VK_CHECK(make_pipe(ullc::kProbeOnlySpv,     ullc::kProbeOnlySpvWordCount,     mod_probe,  pipe_probe));
+
+    VkDescriptorPoolSize pool_sizes[2]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 2, pool_sizes};
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     ULLC_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool));
 
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool     = dpool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts        = &dsl;
-    VkDescriptorSet dset = VK_NULL_HANDLE;
-    ULLC_VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dset));
+    VkDescriptorSetLayout layouts[2]{dsl, dsl};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 2, layouts};
+    VkDescriptorSet dsets[2]{}; // 0 = 32-stripe DEVICE_LOCAL, 1 = 1-line HOST_COHERENT
+    ULLC_VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, dsets));
 
-    VkDescriptorBufferInfo dbis[4]{
-        {buf_in.buf,    0, VK_WHOLE_SIZE},
-        {buf_out.buf,   0, VK_WHOLE_SIZE},
-        {buf_probe.buf, 0, VK_WHOLE_SIZE},
-        {buf_param.buf, 0, VK_WHOLE_SIZE}
-    };
-    VkWriteDescriptorSet writes[4]{};
-    for (uint32_t b = 0; b < 4u; ++b) {
-        writes[b].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[b].dstSet          = dset;
-        writes[b].dstBinding      = b;
-        writes[b].descriptorCount = 1;
-        writes[b].descriptorType  = (b == 3u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[b].pBufferInfo     = &dbis[b];
+    for (int m = 0; m < 2; ++m) {
+        VkDescriptorBufferInfo dbis[4]{
+            {dev_in.buf,                         0, VK_WHOLE_SIZE},
+            {dev_out.buf,                        0, VK_WHOLE_SIZE},
+            {(m == 0) ? dev_probe.buf : coh_probe.buf, 0, VK_WHOLE_SIZE},
+            {buf_param.buf,                      0, VK_WHOLE_SIZE}
+        };
+        VkWriteDescriptorSet writes[4]{};
+        for (uint32_t b = 0; b < 4u; ++b) {
+            writes[b].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[b].dstSet          = dsets[m];
+            writes[b].dstBinding      = b;
+            writes[b].descriptorCount = 1;
+            writes[b].descriptorType  = (b == 3u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[b].pBufferInfo     = &dbis[b];
+        }
+        vkUpdateDescriptorSets(dev, 4, writes, 0, nullptr);
     }
-    vkUpdateDescriptorSets(dev, 4, writes, 0, nullptr);
 
-    VkCommandPoolCreateInfo cp_info{};
-    cp_info.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    cp_info.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    cp_info.queueFamilyIndex = compute_qf;
+    VkCommandPoolCreateInfo cp_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, compute_qf};
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     ULLC_VK_CHECK(vkCreateCommandPool(dev, &cp_info, nullptr, &cmd_pool));
 
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool        = cmd_pool;
-    cbai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    ULLC_VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
+    // cmds: 0=fused 32-stripe, 1=fused 1-line coh, 2=DMA helper, 3=decoupled (4080+1020), 4=decoupled (4080+510), 5=1-WG sub-frame batch tick
+    VkCommandBuffer cmds[6]{};
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool,
+                                     VK_COMMAND_BUFFER_LEVEL_PRIMARY, 6};
+    ULLC_VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, cmds));
 
     VkQueryPool qpool = VK_NULL_HANDLE;
     if (has_gpu_timestamps) {
-        VkQueryPoolCreateInfo qpci{};
-        qpci.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-        qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
-        qpci.queryCount = 2;
+        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 3, 0};
         ULLC_VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &qpool));
     }
 
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
     ULLC_VK_CHECK(vkCreateFence(dev, &fci, nullptr, &fence));
 
-    // Pre-record reusable command buffer: zero probe[6] -> barrier -> ts0 -> dispatch(4080,1,1) -> ts1 -> host barrier
-    VkCommandBufferBeginInfo cbbi{};
-    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    ULLC_VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
-    if (has_gpu_timestamps) {
-        vkCmdResetQueryPool(cmd, qpool, 0, 2);
-    }
-    vkCmdFillBuffer(cmd, buf_probe.buf, 0, 6u * sizeof(uint32_t), 0u);
-
-    VkMemoryBarrier pre_bar{};
-    pre_bar.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    pre_bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    pre_bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 1, &pre_bar, 0, nullptr, 0, nullptr);
-
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dset, 0, nullptr);
-    if (has_gpu_timestamps) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
-    }
-    vkCmdDispatch(cmd, kTotalSb, 1, 1);
-    if (has_gpu_timestamps) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
+    // Upload spatial residual to DEVICE_LOCAL dev_in once
+    {
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        ULLC_VK_CHECK(vkBeginCommandBuffer(cmds[2], &bi));
+        VkBufferCopy cp{0, 0, coeff_bytes};
+        vkCmdCopyBuffer(cmds[2], stg_in.buf, dev_in.buf, 1, &cp);
+        ULLC_VK_CHECK(vkEndCommandBuffer(cmds[2]));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
+        ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+        ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
     }
 
-    VkMemoryBarrier post_bar{};
-    post_bar.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    post_bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    post_bar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &post_bar, 0, nullptr, 0, nullptr);
-    ULLC_VK_CHECK(vkEndCommandBuffer(cmd));
+    // Record reusable command buffers for mode 0 (32-stripe DEVICE_LOCAL) and mode 1 (1-line HOST_COHERENT)
+    for (int m = 0; m < 2; ++m) {
+        VkCommandBuffer c = cmds[m];
+        VkBuffer pr_buf   = (m == 0) ? dev_probe.buf : coh_probe.buf;
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+        ULLC_VK_CHECK(vkBeginCommandBuffer(c, &bi));
+        if (has_gpu_timestamps) vkCmdResetQueryPool(c, qpool, 0, 3);
+        vkCmdFillBuffer(c, pr_buf, 0, probe_bytes, 0u);
 
-    auto run_pass = [&](int iters, bool paced_60fps, std::vector<double>& gpu_us, std::vector<double>& cpu_us) -> int {
+        VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr);
+
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[m], 0, nullptr);
+        if (has_gpu_timestamps) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 0);
+        vkCmdDispatch(c, kTotalSb, 1, 1);
+        if (has_gpu_timestamps) {
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
+        }
+
+        if (m == 0) {
+            VkMemoryBarrier mid{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mid, 0, nullptr, 0, nullptr);
+            VkBufferCopy cp{0, 0, probe_bytes};
+            vkCmdCopyBuffer(c, dev_probe.buf, read_probe.buf, 1, &cp);
+            VkMemoryBarrier post{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &post, 0, nullptr, 0, nullptr);
+        } else {
+            VkMemoryBarrier post{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &post, 0, nullptr, 0, nullptr);
+        }
+        ULLC_VK_CHECK(vkEndCommandBuffer(c));
+    }
+
+    // Record decoupled 2-stage command buffers (cmds[3] = 1020 WG 1/4 probe, cmds[4] = 510 WG 1/8 probe):
+    // Stage A (`pipe_edct`, 4080 WGs, <20 GPRs -> 100% Mali occupancy) -> Barrier -> Stage B (`pipe_probe`, 1020/510 WGs)
+    for (int ds = 0; ds < 2; ++ds) {
+        VkCommandBuffer c = cmds[3 + ds];
+        const uint32_t probe_wgs = (ds == 0) ? (kTotalSb >> 2u) : (kTotalSb >> 3u);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+        ULLC_VK_CHECK(vkBeginCommandBuffer(c, &bi));
+        if (has_gpu_timestamps) vkCmdResetQueryPool(c, qpool, 0, 3);
+        vkCmdFillBuffer(c, dev_probe.buf, 0, probe_bytes, 0u);
+
+        VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr);
+
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[0], 0, nullptr);
+        if (has_gpu_timestamps) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 0);
+
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
+        vkCmdDispatch(c, kTotalSb, 1, 1);
+
+        VkMemoryBarrier sbar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &sbar, 0, nullptr, 0, nullptr);
+        if (has_gpu_timestamps) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
+
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
+        vkCmdDispatch(c, probe_wgs, 1, 1);
+        if (has_gpu_timestamps) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
+
+        VkMemoryBarrier mid{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mid, 0, nullptr, 0, nullptr);
+        VkBufferCopy cp{0, 0, probe_bytes};
+        vkCmdCopyBuffer(c, dev_probe.buf, read_probe.buf, 1, &cp);
+        VkMemoryBarrier post{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &post, 0, nullptr, 0, nullptr);
+        ULLC_VK_CHECK(vkEndCommandBuffer(c));
+    }
+
+    // Record cmds[5]: lightweight 1-WG sub-frame batch micro-dispatch (models B=8 paced ~2 ms batch reconstructions
+    // across the 16.67 ms frame so mobile GPU power management does not cold-power-gate to 0 MHz between frames!)
+    {
+        VkCommandBuffer c = cmds[5];
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+        ULLC_VK_CHECK(vkBeginCommandBuffer(c, &bi));
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[0], 0, nullptr);
+        vkCmdDispatch(c, 1, 1, 1);
+        ULLC_VK_CHECK(vkEndCommandBuffer(c));
+    }
+
+    const auto grid_q4 = ullc::build_delta_probe_grid_q4(/*prev=9.625px*/154u, 16u, 768u);
+    auto* params = static_cast<ProbeParamsHost*>(buf_param.mapped);
+
+    AdpfHintGuard adpf(/*target 1.6 ms*/ 1'600'000LL);
+    double last_stage_a_us = 0.0, last_stage_b_us = 0.0;
+    auto run_pass = [&](int cmd_idx, uint32_t sub_shift, bool spin_fence, int iters, bool paced_60fps,
+                        std::vector<double>& gpu_us, std::vector<double>& fence_us,
+                        std::vector<double>& freq_mhz) -> int {
+        const uint32_t dims_w = ((cmd_idx == 1) ? 0u : 31u) | (sub_shift << 8u);
+        fill_probe_params(*params, grid_q4, dims_w);
         gpu_us.clear();
-        cpu_us.clear();
+        fence_us.clear();
+        freq_mhz.clear();
         gpu_us.reserve(static_cast<size_t>(iters));
-        cpu_us.reserve(static_cast<size_t>(iters));
+        fence_us.reserve(static_cast<size_t>(iters));
+        freq_mhz.reserve(static_cast<size_t>(iters));
 
-        VkSubmitInfo si{};
-        si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers    = &cmd;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[cmd_idx], 0, nullptr};
+        VkSubmitInfo si_tick{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[5], 0, nullptr};
+        const auto start_tp = std::chrono::steady_clock::now();
+        std::vector<double> sa_v, sb_v;
 
         for (int it = 0; it < iters; ++it) {
-            if (paced_60fps) {
-                std::this_thread::sleep_for(std::chrono::microseconds(16667));
+            if (paced_60fps && it > 0) {
+                if (subframe_ticks) {
+                    const auto prev_frame_tp = start_tp + std::chrono::microseconds(16667LL * (it - 1));
+                    for (int b = 1; b <= 7; ++b) {
+                        const auto tick_tp = prev_frame_tp + std::chrono::microseconds(2050LL * b);
+                        if (std::chrono::steady_clock::now() + std::chrono::microseconds(400) < tick_tp) {
+                            std::this_thread::sleep_until(tick_tp);
+                            ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+                            ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_tick, fence));
+                            ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+                        }
+                    }
+                }
+                std::this_thread::sleep_until(start_tp + std::chrono::microseconds(16667LL * it));
             }
             ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
             const uint64_t t0 = monotonic_ns();
             ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
-            ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+            if (spin_fence) {
+                while (vkGetFenceStatus(dev, fence) == VK_NOT_READY) {
+                    std::this_thread::yield();
+                }
+            } else {
+                ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+            }
             const uint64_t t1 = monotonic_ns();
+            adpf.report(static_cast<int64_t>(t1 - t0));
 
-            const double wall_us = static_cast<double>(t1 - t0) * 1e-3;
-            double k_us = wall_us;
+            const double f_mhz = read_gpu_freq_mhz();
+            if (f_mhz > 0.0) freq_mhz.push_back(f_mhz);
+
+            const double wall_u = static_cast<double>(t1 - t0) * 1e-3;
+            double k_u = wall_u;
             if (has_gpu_timestamps) {
-                uint64_t ts[2]{};
-                if (vkGetQueryPoolResults(dev, qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                uint64_t ts[3]{};
+                if (vkGetQueryPoolResults(dev, qpool, 0, 3, sizeof(ts), ts, sizeof(uint64_t),
                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
-                    ts[1] >= ts[0]) {
-                    k_us = (static_cast<double>(ts[1] - ts[0]) * static_cast<double>(dp.limits.timestampPeriod)) * 1e-3;
+                    ts[2] >= ts[0]) {
+                    const double per = static_cast<double>(dp.limits.timestampPeriod) * 1e-3;
+                    k_u = static_cast<double>(ts[2] - ts[0]) * per;
+                    sa_v.push_back(static_cast<double>(ts[1] - ts[0]) * per);
+                    sb_v.push_back(static_cast<double>(ts[2] - ts[1]) * per);
                 }
             }
-            gpu_us.push_back(k_us);
-            cpu_us.push_back(wall_us);
+            gpu_us.push_back(k_u);
+            fence_us.push_back(std::max(0.0, wall_u - k_u));
         }
+        last_stage_a_us = percentile_us(sa_v, 50.0);
+        last_stage_b_us = percentile_us(sb_v, 50.0);
         return 0;
     };
 
-    std::vector<double> gpu_us, cpu_us;
-    if (run_pass(smoke_only ? 2 : 30, false, gpu_us, cpu_us) != 0) return 1;
-    if (run_pass(smoke_only ? 6 : 90, false, gpu_us, cpu_us) != 0) return 1;
+    std::vector<double> gpu_us, fence_us, freq_mhz;
+    // Warm up GPU DVFS
+    if (run_pass(0, 0u, false, smoke_only ? 4 : 120, false, gpu_us, fence_us, freq_mhz) != 0) return 1;
 
-    const auto* probe_ptr = static_cast<const uint32_t*>(buf_probe.mapped);
-    std::array<uint32_t, ullc::kProbeCount> measured_bits{};
-    for (size_t p = 0; p < ullc::kProbeCount; ++p) {
-        measured_bits[p] = probe_ptr[p];
+    if (compare_atomic) {
+        if (run_pass(1, 0u, false, 80, false, gpu_us, fence_us, freq_mhz) != 0) return 1;
+        std::printf("[Fused 4080WG 1-Line  ] GPU P50=%.1f us P95=%.1f us (clk=%.0f MHz) | Futex Fence P50=%.1f us P95=%.1f us\n",
+                    percentile_us(gpu_us, 50.0), percentile_us(gpu_us, 95.0),
+                    percentile_us(freq_mhz, 50.0),
+                    percentile_us(fence_us, 50.0), percentile_us(fence_us, 95.0));
+
+        if (run_pass(0, 0u, true, 80, false, gpu_us, fence_us, freq_mhz) != 0) return 1;
+        std::printf("[Fused 4080WG 32-Strp ] GPU P50=%.1f us P95=%.1f us (clk=%.0f MHz) | Spin  Fence P50=%.1f us P95=%.1f us\n",
+                    percentile_us(gpu_us, 50.0), percentile_us(gpu_us, 95.0),
+                    percentile_us(freq_mhz, 50.0),
+                    percentile_us(fence_us, 50.0), percentile_us(fence_us, 95.0));
+
+        if (run_pass(4, 3u, true, 80, false, gpu_us, fence_us, freq_mhz) != 0) return 1;
+        std::printf("[Split 4080+ 510 (1/8)] GPU P50=%.1f us (EDCT=%.1f + Prb=%.1f) P95=%.1f us (clk=%.0f MHz) | Fence P50=%.1f us P95=%.1f us\n",
+                    percentile_us(gpu_us, 50.0), last_stage_a_us, last_stage_b_us,
+                    percentile_us(gpu_us, 95.0), percentile_us(freq_mhz, 50.0),
+                    percentile_us(fence_us, 50.0), percentile_us(fence_us, 95.0));
     }
 
-    if (measured_bits[5] == 0u || measured_bits[0] <= measured_bits[5]) {
-        std::fprintf(stderr, "[FAIL] Non-monotone or zero Vulkan probe curve: [%u, %u, %u, %u, %u, %u]\n",
-                     measured_bits[0], measured_bits[1], measured_bits[2],
-                     measured_bits[3], measured_bits[4], measured_bits[5]);
+    // Production Gate M2 pipeline: Decoupled Stage A (4080 WG lean E-DCT) + Stage B (1020 WG 1/4 Stratified Probe)!
+    const int      active_cmd       = smoke_only ? 0 : 3;
+    const uint32_t active_sub_shift = smoke_only ? 0u : 2u;
+    if (run_pass(active_cmd, active_sub_shift, true, smoke_only ? 6 : 120, false, gpu_us, fence_us, freq_mhz) != 0) return 1;
+
+    // Copy back dev_out once to verify 0-LSB bit-exact GPU vs CPU forward_edct8x8 parity!
+    {
+        ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        ULLC_VK_CHECK(vkBeginCommandBuffer(cmds[2], &bi));
+        VkBufferCopy cp{0, 0, coeff_bytes};
+        vkCmdCopyBuffer(cmds[2], dev_out.buf, stg_out.buf, 1, &cp);
+        ULLC_VK_CHECK(vkEndCommandBuffer(cmds[2]));
+        ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
+        ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+        ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+    }
+    const int max_edct_err = verify_gpu_edct_bit_exact(in_ptr, static_cast<const int16_t*>(stg_out.mapped), 512u);
+    if (max_edct_err != 0) {
+        std::fprintf(stderr, "[FAIL] GPU vs CPU forward_edct8x8 mismatch: max_abs_diff=%d\n", max_edct_err);
         return 1;
     }
+
+    std::array<uint32_t, ullc::kProbeCount> measured_bits{};
+    reduce_probe_stripes(static_cast<const uint32_t*>(read_probe.mapped), kProbeStripes, measured_bits);
+
+    if (measured_bits[5] == 0u || measured_bits[0] <= measured_bits[5]) return 1;
     for (size_t p = 1; p < ullc::kProbeCount; ++p) {
-        if (measured_bits[p] > measured_bits[p - 1]) {
-            std::fprintf(stderr, "[FAIL] Vulkan probe curve increased at p=%zu (%u > %u)\n",
-                         p, measured_bits[p], measured_bits[p - 1]);
-            return 1;
-        }
+        if (measured_bits[p] > measured_bits[p - 1]) return 1;
     }
 
     const uint64_t s0 = monotonic_ns();
-    const uint16_t solved_q4 = ullc::solve_frame_delta_q4(grid_q4, measured_bits, 500'000u);
-    const double solve_ns = static_cast<double>(monotonic_ns() - s0);
+    const uint16_t solved_30m_q4 = ullc::solve_frame_delta_q4(grid_q4, measured_bits, 410'000u);
+    const double solve_us = static_cast<double>(monotonic_ns() - s0) * 1e-3;
 
-    std::printf("[Probe 1080p] R(Δ) bits = [%u, %u, %u, %u, %u, %u] -> Δ*=%.2f (CPU solve %.2f us)\n",
+    std::printf("[Verify E-DCT ] GPU vs CPU normative forward_edct8x8 max_abs_diff = %d LSB (BIT-EXACT)\n", max_edct_err);
+    std::printf("[Grid Δ_px    ] [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f]\n",
+                grid_q4[0]/16.0, grid_q4[1]/16.0, grid_q4[2]/16.0, grid_q4[3]/16.0, grid_q4[4]/16.0, grid_q4[5]/16.0);
+    std::printf("[Probe 1080p  ] R(Δ) bits = [%u, %u, %u, %u, %u, %u] -> Δ*(30M)=%.2f px (CPU solve %.2f us)\n",
                 measured_bits[0], measured_bits[1], measured_bits[2],
                 measured_bits[3], measured_bits[4], measured_bits[5],
-                static_cast<double>(solved_q4) / 16.0,
-                solve_ns * 1e-3);
-    std::printf("[Peak  4080 WG] GPU kernel P50=%.1f us P95=%.1f us | CPU submit+fence P50=%.1f us P95=%.1f us\n",
-                percentile_us(gpu_us, 50.0), percentile_us(gpu_us, 95.0),
-                percentile_us(cpu_us, 50.0), percentile_us(cpu_us, 95.0));
+                solved_30m_q4 / 16.0, solve_us);
+    std::printf("[Split 4080+%3u (1/%u)] GPU P50=%.1f us (EDCT=%.1f + Prb=%.1f) P95=%.1f us (clk=%.0f MHz) | Fence P50=%.1f us P95=%.1f us\n",
+                kTotalSb >> active_sub_shift, 1u << active_sub_shift,
+                percentile_us(gpu_us, 50.0), last_stage_a_us, last_stage_b_us,
+                percentile_us(gpu_us, 95.0), percentile_us(freq_mhz, 50.0),
+                percentile_us(fence_us, 50.0), percentile_us(fence_us, 95.0));
 
     if (!smoke_only) {
-        if (run_pass(60, true, gpu_us, cpu_us) != 0) return 1;
-        std::printf("[Paced 60 fps ] GPU kernel P50=%.1f us P95=%.1f us | CPU submit+fence P50=%.1f us P95=%.1f us\n",
-                    percentile_us(gpu_us, 50.0), percentile_us(gpu_us, 95.0),
-                    percentile_us(cpu_us, 50.0), percentile_us(cpu_us, 95.0));
-    }
+        // Empirical budget accuracy check against TRUE FULL-FRAME 4080-WG R_fact(Δ*) (sub_shift == 0)
+        // Sorted high-bitrate -> low-bitrate so verify_grid Δ* is strictly non-decreasing (5.25 <= 7.19 <= 9.88 <= 13.25)!
+        const std::array<uint32_t, 4> targets = {970'000u, 650'000u, 410'000u, 250'000u};
+        const char* labels[4] = {"65M", "45M", "30M", "20M"};
+        std::array<uint16_t, 6> verify_grid{};
+        for (size_t i = 0; i < 4; ++i) verify_grid[i] = ullc::solve_frame_delta_q4(grid_q4, measured_bits, targets[i]);
+        verify_grid[4] = verify_grid[3];
+        verify_grid[5] = verify_grid[3];
+        fill_probe_params(*params, verify_grid, /*full 4080-WG ground truth!*/ 31u);
 
-    if (sustained_sec > 0) {
-        const int total_frames = sustained_sec * 60;
-        std::printf("[Thermal %ds @ 60 fps] Running %d paced dispatches...\n", sustained_sec, total_frames);
-        if (run_pass(total_frames, true, gpu_us, cpu_us) != 0) return 1;
-        std::printf("[Thermal %ds @ 60 fps] GPU kernel P50=%.1f us P95=%.1f us P99=%.1f us | CPU submit+fence P95=%.1f us\n",
-                    sustained_sec,
-                    percentile_us(gpu_us, 50.0), percentile_us(gpu_us, 95.0), percentile_us(gpu_us, 99.0),
-                    percentile_us(cpu_us, 95.0));
+        ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[0], 0, nullptr};
+        ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+        ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+
+        std::array<uint32_t, 6> fact_bits{};
+        reduce_probe_stripes(static_cast<const uint32_t*>(read_probe.mapped), kProbeStripes, fact_bits);
+        std::printf("[Budget Acc 4080-WG GT]");
+        for (int i = 3; i >= 0; --i) {
+            const double err_pct = 100.0 * std::abs(double(fact_bits[static_cast<size_t>(i)]) - double(targets[static_cast<size_t>(i)]))
+                                         / double(targets[static_cast<size_t>(i)]);
+            std::printf(" %s: Δ*=%.2f R_fact=%u (err=%.2f%%) |",
+                        labels[i], verify_grid[static_cast<size_t>(i)] / 16.0, fact_bits[static_cast<size_t>(i)], err_pct);
+        }
+        std::printf("\n");
+
+        // Short 60-frame 60 fps check if sustained_sec == 0, else full sustained_sec * 60 frames @ strict 16,667 us cadence!
+        const int total_frames = (sustained_sec > 0) ? (sustained_sec * 60) : 60;
+        if (sustained_sec > 0) {
+            std::printf("[Gate M2 %ds @ 60.00 fps] Running %d dispatches at strict 16,667 us cadence...\n",
+                        sustained_sec, total_frames);
+            std::fflush(stdout);
+        }
+        if (run_pass(active_cmd, active_sub_shift, true, total_frames, true, gpu_us, fence_us, freq_mhz) != 0) return 1;
+
+        const double g_p50 = percentile_us(gpu_us, 50.0);
+        const double g_p95 = percentile_us(gpu_us, 95.0);
+        const double g_p99 = percentile_us(gpu_us, 99.0);
+        const double f_p50 = percentile_us(fence_us, 50.0);
+        const double f_p95 = percentile_us(fence_us, 95.0);
+
+        double drift_pct = 0.0, p50_start = g_p50, p50_end = g_p50;
+        if (total_frames >= 600) {
+            std::vector<double> w_start(gpu_us.begin() + 15, gpu_us.begin() + 300); // 0.25s .. 5.0s (after initial wake)
+            std::vector<double> w_end(gpu_us.end() - 300, gpu_us.end());            // final 5.0s
+            p50_start = percentile_us(w_start, 50.0);
+            p50_end   = percentile_us(w_end,   50.0);
+            drift_pct = (p50_start > 0.0) ? (100.0 * (p50_end - p50_start) / p50_start) : 0.0;
+        }
+
+        std::printf("[Paced 60 fps ] GPU P50=%.1f us P95=%.1f us P99=%.1f us (clk P05=%.0f P50=%.0f P95=%.0f MHz) | Fence P50=%.1f us P95=%.1f us\n",
+                    g_p50, g_p95, g_p99,
+                    percentile_us(freq_mhz, 5.0), percentile_us(freq_mhz, 50.0), percentile_us(freq_mhz, 95.0),
+                    f_p50, f_p95);
+        if (total_frames >= 600) {
+            std::printf("[Thermal Drift] Start(0..5s) P50=%.1f us -> End(%d..%ds) P50=%.1f us | Drift = %+.2f%%\n",
+                        p50_start, sustained_sec - 5, sustained_sec, p50_end, drift_pct);
+            std::printf("[Gate M2 Check] Kernel P50<=1800us: %s | P95<=2500us: %s | Fence P95<=450us: %s | |Drift|<10%%: %s\n",
+                        (g_p50 <= 1800.0) ? "PASS" : "WARN",
+                        (g_p95 <= 2500.0) ? "PASS" : "WARN",
+                        (f_p95 <= 450.0)  ? "PASS" : "WARN",
+                        (std::abs(drift_pct) < 10.0) ? "PASS" : "WARN");
+        }
     }
 
     vkDestroyFence(dev, fence, nullptr);
     if (qpool != VK_NULL_HANDLE) vkDestroyQueryPool(dev, qpool, nullptr);
     vkDestroyCommandPool(dev, cmd_pool, nullptr);
     vkDestroyDescriptorPool(dev, dpool, nullptr);
+    vkDestroyPipeline(dev, pipe_probe, nullptr);
+    vkDestroyPipeline(dev, pipe_edct, nullptr);
     vkDestroyPipeline(dev, pipeline, nullptr);
+    vkDestroyShaderModule(dev, mod_probe, nullptr);
+    vkDestroyShaderModule(dev, mod_edct, nullptr);
     vkDestroyShaderModule(dev, shader_mod, nullptr);
     vkDestroyPipelineLayout(dev, pipe_layout, nullptr);
     vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
     destroy_buffer(dev, buf_param);
-    destroy_buffer(dev, buf_probe);
-    destroy_buffer(dev, buf_out);
-    destroy_buffer(dev, buf_in);
+    destroy_buffer(dev, coh_probe);
+    destroy_buffer(dev, read_probe);
+    destroy_buffer(dev, dev_probe);
+    destroy_buffer(dev, stg_out);
+    destroy_buffer(dev, dev_out);
+    destroy_buffer(dev, dev_in);
+    destroy_buffer(dev, stg_in);
     vkDestroyDevice(dev, nullptr);
     vkDestroyInstance(instance, nullptr);
     return 0;

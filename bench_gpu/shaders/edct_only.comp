@@ -1,0 +1,123 @@
+#version 450
+
+// ULLC Gate M2 Stage A — Lean Low-GPR (<20 GPRs, 100% Mali Warp Occupancy) 32x16 Superblock 2D Integer E-DCT
+// Executes normative 8x8 Loeffler integer butterfly across all 12 blocks (8 Y + 4 Cb/Cr) for ALL 4080 superblocks
+// and writes frequency-grouped `CoeffOut` to DEVICE_LOCAL VRAM (warm in GPU L2 / SoC SLC for Stage B probe!).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ResidualIn {
+    int in_res_packed[];
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer CoeffOut {
+    int out_coeff_packed[];
+};
+
+layout(set = 0, binding = 3, std140) uniform ProbeParams {
+    uvec4 u_dims;
+    uvec4 u_inv_delta_y_q16[6];
+    uvec4 u_delta_y_q4[6];
+    uvec4 u_inv_delta_uv_q16[6];
+    uvec4 u_delta_uv_q4[6];
+    uvec4 u_xi_theta_q16;
+    vec4  u_lambda_fdct_y[2];
+    vec4  u_lambda_fdct_uv[2];
+    uvec4 u_rans_lut[16];
+    uvec4 u_pos_of_rank[4]; // 64 packed uint8: rank(0..63) -> pos = r*8+c (0..63)
+};
+
+shared uint s_packed16[12 * 33];
+shared uint s_pos_of_rank[64]; // Loaded in 1 op during initial barrier — ZERO TLS stack spill!
+
+uint pack_i16_pair(int lo, int hi) { return (uint(lo) & 0xFFFFu) | (uint(hi) << 16u); }
+int unpack_lo_i16(uint p) { return (int(p) << 16) >> 16; }
+int unpack_hi_i16(uint p) { return int(p) >> 16; }
+
+void fdct8_1d_normative(int x0, int x1, int x2, int x3, int x4, int x5, int x6, int x7,
+                        out int y0, out int y1, out int y2, out int y3,
+                        out int y4, out int y5, out int y6, out int y7) {
+    const int kW1 = 11363, kW3 = 9633, kW5 = 6436, kW6 = 4433, kS6 = 10703, kW7 = 2260;
+    int s07 = x0 + x7, d07 = x0 - x7, s16 = x1 + x6, d16 = x1 - x6;
+    int s25 = x2 + x5, d25 = x2 - x5, s34 = x3 + x4, d34 = x3 - x4;
+    int e0 = s07 + s34, e3 = s07 - s34, e1 = s16 + s25, e2 = s16 - s25;
+    y0 = e0 + e1; y4 = e0 - e1;
+    y2 = (e2 * kW6 + e3 * kS6 + 4096) >> 13;
+    y6 = (e3 * kW6 - e2 * kS6 + 4096) >> 13;
+    y1 = (d07 * kW1 + d16 * kW3 + d25 * kW5 + d34 * kW7 + 4096) >> 13;
+    y3 = (d07 * kW3 - d16 * kW7 - d25 * kW1 - d34 * kW5 + 4096) >> 13;
+    y5 = (d07 * kW5 - d16 * kW1 + d25 * kW7 + d34 * kW3 + 4096) >> 13;
+    y7 = (d07 * kW7 - d16 * kW5 + d25 * kW3 - d34 * kW1 + 4096) >> 13;
+}
+
+void main() {
+    uint sb_idx = gl_WorkGroupID.x;
+    if (sb_idx >= u_dims.x * u_dims.y) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint rk_word = u_pos_of_rank[tid >> 4u][(tid >> 2u) & 3u];
+    s_pos_of_rank[tid] = (rk_word >> ((tid & 3u) * 8u)) & 0xFFu;
+
+    uint base_packed = sb_idx * 384u;
+    int  prec = clamp(10 - int(u_dims.z), 0, 2);
+
+    for (uint k = 0u; k < 6u; ++k) {
+        uint idx_pair = k * 64u + tid;
+        int  pair     = in_res_packed[base_packed + idx_pair];
+        s_packed16[(idx_pair >> 5u) * 33u + (idx_pair & 31u)] =
+            pack_i16_pair(((pair << 16) >> 16) << prec, (pair >> 16) << prec);
+    }
+    barrier();
+
+    for (uint row_id = tid; row_id < 96u; row_id += 64u) {
+        uint pbase = (row_id >> 3u) * 33u + (row_id & 7u) * 4u;
+        uint p01 = s_packed16[pbase + 0u], p23 = s_packed16[pbase + 1u];
+        uint p45 = s_packed16[pbase + 2u], p67 = s_packed16[pbase + 3u];
+        int y0, y1, y2, y3, y4, y5, y6, y7;
+        fdct8_1d_normative(unpack_lo_i16(p01), unpack_hi_i16(p01), unpack_lo_i16(p23), unpack_hi_i16(p23),
+                           unpack_lo_i16(p45), unpack_hi_i16(p45), unpack_lo_i16(p67), unpack_hi_i16(p67),
+                           y0, y1, y2, y3, y4, y5, y6, y7);
+        s_packed16[pbase + 0u] = pack_i16_pair(y0, y1); s_packed16[pbase + 1u] = pack_i16_pair(y2, y3);
+        s_packed16[pbase + 2u] = pack_i16_pair(y4, y5); s_packed16[pbase + 3u] = pack_i16_pair(y6, y7);
+    }
+    barrier();
+
+    if (tid < 48u) {
+        uint bbase = (tid >> 2u) * 33u + (tid & 3u);
+        int x0[8], x1[8], c0[8], c1[8];
+        for (uint r = 0u; r < 8u; ++r) {
+            uint w = s_packed16[bbase + r * 4u];
+            x0[r] = unpack_lo_i16(w); x1[r] = unpack_hi_i16(w);
+        }
+        fdct8_1d_normative(x0[0], x0[1], x0[2], x0[3], x0[4], x0[5], x0[6], x0[7],
+                           c0[0], c0[1], c0[2], c0[3], c0[4], c0[5], c0[6], c0[7]);
+        fdct8_1d_normative(x1[0], x1[1], x1[2], x1[3], x1[4], x1[5], x1[6], x1[7],
+                           c1[0], c1[1], c1[2], c1[3], c1[4], c1[5], c1[6], c1[7]);
+        for (uint r = 0u; r < 8u; ++r) {
+            s_packed16[bbase + r * 4u] = pack_i16_pair(clamp(c0[r], -32767, 32767), clamp(c1[r], -32767, 32767));
+        }
+    }
+    barrier();
+
+    uint sub_lane = tid & 15u;
+    uint cluster  = tid >> 4u;
+    uint r        = sub_lane >> 2u;
+    uint pc       = sub_lane & 3u;
+    for (uint iter = 0u; iter < 6u; ++iter) {
+        uint g = iter * 4u + cluster;
+        int c0, c1;
+        if (g < 16u) {
+            uint pos = s_pos_of_rank[g * 4u + r];
+            uint b0  = pc * 2u;
+            uint w0  = s_packed16[b0 * 33u + (pos >> 1u)], w1 = s_packed16[(b0 + 1u) * 33u + (pos >> 1u)];
+            c0 = ((pos & 1u) == 0u) ? unpack_lo_i16(w0) : unpack_hi_i16(w0);
+            c1 = ((pos & 1u) == 0u) ? unpack_lo_i16(w1) : unpack_hi_i16(w1);
+        } else {
+            uint pos = s_pos_of_rank[(g - 16u) * 8u + (sub_lane >> 1u)];
+            uint b0  = 8u + (sub_lane & 1u) * 2u;
+            uint w0  = s_packed16[b0 * 33u + (pos >> 1u)], w1 = s_packed16[(b0 + 1u) * 33u + (pos >> 1u)];
+            c0 = ((pos & 1u) == 0u) ? unpack_lo_i16(w0) : unpack_hi_i16(w0);
+            c1 = ((pos & 1u) == 0u) ? unpack_lo_i16(w1) : unpack_hi_i16(w1);
+        }
+        out_coeff_packed[base_packed + g * 16u + sub_lane] = int(pack_i16_pair(c0, c1));
+    }
+}

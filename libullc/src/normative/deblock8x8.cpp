@@ -21,11 +21,16 @@ inline int iabs32(int v) noexcept {
     return (v < 0) ? -v : v;
 }
 
-inline bool is_sb_clean(const ReferenceSlotBank* bank, int slot_idx, int sb_cols, int x, int y) noexcept {
+// Strict distributed-state rule (Gate M3 / T09):
+// Disable filtering (d = 0) EXCLUSIVELY for genuinely lost/corrupted superblocks (Dirty).
+// Optimistically reconstructed sent superblocks in state `Pending` (during C(t) feedback blackout
+// when forward video packets reach the PC decoder) MUST be filtered identically to `CleanConfirmed`
+// so phone encoder and PC decoder reference slots never drift along superblock borders!
+inline bool is_sb_deblockable(const ReferenceSlotBank* bank, int slot_idx, int sb_cols, int x, int y) noexcept {
     if (!bank) return true;
     const int sb_x = x >> 5; // x / 32
     const int sb_y = y >> 4; // y / 16
-    return bank->state(slot_idx, sb_y * sb_cols + sb_x) == SuperblockCleanState::CleanConfirmed;
+    return bank->state(slot_idx, sb_y * sb_cols + sb_x) != SuperblockCleanState::Dirty;
 }
 
 } // namespace
@@ -60,8 +65,8 @@ void deblock_8x8_luma_normative(
         uint8_t* row = img + y * stride;
         for (int x = 8; x + 2 <= width; x += 8) {
             if (slot_bank &&
-                (!is_sb_clean(slot_bank, slot_idx, sb_cols, x - 1, y) ||
-                 !is_sb_clean(slot_bank, slot_idx, sb_cols, x, y))) {
+                (!is_sb_deblockable(slot_bank, slot_idx, sb_cols, x - 1, y) ||
+                 !is_sb_deblockable(slot_bank, slot_idx, sb_cols, x, y))) {
                 continue;
             }
             const int p1 = static_cast<int>(row[x - 2]);
@@ -101,8 +106,8 @@ void deblock_8x8_luma_normative(
 
         for (int x = 0; x < width; ++x) {
             if (slot_bank &&
-                (!is_sb_clean(slot_bank, slot_idx, sb_cols, x, y - 1) ||
-                 !is_sb_clean(slot_bank, slot_idx, sb_cols, x, y))) {
+                (!is_sb_deblockable(slot_bank, slot_idx, sb_cols, x, y - 1) ||
+                 !is_sb_deblockable(slot_bank, slot_idx, sb_cols, x, y))) {
                 continue;
             }
             const int p1 = static_cast<int>(rm2[x]);
