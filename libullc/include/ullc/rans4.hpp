@@ -130,7 +130,8 @@ struct AlfPacketHeader {
     uint8_t  flags            = 0u;
     uint16_t fwd_bytes        = 0u;
     uint16_t payload_bytes    = 0u;
-    uint32_t rdo_rans_groups  = 0u;
+    uint16_t rdo_rans_groups  = 0u; // [0..512] active rANS groups in this datagram
+    uint16_t stream_id        = 0u; // Canonical camera stream identifier (receiver demuxes by stream_id, NEVER src_port!)
     uint32_t fnv1a32          = 0u;
 };
 static_assert(sizeof(AlfPacketHeader) == kAlfHeaderBytes, "AlfPacketHeader must be exactly 32 bytes");
@@ -153,7 +154,19 @@ struct AlfPacket {
                  PacketRole role = PacketRole::VideoSublayer) const noexcept {
         return select_wmm_dscp_role(layer(), tally(), role, prof);
     }
-    uint8_t      batch()           const noexcept { return bytes[16]; }
+    uint8_t  batch()          const noexcept { return static_cast<uint8_t>(bytes[16] & 0x0Fu); }
+    uint8_t  fec_gen_id()     const noexcept { return static_cast<uint8_t>((bytes[16] >> 4u) & 0x03u); }
+    uint8_t  fec_seq_in_gen() const noexcept {
+        const uint32_t rg = static_cast<uint32_t>(bytes[24]) | (static_cast<uint32_t>(bytes[25]) << 8u);
+        return static_cast<uint8_t>(((rg >> 10u) & 0x3Fu) | ((static_cast<uint32_t>(bytes[16]) >> 6u) << 6u));
+    }
+    uint16_t stream_id() const noexcept {
+        return static_cast<uint16_t>(static_cast<uint16_t>(bytes[26]) | (static_cast<uint16_t>(bytes[27]) << 8u));
+    }
+    uint32_t frame_id()  const noexcept {
+        return static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8u)
+             | (static_cast<uint32_t>(bytes[6]) << 16u) | (static_cast<uint32_t>(bytes[7]) << 24u);
+    }
 };
 
 struct AlfFrameRxTracker {

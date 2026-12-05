@@ -227,8 +227,14 @@ void main() {
         s_mv5_q4[tid][2] = mr;
         s_mv5_q4[tid][3] = mt;
         s_mv5_q4[tid][4] = mb;
-        s_all_zero[tid]  = ((mc == ivec2(0)) && (ml == ivec2(0)) && (mr == ivec2(0))
-                         && (mt == ivec2(0)) && (mb == ivec2(0))) ? 1u : 0u;
+        bool all_same    = (ml == mc) && (mr == mc) && (mt == mc) && (mb == mc);
+        bool int_pel     = (((mc.x | mc.y) & 15) == 0);
+        int  ix0         = x0_sb + int(tid) * 16 + (mc.x >> 4);
+        int  iy0         = y0_sb + (mc.y >> 4);
+        bool in_tile     = tile_ok && (ix0 >= tile_x0) && (ix0 + 15 <= tile_x0 + 43)
+                        && (iy0 >= tile_y0) && (iy0 + 15 <= tile_y0 + 23);
+        // Fires for ALL uniform integer-pel blocks inside tile (both static (0,0) AND integer camera pan!):
+        s_all_zero[tid]  = (all_same && int_pel && in_tile) ? 1u : ((all_same && mc == ivec2(0)) ? 2u : 0u);
     }
     for (uint idx = tid; idx < 264u; idx += 64u) {
         int ry = int(idx / 11u), rx4 = int(idx % 11u) * 4;
@@ -263,15 +269,24 @@ void main() {
             int ly = by;
 
             int pred = 0;
-            if (s_all_zero[sub] != 0u) {
-                bool zero_in_tile = tile_ok && (x >= tile_x0) && (x <= tile_x0 + 43)
-                                 && (y >= tile_y0) && (y <= tile_y0 + 23);
-                pred = zero_in_tile ? tile_ref_y_px(x - tile_x0, y - tile_y0) : global_ref_y_px(x, y);
+            uint u_mode = s_all_zero[sub];
+            if (u_mode == 1u) {
+                ivec2 mc = s_mv5_q4[sub][0];
+                pred = tile_ref_y_px(x + (mc.x >> 4) - tile_x0, y + (mc.y >> 4) - tile_y0);
+            } else if (u_mode == 2u) {
+                pred = global_ref_y_px(x, y);
             } else {
+                ivec2 mc = s_mv5_q4[sub][0];
                 int wl = (lx == 0) ? 72 : ((lx == 1) ? 46 : ((lx == 2) ? 23 : ((lx == 3) ? 8 : 0)));
                 int wr = (lx == 15)? 72 : ((lx == 14)? 46 : ((lx == 13)? 23 : ((lx == 12)? 8 : 0)));
                 int wt = (ly == 0) ? 72 : ((ly == 1) ? 46 : ((ly == 2) ? 23 : ((ly == 3) ? 8 : 0)));
                 int wb = (ly == 15)? 72 : ((ly == 14)? 46 : ((ly == 13)? 23 : ((ly == 12)? 8 : 0)));
+
+                // Exact 0-LSB distributive folding with SINGLE call site (compact 33 KB SPIR-V fits Mali L1I!):
+                if (wl != 0 && s_mv5_q4[sub][1] == mc) wl = 0;
+                if (wr != 0 && s_mv5_q4[sub][2] == mc) wr = 0;
+                if (wt != 0 && s_mv5_q4[sub][3] == mc) wt = 0;
+                if (wb != 0 && s_mv5_q4[sub][4] == mc) wb = 0;
                 int wc = 256 - (wl + wr + wt + wb);
 
                 int gx_q4 = x << 4;

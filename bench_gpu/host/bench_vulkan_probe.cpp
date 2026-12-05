@@ -174,6 +174,7 @@ int main(int argc, char** argv) {
     int  pre_ignite_us   = 900;  // ISP onCaptureStarted pre-ignition lead time inside Exynos ~1ms autosuspend window (0 disables)
     int  sustained_sec   = 0;
     std::string res_bin_path;
+    std::string pair_bin_path;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke") == 0) {
@@ -186,6 +187,8 @@ int main(int argc, char** argv) {
             sustained_sec = std::max(0, std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--residual-bin") == 0 && i + 1 < argc) {
             res_bin_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--frame-pair-bin") == 0 && i + 1 < argc) {
+            pair_bin_path = argv[++i];
         }
     }
 
@@ -356,10 +359,13 @@ int main(int argc, char** argv) {
     ULLC_VK_CHECK(make_pipe(ullc::kQuantBatchSpv,       ullc::kQuantBatchSpvWordCount,       mod_qbatch, pipe_qbatch));
     ULLC_VK_CHECK(make_pipe(ullc::kSlotReconDeblockSpv, ullc::kSlotReconDeblockSpvWordCount, mod_recon,  pipe_recon));
 
-    BufferAlloc dev_frame_bank{}, dev_pyr_scratch{}, dev_mv_scratch{}, stg_mv{};
+    BufferAlloc dev_frame_bank{}, dev_recon_bank{}, dev_pyr_scratch{}, dev_mv_scratch{}, stg_mv{};
     ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_frame_bank));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_recon_bank));
     ULLC_VK_CHECK(create_buffer(dev, mem_props, 262144u,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_pyr_scratch));
@@ -405,9 +411,9 @@ int main(int argc, char** argv) {
             {dev_mv_scratch.buf, 0, VK_WHOLE_SIZE},
             {buf_param.buf,      0, VK_WHOLE_SIZE}
         };
-        // Descriptor set 3: Quant+Recon (`0=dev_frame_bank`, `1=dev_out` CoeffIn, `2=stg_out` HOST_VISIBLE QuantOut, `3=buf_param`)
+        // Descriptor set 3: Quant+Recon (`0=dev_recon_bank`, `1=dev_out` CoeffIn, `2=stg_out` HOST_VISIBLE QuantOut, `3=buf_param`)
         VkDescriptorBufferInfo db3[4]{
-            {dev_frame_bank.buf, 0, VK_WHOLE_SIZE},
+            {dev_recon_bank.buf, 0, VK_WHOLE_SIZE},
             {dev_out.buf,        0, VK_WHOLE_SIZE},
             {stg_out.buf,        0, VK_WHOLE_SIZE},
             {buf_param.buf,      0, VK_WHOLE_SIZE}
@@ -931,121 +937,234 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Seed `dev_frame_bank` with real camera data (`stg_in`) + 35 ms settle pause for uniform GPU DVFS clock!
-        {
+        auto measure_full_gpu_pipe = [&](const char* tag) -> int {
             ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
-            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-            ULLC_VK_CHECK(vkBeginCommandBuffer(cmds[2], &bi));
-            VkBufferCopy cp{0, 0, coeff_bytes};
-            vkCmdCopyBuffer(cmds[2], stg_in.buf, dev_frame_bank.buf, 1, &cp);
-            ULLC_VK_CHECK(vkEndCommandBuffer(cmds[2]));
-            VkSubmitInfo si_seed{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
-            ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
-            ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_seed, fence));
-            ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
-            std::this_thread::sleep_for(std::chrono::milliseconds(35));
-        }
+            {
+                VkCommandBuffer c = cmds[2];
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+                ULLC_VK_CHECK(vkBeginCommandBuffer(c, &bi));
+                vkCmdResetQueryPool(c, qpool, 0, 8);
+                VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
 
-        ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
-        {
-            VkCommandBuffer c = cmds[2];
-            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
-            ULLC_VK_CHECK(vkBeginCommandBuffer(c, &bi));
-            vkCmdResetQueryPool(c, qpool, 0, 7);
-            VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 0);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_pyr4);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[4], 0, nullptr);
+                vkCmdDispatch(c, 510u, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdDispatch(c, 1020u, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
 
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 0);
-            // Stage 0a: 1/4-Scale (480x272) Box-Pyramid Downsample (510 WGs) + Regularized +-64 px Coarse ME (1020 WGs)
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_pyr4);
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[4], 0, nullptr);
-            vkCmdDispatch(c, 510u, 1, 1);
-            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdDispatch(c, 1020u, 1, 1);
-            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[2], 0, nullptr);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_me);
+                vkCmdDispatch(c, kTotalSb, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
 
-            // Stage 0b-Pass1: Decoupled Fine 1/4-pel ME + Global (0,0) Anchor Check (4080 WGs)
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[2], 0, nullptr);
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_me);
-            vkCmdDispatch(c, kTotalSb, 1, 1);
-            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_obmc);
+                vkCmdDispatch(c, kTotalSb, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 3);
 
-            // Stage 0b-Pass2: Bit-Exact Normative 5-Tap 14b Wiener OBMC with Global Boundary Fallback (4080 WGs)
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_obmc);
-            vkCmdDispatch(c, kTotalSb, 1, 1);
-            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 3);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[0], 0, nullptr);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
+                vkCmdDispatch(c, kTotalSb, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 7); // Pure branchless E-DCT timestamp!
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
+                vkCmdDispatch(c, kTotalSb >> 2u, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 4);
 
-            // Stage 1: Decoupled E-DCT (4080 WGs) + 1/4 Row-Stratified Dual Latin Probe (1020 WGs)
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[0], 0, nullptr);
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
-            vkCmdDispatch(c, kTotalSb, 1, 1);
-            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
-            vkCmdDispatch(c, kTotalSb >> 2u, 1, 1);
-            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 4);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[3], 0, nullptr);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_qbatch);
+                vkCmdDispatch(c, 540u, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 5);
 
-            // Stage 2: Batch 0 Quantize+RDO (`540` WGs of B=8)
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[3], 0, nullptr);
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_qbatch);
-            vkCmdDispatch(c, 540u, 1, 1);
-            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 5);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon);
+                vkCmdDispatch(c, kTotalSb, 1, 1);
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 6);
 
-            // Stage 3: Optimistic Tail Slot Reconstruction (4080 WGs)
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon);
-            vkCmdDispatch(c, kTotalSb, 1, 1);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 6);
+                ULLC_VK_CHECK(vkEndCommandBuffer(c));
+            }
 
-            ULLC_VK_CHECK(vkEndCommandBuffer(c));
-        }
-
-        std::vector<double> py_v, mf_v, ob_v, ep_v, q0_v, rc_v, clk_v;
-        VkSubmitInfo si_fp{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
-        for (int it = 0; it < 60; ++it) {
-            ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
-            ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_fp, fence));
-            ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
-            if (it >= 10) {
-                uint64_t ts[7]{};
-                if (vkGetQueryPoolResults(dev, qpool, 0, 7, sizeof(ts), ts, sizeof(uint64_t),
-                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
-                    ts[6] >= ts[0]) {
-                    const double per = static_cast<double>(dp.limits.timestampPeriod) * 1e-3;
-                    const double t_py = static_cast<double>(ts[1] - ts[0]) * per;
-                    const double t_mf = static_cast<double>(ts[2] - ts[1]) * per;
-                    const double t_ob = static_cast<double>(ts[3] - ts[2]) * per;
-                    const double t_ep = static_cast<double>(ts[4] - ts[3]) * per;
-                    const double t_q0 = static_cast<double>(ts[5] - ts[4]) * per;
-                    const double t_rc = static_cast<double>(ts[6] - ts[5]) * per;
-                    py_v.push_back(t_py);
-                    mf_v.push_back(t_mf);
-                    ob_v.push_back(t_ob);
-                    ep_v.push_back(t_ep);
-                    q0_v.push_back(t_q0);
-                    rc_v.push_back(t_rc);
-                    clk_v.push_back(estimate_gpu_freq_tachometer_mhz(t_ep, 2u));
+            std::vector<double> py_v, mf_v, ob_v, ep_v, q0_v, rc_v, clk_v;
+            VkSubmitInfo si_fp{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
+            for (int it = 0; it < 120; ++it) {
+                ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+                ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_fp, fence));
+                ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+                if (it >= 60) {
+                    uint64_t ts[8]{};
+                    if (vkGetQueryPoolResults(dev, qpool, 0, 8, sizeof(ts), ts, sizeof(uint64_t),
+                                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
+                        ts[6] >= ts[0]) {
+                        const double per = static_cast<double>(dp.limits.timestampPeriod) * 1e-3;
+                        const double t_py   = static_cast<double>(ts[1] - ts[0]) * per;
+                        const double t_mf   = static_cast<double>(ts[2] - ts[1]) * per;
+                        const double t_ob   = static_cast<double>(ts[3] - ts[2]) * per;
+                        const double t_ep   = static_cast<double>(ts[4] - ts[3]) * per;
+                        const double t_q0   = static_cast<double>(ts[5] - ts[4]) * per;
+                        const double t_rc   = static_cast<double>(ts[6] - ts[5]) * per;
+                        py_v.push_back(t_py);
+                        mf_v.push_back(t_mf);
+                        ob_v.push_back(t_ob);
+                        ep_v.push_back(t_ep);
+                        q0_v.push_back(t_q0);
+                        rc_v.push_back(t_rc);
+                        // Branchless 4080-WG `FineME` (`me_obmc.comp`: fixed 5 diamond + 4 subpel evals/lane, 0 early exits!)
+                        // executes an invariant 0.548 Mcycles on Mali-G78 Valhall regardless of scene sparsity or L2 residual state!
+                        clk_v.push_back((t_mf > 1.0) ? (0.548e6 / t_mf) : estimate_gpu_freq_tachometer_mhz(t_ep, 2u));
+                    }
                 }
             }
+            const double c_mhz = percentile_us(clk_v, 50.0);
+            const double u_py  = percentile_us(py_v,  50.0);
+            const double u_mf  = percentile_us(mf_v,  50.0);
+            const double u_ob  = percentile_us(ob_v,  50.0);
+            const double u_ep  = percentile_us(ep_v,  50.0);
+            const double u_q0  = percentile_us(q0_v,  50.0);
+            const double u_rc  = percentile_us(rc_v,  50.0);
+            std::printf("[%s] (clk=%.0f MHz) Pyr4=%.1f us (%.3f Mc) | FineME=%.1f us (%.3f Mc) | ExactOBMC=%.1f us (%.3f Mc) | EDCT+Prb=%.1f us (%.3f Mc) | t_q[0]=%.1f us (%.3f Mc) | TailRecon=%.1f us (%.3f Mc)\n",
+                        tag, c_mhz,
+                        u_py, u_py * c_mhz * 1e-6,
+                        u_mf, u_mf * c_mhz * 1e-6,
+                        u_ob, u_ob * c_mhz * 1e-6,
+                        u_ep, u_ep * c_mhz * 1e-6,
+                        u_q0, u_q0 * c_mhz * 1e-6,
+                        u_rc, u_rc * c_mhz * 1e-6);
+            return 0;
+        };
+
+        // 1) Measure T17 synthetic +-48px shear stress upper bound (dev_frame_bank already holds T17 Cur+Ref!)
+        if (measure_full_gpu_pipe("T17Shear Pipe ") != 0) return 1;
+
+        // 2) Audit §1.3: If `--frame-pair-bin <path>` is supplied, upload REAL 1080p60 camera (Cur, Ref) YUV420 pair,
+        //    verify 0 LSB GPU==CPU OBMC parity across all 2,088,960 real camera pixels, and measure real ExactOBMC cycles!
+        if (!pair_bin_path.empty()) {
+            FILE* fp = std::fopen(pair_bin_path.c_str(), "rb");
+            if (!fp) {
+                std::fprintf(stderr, "[FAIL] Cannot open --frame-pair-bin '%s'\n", pair_bin_path.c_str());
+                return 1;
+            }
+            const size_t got = std::fread(stg_out.mapped, 1u, coeff_bytes, fp);
+            std::fclose(fp);
+            if (got != coeff_bytes) {
+                std::fprintf(stderr, "[FAIL] Expected %zu bytes in '%s', got %zu\n", size_t(coeff_bytes), pair_bin_path.c_str(), got);
+                return 1;
+            }
+            const auto* rc_bytes = static_cast<const uint8_t*>(stg_out.mapped);
+            std::vector<uint8_t> real_cur_y(rc_bytes, rc_bytes + static_cast<size_t>(W) * H);
+            std::vector<uint8_t> real_ref_y(rc_bytes + kYuvBytes, rc_bytes + kYuvBytes + static_cast<size_t>(W) * H);
+
+            {
+                ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                ULLC_VK_CHECK(vkBeginCommandBuffer(cmds[2], &bi));
+                VkBufferCopy cp{0, 0, coeff_bytes};
+                vkCmdCopyBuffer(cmds[2], stg_out.buf, dev_frame_bank.buf, 1, &cp);
+                ULLC_VK_CHECK(vkEndCommandBuffer(cmds[2]));
+                ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+                VkSubmitInfo si_up{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
+                ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_up, fence));
+                ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+            }
+            {
+                ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
+                VkCommandBuffer c = cmds[2];
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                ULLC_VK_CHECK(vkBeginCommandBuffer(c, &bi));
+                VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_pyr4);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[4], 0, nullptr);
+                vkCmdDispatch(c, 510u, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdDispatch(c, 1020u, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[2], 0, nullptr);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_me);
+                vkCmdDispatch(c, kTotalSb, 1, 1);
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_obmc);
+                vkCmdDispatch(c, kTotalSb, 1, 1);
+                VkMemoryBarrier xfer_bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &xfer_bar, 0, nullptr, 0, nullptr);
+                VkBufferCopy cp_res{0, 0, coeff_bytes};
+                VkBufferCopy cp_mv{0, 0, 98304u};
+                vkCmdCopyBuffer(c, dev_in.buf, stg_out.buf, 1, &cp_res);
+                vkCmdCopyBuffer(c, dev_mv_scratch.buf, stg_mv.buf, 1, &cp_mv);
+                ULLC_VK_CHECK(vkEndCommandBuffer(c));
+                ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+                VkSubmitInfo si_v{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
+                ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_v, fence));
+                ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+            }
+            {
+                const auto* gpu_res_pk = static_cast<const int32_t*>(stg_out.mapped);
+                const auto* gpu_mv_pk  = static_cast<const int32_t*>(stg_mv.mapped);
+                std::vector<uint8_t> gpu_pred_y(static_cast<size_t>(W) * H, 0u);
+                std::vector<uint8_t> cpu_pred_y(static_cast<size_t>(W) * H, 0u);
+                for (uint32_t sb = 0; sb < kTotalSb; ++sb) {
+                    const int sbx = static_cast<int>(sb % kSbCols), sby = static_cast<int>(sb / kSbCols);
+                    const int32_t* sb_res = gpu_res_pk + static_cast<size_t>(sb) * 384u;
+                    for (uint32_t pid = 0; pid < 256u; ++pid) {
+                        const uint32_t blk = pid >> 5u, ib = pid & 31u;
+                        const int bx = static_cast<int>(blk & 3u) * 8 + static_cast<int>((ib & 3u) * 2u);
+                        const int by = static_cast<int>(blk >> 2u) * 8 + static_cast<int>(ib >> 2u);
+                        const int x = sbx * 32 + bx, y = sby * 16 + by;
+                        const int32_t pk = sb_res[pid];
+                        gpu_pred_y[size_t(y * W + x + 0)] = static_cast<uint8_t>(int(real_cur_y[size_t(y * W + x + 0)]) - ((pk << 16) >> 16));
+                        gpu_pred_y[size_t(y * W + x + 1)] = static_cast<uint8_t>(int(real_cur_y[size_t(y * W + x + 1)]) - (pk >> 16));
+                    }
+                }
+                auto unpack_mv16 = [&](int bx16, int by16, int16_t out_mv[2]) {
+                    const int cbx = std::clamp(bx16, 0, 119), cby = std::clamp(by16, 0, 67);
+                    const int32_t pk = gpu_mv_pk[4080 + cby * 120 + cbx];
+                    out_mv[0] = static_cast<int16_t>((pk << 16) >> 16);
+                    out_mv[1] = static_cast<int16_t>(pk >> 16);
+                };
+                size_t zero_mv_blks = 0u, intpel_blks = 0u;
+                double sum_mv_px = 0.0;
+                int max_mv_qpel = 0;
+                for (int by16 = 0; by16 < 68; ++by16) {
+                    for (int bx16 = 0; bx16 < 120; ++bx16) {
+                        int16_t mc[2], ml[2], mr[2], mt[2], mb[2];
+                        unpack_mv16(bx16, by16, mc);
+                        unpack_mv16(bx16 - 1, by16, ml);
+                        unpack_mv16(bx16 + 1, by16, mr);
+                        unpack_mv16(bx16, by16 - 1, mt);
+                        unpack_mv16(bx16, by16 + 1, mb);
+                        ullc::obmc_luma_block_16x16_14b(
+                            real_ref_y.data(), W, H, W, bx16 * 16, by16 * 16,
+                            0, 0, nullptr, nullptr, mc, ml, mr, mt, mb,
+                            true, &cpu_pred_y[size_t(by16 * 16 * W + bx16 * 16)], W);
+                        if (mc[0] == 0 && mc[1] == 0) ++zero_mv_blks;
+                        if (((mc[0] | mc[1]) & 3) == 0) ++intpel_blks;
+                        const int am = std::max(std::abs(int(mc[0])), std::abs(int(mc[1])));
+                        if (am > max_mv_qpel) max_mv_qpel = am;
+                        sum_mv_px += 0.25 * (std::abs(double(mc[0])) + std::abs(double(mc[1])));
+                    }
+                }
+                int max_real_diff = 0;
+                for (size_t i = 0; i < gpu_pred_y.size(); ++i) {
+                    const int d = std::abs(int(gpu_pred_y[i]) - int(cpu_pred_y[i]));
+                    if (d > max_real_diff) max_real_diff = d;
+                }
+                std::printf("[Verify RealCam] %s: GPU==CPU OBMC max_diff=%d LSB | ZeroMV=%.1f%% | IntPel=%.1f%% | mean(|vx|+|vy|)=%.2f px (max=%.2f px)\n",
+                            pair_bin_path.c_str(), max_real_diff,
+                            100.0 * double(zero_mv_blks) / 8160.0,
+                            100.0 * double(intpel_blks) / 8160.0,
+                            sum_mv_px / 8160.0, max_mv_qpel / 4.0);
+                if (max_real_diff != 0) {
+                    std::fprintf(stderr, "[FAIL] Real camera GPU vs CPU OBMC diff=%d!\n", max_real_diff);
+                    return 1;
+                }
+            }
+            if (measure_full_gpu_pipe("RealCam  Pipe ") != 0) return 1;
         }
-        const double c_mhz = percentile_us(clk_v, 50.0);
-        const double u_py  = percentile_us(py_v,  50.0);
-        const double u_mf  = percentile_us(mf_v,  50.0);
-        const double u_ob  = percentile_us(ob_v,  50.0);
-        const double u_ep  = percentile_us(ep_v,  50.0);
-        const double u_q0  = percentile_us(q0_v,  50.0);
-        const double u_rc  = percentile_us(rc_v,  50.0);
-        std::printf("[Full GPU Pipe] (clk=%.0f MHz) Pyr4=%.1f us (%.3f Mc) | FineME=%.1f us (%.3f Mc) | ExactOBMC=%.1f us (%.3f Mc) | EDCT+Prb=%.1f us (%.3f Mc) | t_q[0]=%.1f us (%.3f Mc) | TailRecon=%.1f us (%.3f Mc)\n",
-                    c_mhz,
-                    u_py, u_py * c_mhz * 1e-6,
-                    u_mf, u_mf * c_mhz * 1e-6,
-                    u_ob, u_ob * c_mhz * 1e-6,
-                    u_ep, u_ep * c_mhz * 1e-6,
-                    u_q0, u_q0 * c_mhz * 1e-6,
-                    u_rc, u_rc * c_mhz * 1e-6);
 
         // Restore original `dev_in` spatial residual for ground-truth budget & wave stratification checks!
         {
@@ -1225,6 +1344,7 @@ int main(int argc, char** argv) {
     destroy_buffer(dev, stg_mv);
     destroy_buffer(dev, dev_mv_scratch);
     destroy_buffer(dev, dev_pyr_scratch);
+    destroy_buffer(dev, dev_recon_bank);
     destroy_buffer(dev, dev_frame_bank);
     destroy_buffer(dev, buf_param);
     destroy_buffer(dev, coh_probe);

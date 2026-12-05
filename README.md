@@ -8,21 +8,21 @@ Autonomous C++20 library (`libullc`), GPU compute microbenchmarks (`bench_gpu/`,
 ullc-codec/
 ├── CMakeLists.txt                       # Options: ULLC_BUILD_TESTS, ULLC_BUILD_LAB, ULLC_BUILD_GPU_BENCH
 ├── scripts/
-│   ├── check_no_fp.sh                   # CI gate: forbids FP mnemonics in all 6 normative .o files
+│   ├── check_no_fp.sh                   # CI gate: forbids FP mnemonics in all 7 normative .o files
 │   ├── run_vulkan_m2_android.sh         # Cross-compiles & runs ARM64 Vulkan 1.1 Gate M2 probe via ADB
-│   ├── run_rans4_m3_android.sh          # Cross-compiles & runs ARM64 NEON Gate M3 65 Mbps rANS+ALF via ADB
+│   ├── run_rans4_m3_android.sh          # Cross-compiles & runs ARM64 NEON Gate M3 65 Mbps rANS+ALF+EW-RLC via ADB
 │   └── run_burst_probe_m4_android.sh    # Runs Gate M4 live Wi-Fi DSCP/A-MPDU/AWDL Burst Probe (Phone -> PC)
 ├── spec/
 │   └── ULLC_codec_architecture.md       # Normative architecture & Gate M1/M2/M3/M4 specification (v12.2)
 ├── bench_gpu/
 │   ├── shaders/                         # Pyr4(±64px), FineME, bit-exact ExactOBMC(T17), E-DCT, dual probe, t_q[0] & recon
-│   └── host/                            # Metal/Vulkan Gate M2 & NEON Gate M3 (SoA U0/U1/U2 B=8 rANS4 + ALF) benchmarks
-├── lab/                                 # Gate M1 raw capture/replay + Gate M4 4-socket Burst Probe (Topology A / B)
+│   └── host/                            # Metal/Vulkan Gate M2 & NEON Gate M3/M4 (SoA rANS4 + Cauchy EW-RLC) benchmarks
+├── lab/                                 # Gate M1 raw capture/replay + Gate M4 ConnectedDscpTransport Burst Probe (Topo A/B)
 └── libullc/
-    ├── include/ullc/                    # Public C++20 headers (types, rans4, tx_pacer, delta_solver, ois_observer, isp_ignition)
-    ├── src/normative/                   # Int-only (-fno-fast-math -ffp-contract=off): edct8x8, dequant, slot_bank, interp_obmc, deblock8x8, rans4
+    ├── include/ullc/                    # Public C++20 headers (types, rans4, gf256_ew_rlc, udp_transport, tx_pacer, ...)
+    ├── src/normative/                   # Int-only (-fno-fast-math -ffp-contract=off): edct8x8..rans4 + gf256_ew_rlc (7/7)
     ├── src/encoder/                     # Dual-probe anti-inflation Δ* solver + 30f hysteresis, 4-DOF OIS & H5 whip gate
-    └── tests/                           # Deterministic normative T01..T19 (T08/T09, T14..T19 OBMC shear, dual Δ*, ProFEC CS4)
+    └── tests/                           # Deterministic normative T01..T22 (OBMC shear, Cauchy EW-RLC, Connected UDP)
 ```
 
 ## Quick Build & Verification

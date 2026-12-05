@@ -219,6 +219,76 @@ public:
         return total_sent;
     }
 
+    // Unified single-syscall quantum drain for Linux/Android `sendmmsg` with per-message `cmsg(IPPROTO_IP, IP_TOS)`:
+    // Collects up to `32` ready datagrams across `Q0 -> Q1 -> Q2` EVEN WHEN THEIR DSCP VALUES DIFFER, emitting the
+    // entire `0.5 ms` quantum on ONE connected socket in a SINGLE `sendmmsg` kernel transition (`1` single `src_port`!).
+    template <typename SendMixedBatchFn>
+    size_t pump_quantum_unified_mmsg(int64_t now_ns, SendMixedBatchFn&& send_mixed_fn) {
+        while (!q_[2].empty() && (now_ns - q_[2].front().enqueue_ts_ns) > l2_deadline_ns_) {
+            q_[2].pop_front();
+            ++shed_l2_pkts_;
+            recommend_ref_excl_l2_ = true;
+        }
+
+        if (last_pump_ns_ == 0) {
+            last_pump_ns_ = now_ns - quantum_ns_;
+        }
+        const int64_t elapsed_ns = std::clamp<int64_t>(now_ns - last_pump_ns_, 0LL, 6LL * quantum_ns_);
+        last_pump_ns_ = now_ns;
+
+        const uint64_t add_bytes = (c_hat_bps_ * static_cast<uint64_t>(elapsed_ns)) / 8'000'000'000ULL;
+        const uint64_t max_burst = std::max<uint64_t>(kAlfMaxDatagramBytes * 2u,
+                                                      (c_hat_bps_ * static_cast<uint64_t>(4LL * quantum_ns_)) / 8'000'000'000ULL);
+        credit_bytes_ = std::min<uint64_t>(max_burst, credit_bytes_ + add_bytes);
+
+        size_t total_sent = 0u;
+        while (true) {
+            QueuedDatagram* batch[32];
+            size_t   b_cnt   = 0u;
+            uint64_t b_bytes = 0u;
+
+            for (size_t prio = 0u; prio < 3u && b_cnt < 32u; ++prio) {
+                for (auto& item : q_[prio]) {
+                    if (b_bytes + item.pkt.size > credit_bytes_) {
+                        goto dispatch_unified;
+                    }
+                    batch[b_cnt++] = &item;
+                    b_bytes += item.pkt.size;
+                    if (b_cnt == 32u) goto dispatch_unified;
+                }
+            }
+
+        dispatch_unified:
+            if (b_cnt == 0u) break;
+
+            bool would_block = false;
+            const size_t n_ok = send_mixed_fn(std::span<QueuedDatagram*>(batch, b_cnt), would_block);
+            size_t rem_pop = n_ok;
+            for (size_t prio = 0u; prio < 3u && rem_pop > 0u; ++prio) {
+                while (!q_[prio].empty() && rem_pop > 0u) {
+                    const uint16_t sz = q_[prio].front().pkt.size;
+                    credit_bytes_ -= sz;
+                    sent_bytes_   += sz;
+                    ++sent_pkts_;
+                    ++total_sent;
+                    q_[prio].pop_front();
+                    --rem_pop;
+                }
+            }
+            if (would_block) {
+                ++would_block_events_;
+                if (!q_[2].empty()) {
+                    shed_l2_pkts_ += q_[2].size();
+                    q_[2].clear();
+                    recommend_ref_excl_l2_ = true;
+                }
+                break;
+            }
+            if (n_ok < b_cnt) break;
+        }
+        return total_sent;
+    }
+
     bool   empty() const noexcept { return q_[0].empty() && q_[1].empty() && q_[2].empty(); }
     size_t queued_packets() const noexcept { return q_[0].size() + q_[1].size() + q_[2].size(); }
     size_t queued_packets(size_t prio) const noexcept { return (prio < 3u) ? q_[prio].size() : 0u; }

@@ -772,7 +772,8 @@ bool emit_planned_layer_packet(
     pkt_ptr[19] = plan.flags;
     write_u16_le(pkt_ptr + 20u, static_cast<uint16_t>(fwd_bytes));
     write_u16_le(pkt_ptr + 22u, static_cast<uint16_t>(total_payload));
-    write_u32_le(pkt_ptr + 24u, static_cast<uint32_t>(n_grp));
+    write_u16_le(pkt_ptr + 24u, static_cast<uint16_t>(n_grp));
+    write_u16_le(pkt_ptr + 26u, 0u); // default stream_id = 0 (wire-identical to u32(n_grp) when stream_id == 0)
 
     uint32_t h = fnv1a_32(pkt_ptr, 28u);
     h = fnv1a_32(pay_ptr, total_payload, h);
@@ -969,7 +970,7 @@ bool decode_alf_packet_rans4(
     const uint8_t  flags      = b[19];
     const uint16_t fwd_bytes  = read_u16_le(b + 20u);
     const uint16_t pay_bytes  = read_u16_le(b + 22u);
-    const uint32_t rans_grps  = read_u32_le(b + 24u);
+    const uint32_t rans_grps  = static_cast<uint32_t>(read_u16_le(b + 24u) & 0x03FFu);
     const uint32_t wire_fnv   = read_u32_le(b + 28u);
 
     if (sb_count == 0u || static_cast<size_t>(sb_start) + sb_count > out_frame_sbs.size()) return false;

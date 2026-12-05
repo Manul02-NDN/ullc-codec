@@ -33,6 +33,7 @@ add_library(ullc_normative STATIC
   libullc/src/normative/interp_obmc.cpp
   libullc/src/normative/deblock8x8.cpp
   libullc/src/normative/rans4.cpp
+  libullc/src/normative/gf256_ew_rlc.cpp
 )
 
 set_target_properties(ullc_normative PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -72,9 +72,11 @@ int cur_y_px(int lx, int ly) {
 
 uint pack_i16_pair(int lo, int hi) { return (uint(lo) & 0xFFFFu) | (uint(hi) << 16u); }
 
-uint mv_qpel_penalty(int vx_qpel, int vy_qpel) {
+uint mv_qpel_penalty(int vx_qpel, int vy_qpel, uint blk_act) {
     if (vx_qpel == 0 && vy_qpel == 0) return 0u;
-    return 24u + (uint(abs(vx_qpel) + abs(vy_qpel)) >> 2u);
+    uint base_q     = (blk_act < 160u) ? 160u : 36u;
+    uint subpel_pen = (((vx_qpel | vy_qpel) & 3) != 0) ? 16u : 0u;
+    return base_q + subpel_pen + (uint(abs(vx_qpel) + abs(vy_qpel)) >> 2u);
 }
 
 void main() {
@@ -119,6 +121,7 @@ void main() {
 
     int c00 = cur_y_px(gx0 + 0, gy0 + 0), c20 = cur_y_px(gx0 + 2, gy0 + 0);
     int c02 = cur_y_px(gx0 + 0, gy0 + 2), c22 = cur_y_px(gx0 + 2, gy0 + 2);
+    uint blk_act = subgroupAdd(uint(abs(c00 - c20) + abs(c00 - c02) + abs(c22 - c20) + abs(c22 - c02)));
 
     uint best_pack = 0xFFFFFFFFu;
     for (uint k = 0u; k < 5u; ++k) {
@@ -128,7 +131,7 @@ void main() {
                  + uint(abs(c20 - ref_y_px(gx0 + 4 + 2 + dx, gy0 + 4 + 0 + dy)))
                  + uint(abs(c02 - ref_y_px(gx0 + 4 + 0 + dx, gy0 + 4 + 2 + dy)))
                  + uint(abs(c22 - ref_y_px(gx0 + 4 + 2 + dx, gy0 + 4 + 2 + dy)));
-        uint tot = subgroupAdd(sad) + mv_qpel_penalty((cvx + dx) * 4, (cvy + dy) * 4);
+        uint tot = subgroupAdd(sad) + mv_qpel_penalty((cvx + dx) * 4, (cvy + dy) * 4, blk_act);
         uint pk  = (tot << 8u) | ci;
         if (pk < best_pack) best_pack = pk;
     }
@@ -160,7 +163,7 @@ void main() {
                  + w01 * ref_y_px(gx0 + 2 + ix, gy0 + 3 + iy) + w11 * ref_y_px(gx0 + 3 + ix, gy0 + 3 + iy) + 128) >> 8;
 
         uint sad = uint(abs(c00 - p00) + abs(c20 - p20) + abs(c02 - p02) + abs(c22 - p22));
-        uint tot = subgroupAdd(sad) + mv_qpel_penalty(cvx * 4 + (mx_q4 >> 2), cvy * 4 + (my_q4 >> 2));
+        uint tot = subgroupAdd(sad) + mv_qpel_penalty(cvx * 4 + (mx_q4 >> 2), cvy * 4 + (my_q4 >> 2), blk_act);
         uint pk  = (tot << 8u) | si;
         if (pk < best_sub_pack) best_sub_pack = pk;
     }

@@ -9,6 +9,7 @@
 #include <map>
 #include <netinet/in.h>
 #include <poll.h>
+#include <set>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
@@ -65,6 +66,10 @@ struct PhaseStats {
     uint32_t min_seq             = 0u;
     size_t   out_of_order_pkts   = 0u;
     size_t   max_burst_gap       = 0u;
+    std::vector<uint32_t> burst_loss_lengths; // empirical burst lengths for P(L_burst >= k)
+    std::set<uint16_t>    seen_src_ports;
+    uint16_t stream_id           = 0u;
+    uint16_t advertised_ctrl_port= 0u;
     size_t   gaps_gt_25ms        = 0u;
     size_t   gaps_gt_80ms        = 0u; // AWDL 100-150 ms off-channel blackout signature!
     double   max_silence_ms      = 0.0;
@@ -169,8 +174,11 @@ int main(int argc, char** argv) {
             break;
         }
 
+        sockaddr_in peer{};
         iovec iov{buf, sizeof(buf)};
         msghdr msg{};
+        msg.msg_name       = &peer;
+        msg.msg_namelen    = sizeof(peer);
         msg.msg_iov        = &iov;
         msg.msg_iovlen     = 1;
         msg.msg_control    = cbuf;
@@ -178,7 +186,7 @@ int main(int argc, char** argv) {
 
         const ssize_t n = ::recvmsg(fd, &msg, 0);
         const uint64_t rx_ns = mono_ns();
-        if (n < 32) continue;
+        if (n < 36) continue;
         if (read_u32_le(buf + 0u) != kProbeMagic) continue;
 
         const uint32_t phase_id = read_u32_le(buf + 4u);
@@ -213,6 +221,9 @@ int main(int argc, char** argv) {
 
         PhaseStats& ps = stats[phase_id];
         ps.topo_code = topo;
+        ps.seen_src_ports.insert(ntohs(peer.sin_port));
+        ps.stream_id            = read_u16_le(buf + 32u);
+        ps.advertised_ctrl_port = read_u16_le(buf + 34u);
         ++ps.rx_pkts_sub[sub];
         ps.last_tx_dscp[sub] = tx_dscp;
         ps.last_rx_dscp[sub] = rx_dscp;
@@ -256,7 +267,9 @@ int main(int argc, char** argv) {
             if (seq < ps.max_seq) {
                 ++ps.out_of_order_pkts;
             } else if (seq > ps.max_seq + 1u) {
-                ps.max_burst_gap = std::max<size_t>(ps.max_burst_gap, static_cast<size_t>(seq - ps.max_seq - 1u));
+                const uint32_t gap = seq - ps.max_seq - 1u;
+                ps.burst_loss_lengths.push_back(gap);
+                ps.max_burst_gap = std::max<size_t>(ps.max_burst_gap, static_cast<size_t>(gap));
                 ps.max_seq = seq;
             } else {
                 ps.max_seq = seq;
@@ -284,8 +297,8 @@ int main(int argc, char** argv) {
         "P0_FlatCS4_Paced",
         "P1_VoU0_CS6_CS4_CS0",
         "P2_SafeAmpdu_ProFEC",
-        "P3_SingleSendto_Loop",
-        "P4_PreviewOffAir_4Sock"
+        "P3_Connected_SingleSend",
+        "P4_PreviewOffAir_Conn"
     };
     static const char* kTopoDesc[4] = {
         "LOOPBACK_KERNEL_ONLY (127.0.0.1 / lo — socket/syscall test ONLY; NOT over-the-air WMM/NAT!)",
@@ -323,9 +336,17 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::printf("\n[%s] RX=%zu/%zu pkts (loss=%.2f%%, max_burst_loss=%zu, OoO=%zu) | Silence max=%.2f ms (>=25ms:%zu, >=80ms AWDL:%zu)\n",
-                    kPhaseNames[pid], rx_tot, exp_tot, loss_pct, ps.max_burst_gap, ps.out_of_order_pkts,
-                    ps.max_silence_ms, ps.gaps_gt_25ms, ps.gaps_gt_80ms);
+        auto count_ge = [&](uint32_t k) -> size_t {
+            size_t c = 0u;
+            for (uint32_t bl : ps.burst_loss_lengths) if (bl >= k) ++c;
+            return c;
+        };
+        std::printf("\n[%s] Stream=%u (CtrlPort=%u, src_ports=%zu) | RX=%zu/%zu (loss=%.2f%%, max_burst=%zu, OoO=%zu) | Silence max=%.2f ms (>=80ms AWDL:%zu)\n",
+                    kPhaseNames[pid], unsigned(ps.stream_id), unsigned(ps.advertised_ctrl_port), ps.seen_src_ports.size(),
+                    rx_tot, exp_tot, loss_pct, ps.max_burst_gap, ps.out_of_order_pkts,
+                    ps.max_silence_ms, ps.gaps_gt_80ms);
+        std::printf("  [Burst Loss ] Events=%zu | N(L>=1)=%zu, N(L>=2)=%zu, N(L>=4)=%zu, N(L>=8)=%zu, N(L>=16)=%zu\n",
+                    ps.burst_loss_lengths.size(), count_ge(1u), count_ge(2u), count_ge(4u), count_ge(8u), count_ge(16u));
         std::printf("  [Frame Span ] U0+U1 Critical Span: P50=%.2f ms, P95=%.2f ms, P99=%.2f ms | Full(incl L2): P50=%.2f ms, P95=%.2f ms\n",
                     pct(span_u0u1_ms, 50.0), pct(span_u0u1_ms, 95.0), pct(span_u0u1_ms, 99.0),
                     pct(span_all_ms, 50.0), pct(span_all_ms, 95.0));

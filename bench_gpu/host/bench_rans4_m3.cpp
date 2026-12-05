@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "probe_host_common.hpp"
+#include "ullc/gf256_ew_rlc.hpp"
 #include "ullc/rans4.hpp"
 #include "ullc/types.hpp"
 
@@ -553,6 +554,91 @@ int main(int argc, char** argv) {
                     percentile_us(dec_pkt_us, 50.0), percentile_us(dec_pkt_us, 95.0));
         std::printf("  [UEP L2Drp ] Dropped %zu/%zu L2 pkts -> ref_excludes_l2=0: %zu Dirty-isolated | ref_excludes_l2=1 (100%% L2 drop): %zu/4080 CleanConfirmed!\n",
                     dropped_l2, lay_pkts[2], kTotalSb - clean_sbs, nonref_clean_sbs);
+
+        // Gate M4 Cauchy Expanding-Window RLC (`gf256_ew_rlc`) SIMD Throughput & Burst+CRC Recovery Check:
+        {
+            EwRlcEncoder fec_enc{};
+            std::vector<EwRlcRepairPacket> repairs;
+            std::vector<double> fec_enc_us;
+            fec_enc_us.reserve(static_cast<size_t>(bench_iters));
+
+            for (int it = 0; it < bench_iters; ++it) {
+                auto work_batches = batch_pkts;
+                repairs.clear();
+                const uint64_t f0 = monotonic_ns();
+                for (size_t b = 0; b < kDefaultBatchCount; ++b) {
+                    fec_enc.encode_batch(work_batches[b], 180u, 7u, static_cast<uint8_t>(b), b + 1u == kDefaultBatchCount, repairs);
+                }
+                fec_enc_us.push_back(static_cast<double>(monotonic_ns() - f0) * 1e-3);
+            }
+
+            // Raw register-resident 4-bit nibble SIMD `gf256_mul_add_region` throughput (16 KB L1D-hot working set)
+            alignas(64) std::array<uint8_t, 4096> simd_dst{}, simd_src{};
+            for (size_t i = 0; i < simd_src.size(); ++i) simd_src[i] = static_cast<uint8_t>(i * 37u + 11u);
+            const size_t simd_reps = smoke_only ? 500u : 8000u;
+            const uint64_t g0 = monotonic_ns();
+            for (size_t r = 0; r < simd_reps; ++r) {
+                gf256_mul_add_region(simd_dst.data(), simd_src.data(), static_cast<uint8_t>(2u + (r & 127u)), simd_src.size());
+            }
+            const double simd_gbps = (static_cast<double>(simd_reps * simd_src.size()) / std::max(1.0, static_cast<double>(monotonic_ns() - g0)));
+            if (simd_dst[0] == 0xFFu && simd_dst[1] == 0xAAu) std::printf(" "); // prevent dead-store elision
+
+            // Drop a 3-packet U0 burst in batch 2..3 + 1 isolated U1 CRC packet in batch 5 + 1 U0 packet in tail batch 7!
+            auto tagged_batches = batch_pkts;
+            repairs.clear();
+            for (size_t b = 0; b < kDefaultBatchCount; ++b) {
+                fec_enc.encode_batch(tagged_batches[b], 180u, 7u, static_cast<uint8_t>(b), b + 1u == kDefaultBatchCount, repairs);
+            }
+
+            EwRlcDecoder fec_dec{};
+            std::vector<AlfPacket> recovered;
+            ReferenceSlotBank fec_bank(1920, 1088);
+            fec_bank.invalidate_slot(0);
+            AlfFrameRxTracker fec_trk{};
+            std::vector<QuantizedSuperblock> fec_sbs(kTotalSb);
+            size_t dropped_u0 = 0u, dropped_u1 = 0u;
+            const uint64_t r0 = monotonic_ns();
+
+            for (size_t b = 0; b < kDefaultBatchCount; ++b) {
+                for (const auto& p : tagged_batches[b]) {
+                    if ((b == 2u || b == 3u) && p.layer() == SubbandLayer::L0_Base && dropped_u0 < 3u) {
+                        ++dropped_u0; continue;
+                    }
+                    if (b == 5u && p.layer() == SubbandLayer::L1_Mid && dropped_u1 < 1u) {
+                        ++dropped_u1; continue;
+                    }
+                    if (b == 7u && p.layer() == SubbandLayer::L0_Base && dropped_u0 < 4u) {
+                        ++dropped_u0; continue;
+                    }
+                    fec_dec.observe_source_packet(p, recovered);
+                    (void)decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, fec_sbs, &fec_bank, 0, &fec_trk);
+                }
+            }
+            for (const auto& rp : repairs) {
+                (void)fec_dec.ingest_repair_packet({rp.bytes.data(), rp.size}, recovered);
+            }
+            for (const auto& rec_p : recovered) {
+                (void)decode_alf_packet_rans4({rec_p.bytes.data(), rec_p.size}, 8u, fec_sbs, &fec_bank, 0, &fec_trk);
+            }
+            const double rec_us = static_cast<double>(monotonic_ns() - r0) * 1e-3;
+
+            size_t fec_clean = 0u;
+            for (size_t sb = 0; sb < kTotalSb; ++sb) {
+                if (fec_bank.state(0, static_cast<int>(sb)) == SuperblockCleanState::CleanConfirmed &&
+                    std::memcmp(&frame_sbs[sb], &fec_sbs[sb], sizeof(QuantizedSuperblock)) == 0) {
+                    ++fec_clean;
+                }
+            }
+            if (fec_clean != kTotalSb) {
+                std::fprintf(stderr, "[FAIL] EW-RLC failed to heal U0 burst + U1 CRC + batch 7 tail (%zu/4080)!\n", fec_clean);
+                return 1;
+            }
+            size_t fec_bytes = 0u;
+            for (const auto& rp : repairs) fec_bytes += rp.size;
+            std::printf("  [EW-RLC FEC] %zu Cauchy parities (+%.1f%% wire) | SIMD=%.1f GB/s | Enc P50=%.1f us/f | Healed %zu U0 + %zu U1 (incl b7 tail) -> 4080/4080 bit-exact in %.1f us\n",
+                        repairs.size(), 100.0 * double(fec_bytes) / double(total_wire_bytes),
+                        simd_gbps, percentile_us(fec_enc_us, 50.0), dropped_u0, dropped_u1, rec_us);
+        }
     }
 
     return 0;

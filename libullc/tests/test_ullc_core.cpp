@@ -5,11 +5,13 @@
 #include <vector>
 
 #include "ullc/delta_solver.hpp"
+#include "ullc/gf256_ew_rlc.hpp"
 #include "ullc/isp_ignition.hpp"
 #include "ullc/ois_observer.hpp"
 #include "ullc/rans4.hpp"
 #include "ullc/tx_pacer.hpp"
 #include "ullc/types.hpp"
+#include "ullc/udp_transport.hpp"
 
 #define ULLC_CHECK(cond)                                                                     \
     do {                                                                                     \
@@ -1333,6 +1335,229 @@ void test_t19_proactive_fec_cs4_coalescing_vs_urgent_nack_cs6() {
     std::printf("[PASS] T19: test_t19_proactive_fec_cs4_coalescing_vs_urgent_nack_cs6 (4 U0 + 6 U1 + 2 ProFEC -> 1 CS4 sendmmsg, 0 VO preemption)\n");
 }
 
+// =============================================================================
+// T20: GF(2^8) Split-Nibble SIMD Bit-Exactness & 100% Cauchy Submatrix Non-Singularity
+// =============================================================================
+void test_t20_gf256_cauchy_nonsingularity_and_simd_bit_exact() {
+    // 1) Field inverse & SIMD == scalar across all 256 multipliers and unaligned lengths
+    for (uint32_t a = 1u; a < 256u; ++a) {
+        const uint8_t inv = gf256_inv(static_cast<uint8_t>(a));
+        ULLC_CHECK(inv != 0u && gf256_mul(static_cast<uint8_t>(a), inv) == 1u);
+    }
+    std::array<uint8_t, 1203> src{}, dst_simd{}, dst_ref{};
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        const size_t len = 37u + (c * 4u); // exercises unaligned tails!
+        for (size_t i = 0; i < len; ++i) {
+            dst_simd[i] = static_cast<uint8_t>(i ^ c);
+            dst_ref[i]  = dst_simd[i];
+        }
+        gf256_mul_add_region(dst_simd.data(), src.data(), static_cast<uint8_t>(c), len);
+        for (size_t i = 0; i < len; ++i) {
+            dst_ref[i] = static_cast<uint8_t>(dst_ref[i] ^ gf256_mul(static_cast<uint8_t>(c), src[i]));
+        }
+        ULLC_CHECK(std::memcmp(dst_simd.data(), dst_ref.data(), len) == 0);
+    }
+
+    // 2) Verify 1,000 distinct 12x12 square submatrices sampled from the 192+64 Cauchy matrix are 100.000% non-singular!
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto next_u32 = [&]() noexcept -> uint32_t {
+        rng ^= rng >> 12u; rng ^= rng << 25u; rng ^= rng >> 27u;
+        return static_cast<uint32_t>((rng * 2685821657736338717ull) >> 32u);
+    };
+    constexpr size_t K = 12u;
+    for (int trial = 0; trial < 1000; ++trial) {
+        uint8_t rows[K]{}, cols[K]{};
+        for (size_t i = 0; i < K; ++i) {
+            uint8_t cand = 0u;
+            do {
+                cand = static_cast<uint8_t>(next_u32() % kCauchyMaxParity);
+                bool dup = false;
+                for (size_t j = 0; j < i; ++j) if (rows[j] == cand) dup = true;
+                if (!dup) break;
+            } while (true);
+            rows[i] = cand;
+
+            do {
+                cand = static_cast<uint8_t>(next_u32() % kCauchyMaxSrc);
+                bool dup = false;
+                for (size_t j = 0; j < i; ++j) if (cols[j] == cand) dup = true;
+                if (!dup) break;
+            } while (true);
+            cols[i] = cand;
+        }
+
+        uint8_t mat[K][K]{};
+        for (size_t r = 0; r < K; ++r) {
+            for (size_t c = 0; c < K; ++c) {
+                mat[r][c] = gf256_cauchy_coeff(rows[r], cols[c]);
+                ULLC_CHECK(mat[r][c] != 0u);
+            }
+        }
+        // Full Gaussian elimination over GF(2^8): rank MUST equal K == 12 on every single trial!
+        for (size_t col = 0; col < K; ++col) {
+            size_t piv = col;
+            while (piv < K && mat[piv][col] == 0u) ++piv;
+            ULLC_CHECK(piv < K); // NEVER singular!
+            if (piv != col) {
+                for (size_t j = col; j < K; ++j) std::swap(mat[col][j], mat[piv][j]);
+            }
+            const uint8_t inv = gf256_inv(mat[col][col]);
+            for (size_t j = col; j < K; ++j) mat[col][j] = gf256_mul(mat[col][j], inv);
+            for (size_t r = 0; r < K; ++r) {
+                if (r == col || mat[r][col] == 0u) continue;
+                const uint8_t f = mat[r][col];
+                for (size_t j = col; j < K; ++j) mat[r][j] ^= gf256_mul(f, mat[col][j]);
+            }
+        }
+    }
+    std::printf("[PASS] T20: test_t20_gf256_cauchy_nonsingularity_and_simd_bit_exact (256-coeff SIMD==scalar, 1000/1000 12x12 Cauchy rank=12)\n");
+}
+
+// =============================================================================
+// T21: Cauchy EW-RLC Four Invariants (`true_len`, Intra-Frame + `batch 7` Tail Flush, `W_0` Burst + `W_01` U1 CRC Heal)
+// =============================================================================
+void test_t21_ew_rlc_four_invariants_end_to_end() {
+    constexpr size_t TOTAL_SB = 4080u;
+    std::vector<QuantizedSuperblock> src_sbs(TOTAL_SB);
+    for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
+        src_sbs[sb].ref_slot = static_cast<uint8_t>(sb & 3u);
+        src_sbs[sb].mv_diff_qpel[0] = static_cast<int16_t>((sb % 9) - 4);
+        // Spatially varying realistic camera density (~45 Mbps) so ALF packets mix short <600 B tail pkts + >1050 B interior pkts!
+        if ((sb % 3u) == 0u) {
+            const int max_g = (sb % 9u == 0u) ? 20 : 6;
+            for (int g = 0; g < max_g; ++g) {
+                for (int i = 0; i < 32; ++i) {
+                    if (((sb + size_t(g) + size_t(i)) % 3u) == 0u) {
+                        src_sbs[sb].q[g * 32 + i] = static_cast<int16_t>(((int(sb * 11 + g * 7 + i * 3) % 11) - 5));
+                    }
+                }
+            }
+        }
+    }
+
+    EwRlcConfig cfg{};
+    cfg.w0_u0_window_pkts       = 16u;
+    cfg.w01_u0u1_window_pkts    = 48u;
+    cfg.u0_parities_per_batch   = 1u;
+    cfg.u01_period_batches      = 2u;
+    cfg.tail_flush_u0_parities  = 1u;
+    cfg.tail_flush_u01_parities = 1u;
+    EwRlcEncoder fec_enc(cfg);
+    EwRlcDecoder fec_dec{};
+
+    // Run 2 consecutive frames (frame 50 and frame 51) to prove strict intra-frame isolation (Invariant 2!)
+    for (uint32_t fid = 50u; fid <= 51u; ++fid) {
+        std::array<std::vector<AlfPacket>, kDefaultBatchCount> batches;
+        std::vector<EwRlcRepairPacket> repairs;
+        size_t sb_off = 0u;
+        uint16_t min_pkt_len = 9999u, max_pkt_len = 0u;
+
+        for (uint8_t b = 0u; b < kDefaultBatchCount; ++b) {
+            const size_t b_cnt = (b < 7u) ? 540u : 300u;
+            encode_batch_rans4_alf(
+                std::span<const QuantizedSuperblock>(&src_sbs[sb_off], b_cnt),
+                fid, b, static_cast<uint16_t>(sb_off), 96u, 1088, 0u, 8u, batches[b]);
+            fec_enc.encode_batch(batches[b], fid, /*stream_id=*/42u, b, (b == 7u), repairs);
+            for (const auto& p : batches[b]) {
+                min_pkt_len = std::min(min_pkt_len, p.size);
+                max_pkt_len = std::max(max_pkt_len, p.size);
+                if (p.layer() != SubbandLayer::L2_Detail) ULLC_CHECK(p.stream_id() == 42u);
+            }
+            sb_off += b_cnt;
+        }
+        // Confirm mixed variable-length packets (Invariant 1 stress!) and CS4 DSCP on all proactive parities
+        ULLC_CHECK(min_pkt_len < 600u && max_pkt_len > 1050u);
+        for (const auto& rp : repairs) ULLC_CHECK(rp.dscp(DscpProfile::SafeAmpdu) == 32u);
+
+        // Inflict simultaneous erasures:
+        //   - 4-packet consecutive U0 burst across batches 1..2 (including short variable-length tail packet!)
+        //   - 2 isolated U1_Main MPDU CRC drops in batch 3 and batch 5
+        //   - 2 tail drops right inside `batch 7` (1 U0 + 1 U1, healed by mandatory `batch 7` tail-flush parities!)
+        std::vector<QuantizedSuperblock> dec_sbs(TOTAL_SB);
+        ReferenceSlotBank dec_bank(1920, 1088);
+        dec_bank.invalidate_slot(0);
+        AlfFrameRxTracker rx_trk{};
+        std::vector<AlfPacket> recovered;
+
+        size_t drop_u0_burst = 0u, drop_u1_crc = 0u, drop_b7_tail = 0u;
+        for (uint8_t b = 0u; b < kDefaultBatchCount; ++b) {
+            for (const auto& p : batches[b]) {
+                if ((b == 1u || b == 2u) && p.layer() == SubbandLayer::L0_Base && drop_u0_burst < 4u) {
+                    ++drop_u0_burst; continue;
+                }
+                if ((b == 3u || b == 5u) && p.layer() == SubbandLayer::L1_Mid && drop_u1_crc < ((b == 3u) ? 1u : 2u)) {
+                    ++drop_u1_crc; continue;
+                }
+                if (b == 7u && p.layer() != SubbandLayer::L2_Detail && drop_b7_tail < 2u) {
+                    ++drop_b7_tail; continue;
+                }
+                fec_dec.observe_source_packet(p, recovered);
+                ULLC_CHECK(decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, dec_sbs, &dec_bank, 0, &rx_trk));
+            }
+        }
+        const size_t total_dropped = drop_u0_burst + drop_u1_crc + drop_b7_tail;
+        ULLC_CHECK(total_dropped >= 6u);
+
+        for (const auto& rp : repairs) {
+            ULLC_CHECK(fec_dec.ingest_repair_packet({rp.bytes.data(), rp.size}, recovered));
+        }
+        ULLC_CHECK(recovered.size() == total_dropped);
+
+        for (const auto& rec : recovered) {
+            ULLC_CHECK(rec.stream_id() == 42u);
+            ULLC_CHECK(decode_alf_packet_rans4({rec.bytes.data(), rec.size}, 8u, dec_sbs, &dec_bank, 0, &rx_trk));
+        }
+
+        // Every single superblock (4080 / 4080!) must be CleanConfirmed and bit-identical BEFORE next frame starts!
+        for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
+            ULLC_CHECK(dec_bank.state(0, static_cast<int>(sb)) == SuperblockCleanState::CleanConfirmed);
+            ULLC_CHECK(std::memcmp(&src_sbs[sb], &dec_sbs[sb], sizeof(QuantizedSuperblock)) == 0);
+        }
+    }
+    std::printf("[PASS] T21: test_t21_ew_rlc_four_invariants_end_to_end (true_len var-pkt, intra-frame + b7 tail flush, U0 burst + U1 CRC -> 4080/4080 clean)\n");
+}
+
+// =============================================================================
+// T22: ConnectedDscpTransport (`connect()+send()` / `cmsg(IP_TOS)`) & Canonical `ctrl_port`
+// =============================================================================
+void test_t22_connected_dscp_transport_and_ctrl_port() {
+    const int rx_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ULLC_CHECK(rx_fd >= 0);
+    sockaddr_in bind_addr{};
+    bind_addr.sin_family      = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_addr.sin_port        = 0;
+    ULLC_CHECK(::bind(rx_fd, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0);
+    socklen_t alen = sizeof(bind_addr);
+    ULLC_CHECK(::getsockname(rx_fd, reinterpret_cast<sockaddr*>(&bind_addr), &alen) == 0);
+    const uint16_t rx_port = ntohs(bind_addr.sin_port);
+
+    ConnectedDscpTransport tx{};
+    ULLC_CHECK(tx.open_connected("127.0.0.1", rx_port));
+    ULLC_CHECK(tx.canonical_ctrl_fd() >= 0 && tx.canonical_ctrl_port() > 0u);
+
+    uint8_t msg[64]{};
+    msg[0] = 0xABu;
+    ULLC_CHECK(tx.send_one(msg, sizeof(msg), 32u) == CapacityPacedTxQueue::SendResult::SentOk);
+    ULLC_CHECK(tx.send_one(msg, sizeof(msg), 48u) == CapacityPacedTxQueue::SendResult::SentOk);
+
+    sockaddr_in from_cs4{}, from_cs6{};
+    socklen_t flen = sizeof(from_cs4);
+    uint8_t rbuf[64]{};
+    ULLC_CHECK(::recvfrom(rx_fd, rbuf, sizeof(rbuf), 0, reinterpret_cast<sockaddr*>(&from_cs4), &flen) == 64);
+    flen = sizeof(from_cs6);
+    ULLC_CHECK(::recvfrom(rx_fd, rbuf, sizeof(rbuf), 0, reinterpret_cast<sockaddr*>(&from_cs6), &flen) == 64);
+    // CS6 packet MUST originate from `canonical_ctrl_port()` on both Darwin (fd_cs6) and Linux (unified fd)!
+    ULLC_CHECK(ntohs(from_cs6.sin_port) == tx.canonical_ctrl_port());
+    if (ConnectedDscpTransport::uses_unified_cmsg_socket()) {
+        ULLC_CHECK(ntohs(from_cs4.sin_port) == tx.canonical_ctrl_port()); // 1 single src_port on Linux/Android!
+    }
+    ::close(rx_fd);
+    std::printf("[PASS] T22: test_t22_connected_dscp_transport_and_ctrl_port (ctrl_port=%u, unified_cmsg=%d)\n",
+                unsigned(tx.canonical_ctrl_port()), int(ConnectedDscpTransport::uses_unified_cmsg_socket()));
+}
+
 } // namespace
 
 int main() {
@@ -1354,6 +1579,9 @@ int main() {
     test_t17_shifted_tile_obmc_boundary_fallback_and_pyr4_lock();
     test_t18_nonref_l2_delta_anti_inflation_and_hysteresis();
     test_t19_proactive_fec_cs4_coalescing_vs_urgent_nack_cs6();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3 & PRE-M4 (T01..T19) TESTS PASSED\n");
+    test_t20_gf256_cauchy_nonsingularity_and_simd_bit_exact();
+    test_t21_ew_rlc_four_invariants_end_to_end();
+    test_t22_connected_dscp_transport_and_ctrl_port();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3 & GATE M4 EW-RLC (T01..T22) TESTS PASSED\n");
     return 0;
 }
