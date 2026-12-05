@@ -8,6 +8,7 @@
 #include "ullc/isp_ignition.hpp"
 #include "ullc/ois_observer.hpp"
 #include "ullc/rans4.hpp"
+#include "ullc/tx_pacer.hpp"
 #include "ullc/types.hpp"
 
 #define ULLC_CHECK(cond)                                                                     \
@@ -669,7 +670,11 @@ void test_t12_wmm_out_of_order_and_uep_l2_drop() {
     encode_batch_rans4_alf(src_sbs, 77u, 0u, 0u, 80u, 144, 0u, 8u, pkts);
     size_t n_l0 = 0u, n_l1 = 0u, n_l2 = 0u;
     for (const auto& p : pkts) {
-        if (p.layer() == SubbandLayer::L0_Base)   { ++n_l0; ULLC_CHECK(p.dscp() == 48u); }
+        if (p.layer() == SubbandLayer::L0_Base) {
+            ++n_l0;
+            ULLC_CHECK(p.dscp() == 32u); // SafeAmpdu default: CS4 (AC_VI)
+            ULLC_CHECK(p.dscp(DscpProfile::ExperimentalVoU0) == 48u);
+        }
         if (p.layer() == SubbandLayer::L1_Mid)    { ++n_l1; ULLC_CHECK(p.dscp() == 32u); }
         if (p.layer() == SubbandLayer::L2_Detail) { ++n_l2; ULLC_CHECK(p.dscp() == 0u);  }
     }
@@ -707,7 +712,8 @@ void test_t12_wmm_out_of_order_and_uep_l2_drop() {
             ULLC_CHECK(dec_uep[sb].ref_slot == src_sbs[sb].ref_slot);
             ULLC_CHECK(std::memcmp(dec_uep[sb].mv_diff_qpel, src_sbs[sb].mv_diff_qpel, sizeof(src_sbs[sb].mv_diff_qpel)) == 0);
             for (uint32_t g = 0u; g < 24u; ++g) {
-                if (group_layer(g) != SubbandLayer::L2_Detail) {
+                const bool is_u2 = (g >= 8u && g < 16u) || (g >= 20u);
+                if (!is_u2) {
                     ULLC_CHECK(std::memcmp(&dec_uep[sb].q[g * 32u], &src_sbs[sb].q[g * 32u], 32u * sizeof(int16_t)) == 0);
                 } else {
                     for (int i = 0; i < 32; ++i) ULLC_CHECK(dec_uep[sb].q[g * 32u + size_t(i)] == 0);
@@ -715,7 +721,7 @@ void test_t12_wmm_out_of_order_and_uep_l2_drop() {
             }
         }
     }
-    std::printf("[PASS] T12: test_t12_wmm_out_of_order_and_uep_l2_drop (L0=%zu CS6, L1=%zu CS4, L2=%zu CS0; L0+L1 intact on 100%% L2 drop)\n",
+    std::printf("[PASS] T12: test_t12_wmm_out_of_order_and_uep_l2_drop (U0=%zu, U1=%zu, U2=%zu; U0+U1 intact on 100%% U2 drop)\n",
                 n_l0, n_l1, n_l2);
 }
 
@@ -758,6 +764,344 @@ void test_t13_adaptive_isp_pre_ignition_tracker() {
                 keepwarm_fires);
 }
 
+// =============================================================================
+// T14: Gate M4 `ref_excludes_l2 = 1` — 0 Dirty SBs & 0 FNV-1a Slot Drift Under 50%..100% L2 Loss
+// =============================================================================
+void test_t14_non_reference_l2_zero_drift_under_cs0_loss() {
+    // Part A: Full 1080p (4080 SBs, B=8) with `ref_excludes_l2 = 1` under 50% and 100% CS0 (L2) drops
+    constexpr size_t TOTAL_SB = 4080u;
+    std::vector<QuantizedSuperblock> sbs_1080(TOTAL_SB);
+    for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
+        sbs_1080[sb].mv_diff_qpel[0] = static_cast<int16_t>((sb % 5) - 2);
+        for (int g = 0; g < 24; ++g) {
+            for (int i = 0; i < 32; ++i) {
+                sbs_1080[sb].q[g * 32 + i] = static_cast<int16_t>(((int(sb * 7 + g * 5 + i * 3) % 17) - 8));
+            }
+        }
+    }
+    std::vector<AlfPacket> pkts_1080;
+    size_t sb_off = 0u;
+    for (uint8_t b = 0u; b < kDefaultBatchCount; ++b) {
+        const size_t b_cnt = (b < 7u) ? 540u : 300u;
+        encode_batch_rans4_alf(
+            std::span<const QuantizedSuperblock>(&sbs_1080[sb_off], b_cnt),
+            300u, b, static_cast<uint16_t>(sb_off), 96u, 1088, kAlfInFlagRefExcludesL2, 8u, pkts_1080);
+        sb_off += b_cnt;
+    }
+    for (int drop_all_l2 = 0; drop_all_l2 <= 1; ++drop_all_l2) {
+        std::vector<QuantizedSuperblock> dec_1080(TOTAL_SB);
+        ReferenceSlotBank bank(1920, 1088);
+        bank.invalidate_slot(0);
+        AlfFrameRxTracker trk{};
+        size_t l2_idx = 0u;
+        for (const auto& p : pkts_1080) {
+            ULLC_CHECK(p.ref_excludes_l2());
+            if (p.layer() == SubbandLayer::L2_Detail) {
+                ++l2_idx;
+                if (drop_all_l2 == 1 || (l2_idx & 1u) == 0u) continue; // 50% or 100% L2 packet loss!
+            }
+            ULLC_CHECK(decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, dec_1080, &bank, 0, &trk));
+        }
+        for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
+            ULLC_CHECK(bank.state(0, static_cast<int>(sb)) == SuperblockCleanState::CleanConfirmed);
+        }
+    }
+
+    // Part B: 20-frame closed-loop pixel reconstruction (`192x96` = 36 SBs) with 50% L2 (CS0) loss!
+    // Verifies Phone `enc_slot` == PC `dec_slot` (0 FNV-1a hash drift!) while PC `dec_disp` benefits from surviving L2!
+    constexpr int W = 192, H = 96, SB_COLS = 6, SB_ROWS = 6, N_SB = SB_COLS * SB_ROWS;
+    constexpr uint16_t DELTA_Q4 = 96u;
+    std::vector<uint8_t> enc_slot(W * H, 128u), dec_slot(W * H, 128u);
+    std::vector<uint8_t> enc_next(W * H, 128u), dec_next(W * H, 128u), dec_disp(W * H, 128u), cam_y(W * H, 0u);
+    ReferenceSlotBank enc_bank(W, H), dec_bank(W, H);
+
+    // Build exact 8x8 diagonal zigzag rank_of_pos[0..63] so `g = rk >> 2` places top 32 HF modes in L2 (`g >= 8`)
+    uint8_t rank_of_pos[64]{};
+    {
+        uint8_t rk = 0u;
+        for (int s = 0; s <= 14; ++s) {
+            for (int r = 0; r < 8; ++r) {
+                const int c = s - r;
+                if (c < 0 || c >= 8) continue;
+                const int pos = ((s & 1) == 0) ? ((7 - r < 8 && s - (7 - r) >= 0 && s - (7 - r) < 8) ? (r * 8 + c) : (r * 8 + c)) : (r * 8 + c);
+                (void)pos;
+            }
+        }
+        // Standard JPEG/ULLC 8x8 zigzag scan order:
+        static constexpr uint8_t kZigZagPos[64] = {
+             0,  1,  8, 16,  9,  2,  3, 10,
+            17, 24, 32, 25, 18, 11,  4,  5,
+            12, 19, 26, 33, 40, 48, 41, 34,
+            27, 20, 13,  6,  7, 14, 21, 28,
+            35, 42, 49, 56, 57, 50, 43, 36,
+            29, 22, 15, 23, 30, 37, 44, 51,
+            58, 59, 52, 45, 38, 31, 39, 46,
+            53, 60, 61, 54, 47, 55, 62, 63
+        };
+        for (uint8_t k = 0u; k < 64u; ++k) rank_of_pos[kZigZagPos[k]] = k;
+        (void)rk;
+    }
+
+    int64_t sum_sq_err_slot = 0, sum_sq_err_disp = 0;
+    for (int f = 0; f < 20; ++f) {
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int sx = x + f * 3, sy = y + f;
+                // High-frequency checkerboard + diagonal detail so L2 (ranks 32..63) carries real energy!
+                const int hf = (((sx ^ sy) & 1) ? 26 : -26) + (((sx * 3 + sy * 5) % 19) - 9);
+                const int lf = ((sx * 7 - sy * 5) % 90) + 80;
+                cam_y[size_t(y * W + x)] = static_cast<uint8_t>(std::clamp(lf + hf, 16, 239));
+            }
+        }
+
+        std::vector<QuantizedSuperblock> enc_sbs(N_SB);
+        for (int sby = 0; sby < SB_ROWS; ++sby) {
+            for (int sbx = 0; sbx < SB_COLS; ++sbx) {
+                const int sb_id = sby * SB_COLS + sbx;
+                QuantizedSuperblock& qsb = enc_sbs[size_t(sb_id)];
+                qsb.is_intra = (f == 0) ? 1u : 0u;
+                uint8_t pred[16 * 32]{};
+                if (!qsb.is_intra) {
+                    const int16_t mv[2] = {-12, -4};
+                    for (int sub = 0; sub < 2; ++sub) {
+                        obmc_luma_block_16x16_14b(enc_slot.data(), W, H, W, sbx * 32 + sub * 16, sby * 16,
+                                                  0, 0, nullptr, nullptr, mv, mv, mv, mv, mv,
+                                                  false, pred + sub * 16, 32);
+                    }
+                }
+                for (int by = 0; by < 2; ++by) {
+                    for (int bx = 0; bx < 4; ++bx) {
+                        const int blk = by * 4 + bx;
+                        int16_t res[64], coeff[64], rc_ref[64], rec_ref[64];
+                        for (int r = 0; r < 8; ++r) {
+                            for (int c = 0; c < 8; ++c) {
+                                const int y  = sby * 16 + by * 8 + r;
+                                const int x  = sbx * 32 + bx * 8 + c;
+                                const int pr = qsb.is_intra ? 128 : int(pred[(by * 8 + r) * 32 + (bx * 8 + c)]);
+                                res[r * 8 + c] = static_cast<int16_t>(int(cam_y[size_t(y * W + x)]) - pr);
+                            }
+                        }
+                        forward_edct8x8(res, coeff, 8);
+                        const uint16_t dq4 = static_cast<uint16_t>(DELTA_Q4 * 32u);
+                        for (int pos = 0; pos < 64; ++pos) {
+                            const uint8_t rk = rank_of_pos[pos];
+                            const uint32_t g = rk >> 2u;
+                            const uint32_t lane = (uint32_t(rk & 3u) << 3u) | uint32_t(blk);
+                            const int16_t qv = quantize_deadzone_q4(coeff[pos], dq4, 14418u);
+                            qsb.q[g * 32u + lane] = qv;
+                            // Phone ReferenceSlotBank excludes L2 (`g >= 8`) because `ref_excludes_l2 == 1`!
+                            rc_ref[pos] = (g >= 8u) ? int16_t(0) : dequantize_centroid_q4(qv, dq4);
+                        }
+                        inverse_edct8x8(rc_ref, rec_ref, 8);
+                        for (int r = 0; r < 8; ++r) {
+                            for (int c = 0; c < 8; ++c) {
+                                const int y  = sby * 16 + by * 8 + r;
+                                const int x  = sbx * 32 + bx * 8 + c;
+                                const int pr = qsb.is_intra ? 128 : int(pred[(by * 8 + r) * 32 + (bx * 8 + c)]);
+                                enc_next[size_t(y * W + x)] = static_cast<uint8_t>(std::clamp(pr + int(rec_ref[r * 8 + c]), 0, 255));
+                            }
+                        }
+                    }
+                }
+                enc_bank.mark_sent_pending(0, sb_id);
+            }
+        }
+        deblock_8x8_luma_normative(enc_next.data(), W, H, W, DELTA_Q4, H, H, &enc_bank, 0);
+
+        // Encode into small batches so multiple L2 packets are emitted and drop 50% of L2 packets over CS0!
+        std::vector<AlfPacket> wire;
+        for (int b = 0; b < 2; ++b) {
+            encode_batch_rans4_alf(
+                std::span<const QuantizedSuperblock>(&enc_sbs[size_t(b * 18)], 18u),
+                uint32_t(f), uint8_t(b), uint16_t(b * 18), DELTA_Q4, H, kAlfInFlagRefExcludesL2, 8u, wire);
+        }
+
+        std::vector<QuantizedSuperblock> dec_sbs(N_SB);
+        dec_bank.invalidate_slot(0);
+        AlfFrameRxTracker rx_trk{};
+        size_t l2_cnt = 0u, l2_dropped = 0u;
+        for (const auto& p : wire) {
+            if (p.layer() == SubbandLayer::L2_Detail) {
+                ++l2_cnt;
+                if ((l2_cnt & 1u) == 1u) { ++l2_dropped; continue; } // Drop half of L2 packets!
+            }
+            ULLC_CHECK(decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, dec_sbs, &dec_bank, 0, &rx_trk));
+        }
+        ULLC_CHECK(l2_dropped > 0u);
+
+        for (int sby = 0; sby < SB_ROWS; ++sby) {
+            for (int sbx = 0; sbx < SB_COLS; ++sbx) {
+                const int sb_id = sby * SB_COLS + sbx;
+                ULLC_CHECK(dec_bank.state(0, sb_id) == SuperblockCleanState::CleanConfirmed); // 0 Dirty SBs!
+                const QuantizedSuperblock& qsb = dec_sbs[size_t(sb_id)];
+                uint8_t pred[16 * 32]{};
+                if (!qsb.is_intra) {
+                    const int16_t mv[2] = {-12, -4};
+                    for (int sub = 0; sub < 2; ++sub) {
+                        obmc_luma_block_16x16_14b(dec_slot.data(), W, H, W, sbx * 32 + sub * 16, sby * 16,
+                                                  0, 0, nullptr, nullptr, mv, mv, mv, mv, mv,
+                                                  false, pred + sub * 16, 32);
+                    }
+                }
+                for (int by = 0; by < 2; ++by) {
+                    for (int bx = 0; bx < 4; ++bx) {
+                        const int blk = by * 4 + bx;
+                        int16_t rc_ref[64], rec_ref[64], rc_dsp[64], rec_dsp[64];
+                        const uint16_t dq4 = static_cast<uint16_t>(DELTA_Q4 * 32u);
+                        for (int pos = 0; pos < 64; ++pos) {
+                            const uint8_t rk = rank_of_pos[pos];
+                            const uint32_t g = rk >> 2u;
+                            const uint32_t lane = (uint32_t(rk & 3u) << 3u) | uint32_t(blk);
+                            const int16_t qv = qsb.q[g * 32u + lane];
+                            rc_ref[pos] = (g >= 8u) ? int16_t(0) : dequantize_centroid_q4(qv, dq4);
+                            rc_dsp[pos] = dequantize_centroid_q4(qv, dq4); // Display uses surviving L2!
+                        }
+                        inverse_edct8x8(rc_ref, rec_ref, 8);
+                        inverse_edct8x8(rc_dsp, rec_dsp, 8);
+                        for (int r = 0; r < 8; ++r) {
+                            for (int c = 0; c < 8; ++c) {
+                                const int y  = sby * 16 + by * 8 + r;
+                                const int x  = sbx * 32 + bx * 8 + c;
+                                const int pr = qsb.is_intra ? 128 : int(pred[(by * 8 + r) * 32 + (bx * 8 + c)]);
+                                dec_next[size_t(y * W + x)] = static_cast<uint8_t>(std::clamp(pr + int(rec_ref[r * 8 + c]), 0, 255));
+                                dec_disp[size_t(y * W + x)] = static_cast<uint8_t>(std::clamp(pr + int(rec_dsp[r * 8 + c]), 0, 255));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        deblock_8x8_luma_normative(dec_next.data(), W, H, W, DELTA_Q4, H, H, &dec_bank, 0);
+        deblock_8x8_luma_normative(dec_disp.data(), W, H, W, DELTA_Q4, H, H, &dec_bank, 0);
+
+        enc_slot.swap(enc_next);
+        dec_slot.swap(dec_next);
+
+        // Zero reference drift across all 20 frames despite losing 50% of L2 packets every single frame!
+        ULLC_CHECK(ReferenceSlotBank::fnv1a_hash64(enc_slot) == ReferenceSlotBank::fnv1a_hash64(dec_slot));
+        for (size_t px = 0; px < cam_y.size(); ++px) {
+            const int64_t es = int64_t(cam_y[px]) - int64_t(dec_slot[px]);
+            const int64_t ed = int64_t(cam_y[px]) - int64_t(dec_disp[px]);
+            sum_sq_err_slot += es * es;
+            sum_sq_err_disp += ed * ed;
+        }
+    }
+    ULLC_CHECK(sum_sq_err_disp < sum_sq_err_slot);
+    std::printf("[PASS] T14: test_t14_non_reference_l2_zero_drift_under_cs0_loss (20f 50%% L2 loss -> 0 Dirty SBs, 0 FNV1a drift, disp MSE -%.1f%%)\n",
+                100.0 * double(sum_sq_err_slot - sum_sq_err_disp) / double(sum_sq_err_slot));
+}
+
+// =============================================================================
+// T15: Gate M4 2D `(Sublayer, Tally)` DSCP Anti-Inversion & Safe A-MPDU Policy
+// =============================================================================
+void test_t15_2d_tally_dscp_and_ampdu_safe_policy() {
+    // 1) Preview OFF-AIR cameras strictly capped at CS4 (`32`), U1 demoted to CS1 (`8`), U2 -> CS0 (`0`)
+    for (DscpProfile prof : {DscpProfile::SafeAmpdu, DscpProfile::ExperimentalVoU0, DscpProfile::FlatCs4}) {
+        ULLC_CHECK(select_wmm_dscp(SubbandLayer::L0_Base,   TallyState::PreviewOffAir, false, prof) == 32u);
+        ULLC_CHECK(select_wmm_dscp(SubbandLayer::L0_Base,   TallyState::PreviewOffAir, true,  prof) == 32u);
+        ULLC_CHECK(select_wmm_dscp(SubbandLayer::L1_Mid,    TallyState::PreviewOffAir, false, prof) == 8u);
+        ULLC_CHECK(select_wmm_dscp(SubbandLayer::L2_Detail, TallyState::PreviewOffAir, false, prof) == 0u);
+    }
+
+    // 2) Program ON-AIR `SafeAmpdu` default: U0 & U1 stay in CS4 (`AC_VI` full A-MPDU), Repair -> CS6 (`48`), U2 -> CS0 (`0`)
+    ULLC_CHECK(select_wmm_dscp(SubbandLayer::L0_Base,   TallyState::ProgramOnAir, false, DscpProfile::SafeAmpdu) == 32u);
+    ULLC_CHECK(select_wmm_dscp(SubbandLayer::L1_Mid,    TallyState::ProgramOnAir, false, DscpProfile::SafeAmpdu) == 32u);
+    ULLC_CHECK(select_wmm_dscp(SubbandLayer::L2_Detail, TallyState::ProgramOnAir, false, DscpProfile::SafeAmpdu) == 0u);
+    ULLC_CHECK(select_wmm_dscp(SubbandLayer::L0_Base,   TallyState::ProgramOnAir, true,  DscpProfile::SafeAmpdu) == 48u);
+
+    // 3) Verify ON-AIR U1 (`CS4=32`) strictly outranks Preview U1 (`CS1=8`) on wire packets
+    std::vector<QuantizedSuperblock> sbs(32);
+    for (int g = 0; g < 24; ++g) sbs[0].q[g * 32] = 5;
+    std::vector<AlfPacket> on_air_pkts, preview_pkts;
+    encode_batch_rans4_alf(sbs, 1u, 0u, 0u, 64u, 16, 0u, 8u, on_air_pkts);
+    encode_batch_rans4_alf(sbs, 1u, 0u, 0u, 64u, 16, kAlfInFlagPreviewOffAir, 8u, preview_pkts);
+    for (const auto& p : preview_pkts) {
+        ULLC_CHECK(p.tally() == TallyState::PreviewOffAir);
+        ULLC_CHECK(p.dscp(DscpProfile::ExperimentalVoU0) <= 32u);
+        if (p.layer() == SubbandLayer::L1_Mid) ULLC_CHECK(p.dscp() == 8u);
+    }
+    for (const auto& p : on_air_pkts) {
+        ULLC_CHECK(p.tally() == TallyState::ProgramOnAir);
+        if (p.layer() == SubbandLayer::L1_Mid) ULLC_CHECK(p.dscp() == 32u);
+    }
+    std::printf("[PASS] T15: test_t15_2d_tally_dscp_and_ampdu_safe_policy (Preview <= CS4/CS1/CS0; ON-AIR SafeAmpdu U0+U1=CS4, Repair=CS6)\n");
+}
+
+// =============================================================================
+// T16: Gate M4 User-Space `0.5 ms` Capacity-Paced TX Queue & Pre-Driver L2 Shedding
+// =============================================================================
+void test_t16_capacity_paced_tx_queue_and_pre_driver_l2_shedding() {
+    auto make_dummy_pkt = [](SubbandLayer lay, uint16_t sz) {
+        AlfPacket p{};
+        p.bytes[19] = pack_alf_flags(false, lay, 7u, false, true);
+        p.size = sz;
+        return p;
+    };
+
+    // Case A: 148-packet 65 Mbps burst (28 U0 + 97 U1 + 23 U2 = 170.2 KB) paced smoothly at 220 Mbps in 0.5 ms quanta
+    {
+        CapacityPacedTxQueue pacer(220'000'000ULL);
+        int64_t t_ns = 1'000'000'000LL;
+        // Enqueue out-of-order (U2, U1, U0) to prove strict Q0 -> Q1 -> Q2 priority drain!
+        for (int i = 0; i < 23; ++i) pacer.enqueue(make_dummy_pkt(SubbandLayer::L2_Detail, 1150u), t_ns);
+        for (int i = 0; i < 97; ++i) pacer.enqueue(make_dummy_pkt(SubbandLayer::L1_Mid,    1150u), t_ns);
+        for (int i = 0; i < 28; ++i) pacer.enqueue(make_dummy_pkt(SubbandLayer::L0_Base,   1150u), t_ns);
+
+        std::vector<SubbandLayer> sent_order;
+        size_t max_quantum_pkts = 0u;
+        int quanta = 0;
+        while (!pacer.empty() && quanta < 30) {
+            const size_t n = pacer.pump_quantum(t_ns, [&](const uint8_t* data, size_t len, uint8_t /*dscp*/) {
+                ULLC_CHECK(len == 1150u);
+                sent_order.push_back(unpack_alf_layer(data[19]));
+                return CapacityPacedTxQueue::SendResult::SentOk;
+            });
+            max_quantum_pkts = std::max(max_quantum_pkts, n);
+            t_ns += 500'000LL;
+            ++quanta;
+        }
+        ULLC_CHECK(pacer.empty() && sent_order.size() == 148u);
+        ULLC_CHECK(max_quantum_pkts <= 24u); // <= 27.6 KB per 0.5 ms quantum (never floods 320 KB SO_SNDBUF!)
+        ULLC_CHECK(quanta >= 11 && quanta <= 15); // ~6.2 ms smooth wire drain (< 16.67 ms frame period!)
+        ULLC_CHECK(pacer.shed_l2_packets() == 0u && !pacer.recommend_ref_excludes_l2());
+        for (size_t i = 0; i < 28u; ++i)   ULLC_CHECK(sent_order[i] == SubbandLayer::L0_Base);
+        for (size_t i = 28u; i < 125u; ++i) ULLC_CHECK(sent_order[i] == SubbandLayer::L1_Mid);
+        for (size_t i = 125u; i < 148u; ++i) ULLC_CHECK(sent_order[i] == SubbandLayer::L2_Detail);
+    }
+
+    // Case B: Wi-Fi MAC stall (`WouldBlock` / `EAGAIN`) immediately sheds all queued L2 in user space BEFORE driver!
+    {
+        CapacityPacedTxQueue pacer(220'000'000ULL);
+        int64_t t_ns = 2'000'000'000LL;
+        for (int i = 0; i < 6; ++i)  pacer.enqueue(make_dummy_pkt(SubbandLayer::L0_Base,   1150u), t_ns);
+        for (int i = 0; i < 12; ++i) pacer.enqueue(make_dummy_pkt(SubbandLayer::L1_Mid,    1150u), t_ns);
+        for (int i = 0; i < 19; ++i) pacer.enqueue(make_dummy_pkt(SubbandLayer::L2_Detail, 1150u), t_ns);
+
+        size_t calls = 0u;
+        pacer.pump_quantum(t_ns, [&](const uint8_t*, size_t, uint8_t) {
+            ++calls;
+            return (calls == 8u) ? CapacityPacedTxQueue::SendResult::WouldBlock
+                                 : CapacityPacedTxQueue::SendResult::SentOk;
+        });
+        // 7 packets sent (6 U0 + 1 U1), 8th returned EAGAIN -> all 19 L2 shed immediately, while remaining 11 U1 survive!
+        ULLC_CHECK(pacer.shed_l2_packets() == 19u);
+        ULLC_CHECK(pacer.recommend_ref_excludes_l2());
+        ULLC_CHECK(pacer.queued_packets(1) == 11u && pacer.queued_packets(2) == 0u);
+    }
+
+    // Case C: 8.0 ms deadline & new-frame boundary shed stale L2 before fresh U0 enters socket
+    {
+        CapacityPacedTxQueue pacer(50'000'000ULL);
+        const int64_t t0 = 3'000'000'000LL;
+        for (int i = 0; i < 10; ++i) pacer.enqueue(make_dummy_pkt(SubbandLayer::L2_Detail, 1150u), t0);
+        pacer.pump_quantum(t0 + 9'000'000LL, [&](const uint8_t*, size_t, uint8_t) {
+            return CapacityPacedTxQueue::SendResult::SentOk;
+        });
+        ULLC_CHECK(pacer.shed_l2_packets() == 10u && pacer.empty());
+    }
+    std::printf("[PASS] T16: test_t16_capacity_paced_tx_queue_and_pre_driver_l2_shedding (0.5 ms pacing, Q0->Q1->Q2, pre-driver L2 shed)\n");
+}
+
 } // namespace
 
 int main() {
@@ -773,6 +1117,9 @@ int main() {
     test_t11_gilbert_elliott_burst_loss_isolation();
     test_t12_wmm_out_of_order_and_uep_l2_drop();
     test_t13_adaptive_isp_pre_ignition_tracker();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2 & GATE M3 (T01..T13) TESTS PASSED\n");
+    test_t14_non_reference_l2_zero_drift_under_cs0_loss();
+    test_t15_2d_tally_dscp_and_ampdu_safe_policy();
+    test_t16_capacity_paced_tx_queue_and_pre_driver_l2_shedding();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3 & PRE-M4 (T01..T16) TESTS PASSED\n");
     return 0;
 }

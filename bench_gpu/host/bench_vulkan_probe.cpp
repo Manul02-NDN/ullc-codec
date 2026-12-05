@@ -339,32 +339,36 @@ int main(int argc, char** argv) {
     };
 
     VkShaderModule shader_mod = VK_NULL_HANDLE, mod_edct = VK_NULL_HANDLE, mod_probe = VK_NULL_HANDLE;
-    VkShaderModule mod_me = VK_NULL_HANDLE, mod_qbatch = VK_NULL_HANDLE, mod_recon = VK_NULL_HANDLE;
+    VkShaderModule mod_pyr4 = VK_NULL_HANDLE, mod_me = VK_NULL_HANDLE, mod_qbatch = VK_NULL_HANDLE, mod_recon = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE, pipe_edct = VK_NULL_HANDLE, pipe_probe = VK_NULL_HANDLE;
-    VkPipeline pipe_me = VK_NULL_HANDLE, pipe_qbatch = VK_NULL_HANDLE, pipe_recon = VK_NULL_HANDLE;
+    VkPipeline pipe_pyr4 = VK_NULL_HANDLE, pipe_me = VK_NULL_HANDLE, pipe_qbatch = VK_NULL_HANDLE, pipe_recon = VK_NULL_HANDLE;
     ULLC_VK_CHECK(make_pipe(ullc::kObmcFdctProbeSpv,    ullc::kObmcFdctProbeSpvWordCount,    shader_mod, pipeline));
     ULLC_VK_CHECK(make_pipe(ullc::kEdctOnlySpv,         ullc::kEdctOnlySpvWordCount,         mod_edct,   pipe_edct));
     ULLC_VK_CHECK(make_pipe(ullc::kProbeOnlySpv,        ullc::kProbeOnlySpvWordCount,        mod_probe,  pipe_probe));
+    ULLC_VK_CHECK(make_pipe(ullc::kPyr4CoarseMeSpv,     ullc::kPyr4CoarseMeSpvWordCount,     mod_pyr4,   pipe_pyr4));
     ULLC_VK_CHECK(make_pipe(ullc::kMeObmcSpv,           ullc::kMeObmcSpvWordCount,           mod_me,     pipe_me));
     ULLC_VK_CHECK(make_pipe(ullc::kQuantBatchSpv,       ullc::kQuantBatchSpvWordCount,       mod_qbatch, pipe_qbatch));
     ULLC_VK_CHECK(make_pipe(ullc::kSlotReconDeblockSpv, ullc::kSlotReconDeblockSpvWordCount, mod_recon,  pipe_recon));
 
-    BufferAlloc dev_frame_bank{}, dev_mv_scratch{};
+    BufferAlloc dev_frame_bank{}, dev_pyr_scratch{}, dev_mv_scratch{};
     ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_frame_bank));
-    ULLC_VK_CHECK(create_buffer(dev, mem_props, 65536u,
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, 262144u,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_pyr_scratch));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, 98304u,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_mv_scratch));
 
-    VkDescriptorPoolSize pool_sizes[2]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}};
-    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 4, 2, pool_sizes};
+    VkDescriptorPoolSize pool_sizes[2]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 15}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 5}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 5, 2, pool_sizes};
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     ULLC_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool));
 
-    VkDescriptorSetLayout layouts[4]{dsl, dsl, dsl, dsl};
-    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 4, layouts};
-    VkDescriptorSet dsets[4]{}; // 0=32-strp, 1=1-line, 2=ME+OBMC (frame_bank->dev_in), 3=Quant+Recon (frame_bank + dev_out -> stg_out)
+    VkDescriptorSetLayout layouts[5]{dsl, dsl, dsl, dsl, dsl};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 5, layouts};
+    VkDescriptorSet dsets[5]{}; // 0=32-strp, 1=1-line, 2=ME+OBMC, 3=Quant+Recon, 4=Pyr4CoarseMe
     ULLC_VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, dsets));
 
     for (int m = 0; m < 2; ++m) {
@@ -401,14 +405,20 @@ int main(int argc, char** argv) {
             {stg_out.buf,        0, VK_WHOLE_SIZE},
             {buf_param.buf,      0, VK_WHOLE_SIZE}
         };
-        VkWriteDescriptorSet w23[8]{};
+        VkDescriptorBufferInfo db4[4]{
+            {dev_frame_bank.buf,  0, VK_WHOLE_SIZE},
+            {dev_pyr_scratch.buf, 0, VK_WHOLE_SIZE},
+            {dev_mv_scratch.buf,  0, VK_WHOLE_SIZE},
+            {buf_param.buf,       0, VK_WHOLE_SIZE}
+        };
+        VkWriteDescriptorSet w234[12]{};
         for (uint32_t b = 0; b < 4u; ++b) {
-            w23[b]     = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[2], b, 0, 1,
-                          (b == 3u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &db2[b], nullptr};
-            w23[4 + b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[3], b, 0, 1,
-                          (b == 3u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &db3[b], nullptr};
+            const VkDescriptorType dt = (b == 3u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w234[b]     = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[2], b, 0, 1, dt, nullptr, &db2[b], nullptr};
+            w234[4 + b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[3], b, 0, 1, dt, nullptr, &db3[b], nullptr};
+            w234[8 + b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[4], b, 0, 1, dt, nullptr, &db4[b], nullptr};
         }
-        vkUpdateDescriptorSets(dev, 8, w23, 0, nullptr);
+        vkUpdateDescriptorSets(dev, 12, w234, 0, nullptr);
     }
 
     VkCommandPoolCreateInfo cp_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
@@ -716,17 +726,26 @@ int main(int argc, char** argv) {
             VkCommandBuffer c = cmds[2];
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
             ULLC_VK_CHECK(vkBeginCommandBuffer(c, &bi));
-            vkCmdResetQueryPool(c, qpool, 0, 5);
+            vkCmdResetQueryPool(c, qpool, 0, 6);
             VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
 
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 0);
-            // Stage 0: 9-pt int + 8-pt 1/4-pel ME + 5-tap 14b Wiener OBMC (4080 WGs)
+            // Stage 0a: 1/4-Scale (480x272) Box-Pyramid Downsample (510 WGs) + +-64 px Hierarchical Coarse ME (1020 WGs)
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_pyr4);
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[4], 0, nullptr);
+            vkCmdDispatch(c, 510u, 1, 1);
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+            vkCmdDispatch(c, 1020u, 1, 1);
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
+
+            // Stage 0b: Center-Shifted 44x24 Shared-Tile Fine 1/4-pel ME + 5-Tap 14b Wiener OBMC (4080 WGs)
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_me);
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[2], 0, nullptr);
             vkCmdDispatch(c, kTotalSb, 1, 1);
             vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
 
             // Stage 1: Decoupled E-DCT (4080 WGs) + 1/4 Row-Stratified Latin Probe (1020 WGs)
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[0], 0, nullptr);
@@ -736,39 +755,41 @@ int main(int argc, char** argv) {
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
             vkCmdDispatch(c, kTotalSb >> 2u, 1, 1);
             vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 3);
 
             // Stage 2: Batch 0 Quantize+RDO (`540` WGs of B=8 -> HOST_VISIBLE RAM before Timeline Semaphore #1!)
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[3], 0, nullptr);
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_qbatch);
             vkCmdDispatch(c, 540u, 1, 1);
             vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 3);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 4);
 
             // Stage 3: Optimistic Tail Slot Reconstruction (`batches 1..7` Quantize + Full-Frame 4080-WG Dequant + IDCT + Pred + Deblock8x8!)
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon);
             vkCmdDispatch(c, kTotalSb, 1, 1);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 4);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 5);
 
             ULLC_VK_CHECK(vkEndCommandBuffer(c));
         }
 
-        std::vector<double> me_v, ep_v, q0_v, rc_v, clk_v;
+        std::vector<double> py_v, me_v, ep_v, q0_v, rc_v, clk_v;
         VkSubmitInfo si_fp{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
         for (int it = 0; it < 60; ++it) {
             ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
             ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_fp, fence));
             ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
             if (it >= 10) {
-                uint64_t ts[5]{};
-                if (vkGetQueryPoolResults(dev, qpool, 0, 5, sizeof(ts), ts, sizeof(uint64_t),
+                uint64_t ts[6]{};
+                if (vkGetQueryPoolResults(dev, qpool, 0, 6, sizeof(ts), ts, sizeof(uint64_t),
                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
-                    ts[4] >= ts[0]) {
+                    ts[5] >= ts[0]) {
                     const double per = static_cast<double>(dp.limits.timestampPeriod) * 1e-3;
-                    const double t_me = static_cast<double>(ts[1] - ts[0]) * per;
-                    const double t_ep = static_cast<double>(ts[2] - ts[1]) * per;
-                    const double t_q0 = static_cast<double>(ts[3] - ts[2]) * per;
-                    const double t_rc = static_cast<double>(ts[4] - ts[3]) * per;
+                    const double t_py = static_cast<double>(ts[1] - ts[0]) * per;
+                    const double t_me = static_cast<double>(ts[2] - ts[1]) * per;
+                    const double t_ep = static_cast<double>(ts[3] - ts[2]) * per;
+                    const double t_q0 = static_cast<double>(ts[4] - ts[3]) * per;
+                    const double t_rc = static_cast<double>(ts[5] - ts[4]) * per;
+                    py_v.push_back(t_py);
                     me_v.push_back(t_me);
                     ep_v.push_back(t_ep);
                     q0_v.push_back(t_q0);
@@ -778,12 +799,14 @@ int main(int argc, char** argv) {
             }
         }
         const double c_mhz = percentile_us(clk_v, 50.0);
+        const double u_py  = percentile_us(py_v,  50.0);
         const double u_me  = percentile_us(me_v,  50.0);
         const double u_ep  = percentile_us(ep_v,  50.0);
         const double u_q0  = percentile_us(q0_v,  50.0);
         const double u_rc  = percentile_us(rc_v,  50.0);
-        std::printf("[Full GPU Pipe] (clk=%.0f MHz) ME+OBMC=%.1f us (%.3f Mc) | EDCT+Prb=%.1f us (%.3f Mc) | t_q[0]=%.1f us (%.3f Mc) | TailRecon+Deblk=%.1f us (%.3f Mc)\n",
+        std::printf("[Full GPU Pipe] (clk=%.0f MHz) Pyr4(±64px)=%.1f us (%.3f Mc) | ShiftedME+OBMC=%.1f us (%.3f Mc) | EDCT+Prb=%.1f us (%.3f Mc) | t_q[0]=%.1f us (%.3f Mc) | TailRecon=%.1f us (%.3f Mc)\n",
                     c_mhz,
+                    u_py, u_py * c_mhz * 1e-6,
                     u_me, u_me * c_mhz * 1e-6,
                     u_ep, u_ep * c_mhz * 1e-6,
                     u_q0, u_q0 * c_mhz * 1e-6,
@@ -948,18 +971,21 @@ int main(int argc, char** argv) {
     vkDestroyPipeline(dev, pipe_recon, nullptr);
     vkDestroyPipeline(dev, pipe_qbatch, nullptr);
     vkDestroyPipeline(dev, pipe_me, nullptr);
+    vkDestroyPipeline(dev, pipe_pyr4, nullptr);
     vkDestroyPipeline(dev, pipe_probe, nullptr);
     vkDestroyPipeline(dev, pipe_edct, nullptr);
     vkDestroyPipeline(dev, pipeline, nullptr);
     vkDestroyShaderModule(dev, mod_recon, nullptr);
     vkDestroyShaderModule(dev, mod_qbatch, nullptr);
     vkDestroyShaderModule(dev, mod_me, nullptr);
+    vkDestroyShaderModule(dev, mod_pyr4, nullptr);
     vkDestroyShaderModule(dev, mod_probe, nullptr);
     vkDestroyShaderModule(dev, mod_edct, nullptr);
     vkDestroyShaderModule(dev, shader_mod, nullptr);
     vkDestroyPipelineLayout(dev, pipe_layout, nullptr);
     vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
     destroy_buffer(dev, dev_mv_scratch);
+    destroy_buffer(dev, dev_pyr_scratch);
     destroy_buffer(dev, dev_frame_bank);
     destroy_buffer(dev, buf_param);
     destroy_buffer(dev, coh_probe);

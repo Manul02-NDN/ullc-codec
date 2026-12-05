@@ -128,6 +128,10 @@ void main() {
         if (sb_idx >= 540u) {
             quant_packed[base_off + g * 16u + sub_lane] = int(pack_i16_pair(q0, q1));
         }
+        // Normative `ref_excludes_l2` (bit 7 of u_dims.w): exclude L2 from ReferenceSlotBank while keeping L2 in QuantOut!
+        if (lay == 2u && ((u_dims.w & 0x80u) != 0u)) {
+            rc0 = 0; rc1 = 0;
+        }
 
         // Scatter dequantized coefficients back into 12 x 8x8 blocks (using atomicOr into zeroed s_packed16)
         uint pos = is_uv ? s_pos_of_rank[(g - 16u) * 8u + (sub_lane >> 1u)] : s_pos_of_rank[g * 4u + r];

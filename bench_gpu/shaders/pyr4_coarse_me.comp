@@ -1,0 +1,153 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// ULLC Gate M2/M3 Stage 0a — 1/4-Scale (480x272) Box-Pyramid + Hierarchical +-64 px Full-Pel Coarse Motion Estimator
+// Solves the +-4.5 px kinematic wall of a static 44x24 tile on walking/gesturing subjects (10.8 px/frame) & d=7 S_anchor parallax!
+// Mode (u_dims.w >> 24 == 0): 510 WGs x 64 threads downsample Cur & Ref 1920x1088 Luma -> 480x272 1/4 pyramid (130.5 KB in L2!).
+// Mode (u_dims.w >> 24 == 1): 1020 WGs x 64 threads (4 SBs per WG, 1 Valhall 16-lane subgroup per 8x4 pyramid superblock!)
+//   executes a 2-step coarse-to-fine search across +-16 pyr-px == +-64 full-pel pixels around GMC/anchor predictor,
+//   writing integer full-pel tile-shift vectors `(vx_px, vy_px)` into `mv_scratch[4080]` for `me_obmc.comp`!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer FrameBank {
+    uint yuv_words[];
+};
+
+layout(set = 0, binding = 1, std430) buffer PyrScratch {
+    uint pyr_words[]; // [0 .. 32639]: Cur 480x272 u8; [32640 .. 65279]: Ref 480x272 u8 (total 261 KB, 100% L2-resident!)
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer CoarseMvOut {
+    int coarse_mv_packed[]; // [0 .. 4079]: packed full-pel (vx_int16, vy_int16) in [-64..+64]
+};
+
+layout(set = 0, binding = 3, std140) uniform ProbeParams {
+    uvec4 u_dims;
+    uvec4 u_inv_delta_y_q16[6];
+    uvec4 u_delta_y_q4[6];
+    uvec4 u_inv_delta_uv_q16[6];
+    uvec4 u_delta_uv_q4[6];
+    uvec4 u_xi_theta_q16;
+    vec4  u_lambda_fdct_y[2];
+    vec4  u_lambda_fdct_uv[2];
+    uvec4 u_rans_lut[16];
+    uvec4 u_pos_of_rank[4];
+};
+
+const uint kRefWordOff  = 783360u;
+const uint kPyrRefWords = 32640u; // 480 * 272 / 4
+
+shared ivec2 s_grid16[16];
+shared ivec2 s_fine9[9];
+
+uint box4x4_byte(uint base_w, uint px4, uint py4) {
+    uint sum = 0u;
+    for (uint r = 0u; r < 4u; ++r) {
+        uint w = yuv_words[base_w + (((py4 + r) * 1920u + px4) >> 2u)];
+        sum += (w & 0xFFu) + ((w >> 8u) & 0xFFu) + ((w >> 16u) & 0xFFu) + (w >> 24u);
+    }
+    return (sum + 8u) >> 4u;
+}
+
+int load_pyr_u8(uint base_w, int x, int y) {
+    int cx = clamp(x, 0, 479);
+    int cy = clamp(y, 0, 271);
+    uint bidx = uint(cy * 480 + cx);
+    uint w = pyr_words[base_w + (bidx >> 2u)];
+    return int((w >> ((bidx & 3u) * 8u)) & 0xFFu);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (gl_NumWorkGroups.x == 510u) {
+        // Pass 0 (510 WGs): Downsample Cur + Ref 1920x1088 -> 480x272 (32,640 packed 4-pixel words = 127.5 KB each in L2!)
+        uint out_w_idx = gl_WorkGroupID.x * 64u + tid;
+        if (out_w_idx >= kPyrRefWords) return;
+        uint py  = out_w_idx / 120u;          // 120 uint32 words per 480-px row
+        uint px0 = (out_w_idx % 120u) * 4u;   // 4 pyramid pixels
+
+        uint c0 = box4x4_byte(0u,          (px0 + 0u) * 4u, py * 4u);
+        uint c1 = box4x4_byte(0u,          (px0 + 1u) * 4u, py * 4u);
+        uint c2 = box4x4_byte(0u,          (px0 + 2u) * 4u, py * 4u);
+        uint c3 = box4x4_byte(0u,          (px0 + 3u) * 4u, py * 4u);
+        pyr_words[out_w_idx] = c0 | (c1 << 8u) | (c2 << 16u) | (c3 << 24u);
+
+        uint r0 = box4x4_byte(kRefWordOff, (px0 + 0u) * 4u, py * 4u);
+        uint r1 = box4x4_byte(kRefWordOff, (px0 + 1u) * 4u, py * 4u);
+        uint r2 = box4x4_byte(kRefWordOff, (px0 + 2u) * 4u, py * 4u);
+        uint r3 = box4x4_byte(kRefWordOff, (px0 + 3u) * 4u, py * 4u);
+        pyr_words[kPyrRefWords + out_w_idx] = r0 | (r1 << 8u) | (r2 << 16u) | (r3 << 24u);
+        return;
+    }
+
+    // Pass 1: Coarse Hierarchical ME on 480x272 pyramid (1020 WGs x 4 subgroups = 4080 SBs, ZERO barriers inside search!)
+    if (tid == 0u) {
+        // Step 1: Wide +-16 pyr-px (== +-64 full-pel px!) sparse 4x4 grid (stride 4 pyr-px = 16 full-pel px)
+        s_grid16[ 0] = ivec2(  0,   0); s_grid16[ 1] = ivec2( -4,   0); s_grid16[ 2] = ivec2(  4,   0); s_grid16[ 3] = ivec2(  0,  -4);
+        s_grid16[ 4] = ivec2(  0,   4); s_grid16[ 5] = ivec2( -8,   0); s_grid16[ 6] = ivec2(  8,   0); s_grid16[ 7] = ivec2(  0,  -8);
+        s_grid16[ 8] = ivec2(  0,   8); s_grid16[ 9] = ivec2(-12,   0); s_grid16[10] = ivec2( 12,   0); s_grid16[11] = ivec2(-16,   0);
+        s_grid16[12] = ivec2( 16,   0); s_grid16[13] = ivec2( -6,  -6); s_grid16[14] = ivec2(  6,  -6); s_grid16[15] = ivec2(  0,  12);
+        // Step 2 + 3: +-2 then +-1 pyr-px diamond/square refinement -> exact 1 pyr-px == 4 full-pel px precision across [-64..+64]!
+        s_fine9[0] = ivec2( 0,  0); s_fine9[1] = ivec2(-1,  0); s_fine9[2] = ivec2( 1,  0);
+        s_fine9[3] = ivec2( 0, -1); s_fine9[4] = ivec2( 0,  1); s_fine9[5] = ivec2(-1, -1);
+        s_fine9[6] = ivec2( 1, -1); s_fine9[7] = ivec2(-1,  1); s_fine9[8] = ivec2( 1,  1);
+    }
+    barrier();
+
+    uint cluster = tid >> 4u;       // 0..3 -> 4 superblocks per workgroup!
+    uint lane16  = tid & 15u;       // 0..15 -> 2 pixels per lane = all 32 pixels of the 8x4 pyramid superblock!
+    uint sb_idx  = gl_WorkGroupID.x * 4u + cluster;
+    if (sb_idx >= u_dims.x * u_dims.y) return;
+
+    int sbx = int(sb_idx % u_dims.x);
+    int sby = int(sb_idx / u_dims.x);
+    int px  = sbx * 8 + int((lane16 & 3u) * 2u);
+    int py  = sby * 4 + int(lane16 >> 2u);
+
+    int c0 = load_pyr_u8(0u, px + 0, py);
+    int c1 = load_pyr_u8(0u, px + 1, py);
+
+    // Stage 1: +-16 pyr-px (== +-64 full-pel px) wide grid
+    uint best_s1 = 0xFFFFFFFFu;
+    for (uint i = 0u; i < 16u; ++i) {
+        int dx = s_grid16[i].x, dy = s_grid16[i].y;
+        uint sad = uint(abs(c0 - load_pyr_u8(kPyrRefWords, px + 0 + dx, py + dy))
+                      + abs(c1 - load_pyr_u8(kPyrRefWords, px + 1 + dx, py + dy)));
+        uint pk = (subgroupAdd(sad) << 8u) | i;
+        if (pk < best_s1) best_s1 = pk;
+    }
+    int bx = s_grid16[best_s1 & 0xFFu].x;
+    int by = s_grid16[best_s1 & 0xFFu].y;
+
+    // Stage 2: +-2 pyr-px (== +-8 full-pel px) step
+    uint best_s2 = (best_s1 & 0xFFFFFF00u);
+    for (uint i = 1u; i < 9u; ++i) {
+        int dx = bx + s_fine9[i].x * 2, dy = by + s_fine9[i].y * 2;
+        uint sad = uint(abs(c0 - load_pyr_u8(kPyrRefWords, px + 0 + dx, py + dy))
+                      + abs(c1 - load_pyr_u8(kPyrRefWords, px + 1 + dx, py + dy)));
+        uint pk = (subgroupAdd(sad) << 8u) | i;
+        if (pk < best_s2) best_s2 = pk;
+    }
+    uint w2 = best_s2 & 0xFFu;
+    if (w2 > 0u) { bx += s_fine9[w2].x * 2; by += s_fine9[w2].y * 2; }
+
+    // Stage 3: +-1 pyr-px (== +-4 full-pel px) step -> hands off cleanly to `me_obmc.comp`'s +-4 px + 1/4-pel tile!
+    uint best_s3 = (best_s2 & 0xFFFFFF00u);
+    for (uint i = 1u; i < 9u; ++i) {
+        int dx = bx + s_fine9[i].x, dy = by + s_fine9[i].y;
+        uint sad = uint(abs(c0 - load_pyr_u8(kPyrRefWords, px + 0 + dx, py + dy))
+                      + abs(c1 - load_pyr_u8(kPyrRefWords, px + 1 + dx, py + dy)));
+        uint pk = (subgroupAdd(sad) << 8u) | i;
+        if (pk < best_s3) best_s3 = pk;
+    }
+    uint w3 = best_s3 & 0xFFu;
+    if (w3 > 0u) { bx += s_fine9[w3].x; by += s_fine9[w3].y; }
+
+    if (lane16 == 0u) {
+        int vx_full = clamp(bx * 4, -64, 64);
+        int vy_full = clamp(by * 4, -64, 64);
+        coarse_mv_packed[sb_idx] = int((uint(vx_full) & 0xFFFFu) | (uint(vy_full) << 16u));
+    }
+}

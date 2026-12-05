@@ -1,0 +1,332 @@
+#include <algorithm>
+#include <arpa/inet.h>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
+namespace {
+
+constexpr uint32_t kProbeMagic    = 0x344D5042u; // "BPM4"
+constexpr uint32_t kPhaseEndMagic = 0xFFFFFFFFu;
+constexpr uint32_t kMaxPhases     = 5u;
+
+inline uint64_t mono_ns() noexcept {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+inline uint16_t read_u16_le(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(uint16_t(p[0]) | (uint16_t(p[1]) << 8u));
+}
+
+inline uint32_t read_u32_le(const uint8_t* p) noexcept {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
+}
+
+struct FrameWindow {
+    uint64_t first_rx_ns      = 0ull;
+    uint64_t last_rx_ns       = 0ull;
+    uint64_t last_u0u1_rx_ns  = 0ull;
+    uint16_t expected_pkts    = 0u;
+    uint16_t rx_pkts          = 0u;
+    uint16_t rx_u0u1_pkts     = 0u;
+    uint16_t exp_u0u1_pkts    = 0u;
+};
+
+struct PhaseStats {
+    size_t   rx_pkts_sub[4]{};   // 0=U0, 1=U1, 2=U2, 3=Repair
+    size_t   dscp_preserved[4]{};
+    size_t   dscp_bleached0[4]{};
+    uint8_t  last_rx_dscp[4]{};
+    uint8_t  last_tx_dscp[4]{};
+
+    uint64_t prev_rx_ns          = 0ull;
+    uint32_t cur_ampdu_train     = 0u;
+    std::vector<uint32_t> ampdu_trains;       // consecutive packets arriving within <= 35 us (1 Wi-Fi A-MPDU!)
+    std::vector<uint32_t> u0_ampdu_trains;    // A-MPDU trains specifically during U0 sublayer!
+    uint64_t prev_u0_rx_ns       = 0ull;
+    uint32_t cur_u0_train        = 0u;
+
+    bool     has_seq             = false;
+    uint32_t max_seq             = 0u;
+    uint32_t min_seq             = 0u;
+    size_t   out_of_order_pkts   = 0u;
+    size_t   max_burst_gap       = 0u;
+    size_t   gaps_gt_25ms        = 0u;
+    size_t   gaps_gt_80ms        = 0u; // AWDL 100-150 ms off-channel blackout signature!
+    double   max_silence_ms      = 0.0;
+
+    std::map<uint32_t, FrameWindow> frames;
+};
+
+double pct(std::vector<double>& v, double p) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t idx = std::min<size_t>(v.size() - 1u, static_cast<size_t>((p / 100.0) * double(v.size())));
+    return v[idx];
+}
+
+double mean_u32(const std::vector<uint32_t>& v) {
+    if (v.empty()) return 0.0;
+    uint64_t s = 0ull;
+    for (uint32_t x : v) s += x;
+    return static_cast<double>(s) / static_cast<double>(v.size());
+}
+
+uint32_t pct_u32(std::vector<uint32_t> v, double p) {
+    if (v.empty()) return 0u;
+    std::sort(v.begin(), v.end());
+    const size_t idx = std::min<size_t>(v.size() - 1u, static_cast<size_t>((p / 100.0) * double(v.size())));
+    return v[idx];
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+#if defined(__linux__)
+    {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        for (int c = 4; c < 8; ++c) CPU_SET(c, &mask);
+        (void)::sched_setaffinity(0, sizeof(mask), &mask);
+    }
+#endif
+    uint16_t listen_port    = 51220u;
+    int      idle_timeout_s = 10;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            listen_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--timeout-sec") == 0 && i + 1 < argc) {
+            idle_timeout_s = std::max(2, std::atoi(argv[++i]));
+        }
+    }
+
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        std::perror("socket");
+        return 1;
+    }
+
+    const int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    const int rcvbuf = 4 * 1024 * 1024;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+    bool has_recvtos = false;
+#if defined(IP_RECVTOS)
+    if (::setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof(one)) == 0) {
+        has_recvtos = true;
+    }
+#endif
+
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(listen_port);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::perror("bind");
+        ::close(fd);
+        return 1;
+    }
+
+    std::printf("[Gate M4 BurstProbe RX] Listening on UDP *:%u | IP_RECVTOS=%s | IdleTimeout=%d s\n",
+                unsigned(listen_port), has_recvtos ? "ENABLED" : "UNAVAILABLE", idle_timeout_s);
+    std::fflush(stdout);
+
+    std::array<PhaseStats, kMaxPhases> stats{};
+    bool started = false;
+    uint64_t last_pkt_ns = mono_ns();
+
+    uint8_t buf[2048];
+    alignas(8) uint8_t cbuf[256];
+
+    while (true) {
+        pollfd pfd{fd, POLLIN, 0};
+        const int wait_ms = started ? 1500 : (idle_timeout_s * 1000);
+        const int prc = ::poll(&pfd, 1, wait_ms);
+        if (prc == 0) {
+            if (started || (mono_ns() - last_pkt_ns) >= static_cast<uint64_t>(idle_timeout_s) * 1'000'000'000ULL) {
+                break;
+            }
+            continue;
+        }
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        iovec iov{buf, sizeof(buf)};
+        msghdr msg{};
+        msg.msg_iov        = &iov;
+        msg.msg_iovlen     = 1;
+        msg.msg_control    = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+
+        const ssize_t n = ::recvmsg(fd, &msg, 0);
+        const uint64_t rx_ns = mono_ns();
+        if (n < 32) continue;
+        if (read_u32_le(buf + 0u) != kProbeMagic) continue;
+
+        const uint32_t phase_id = read_u32_le(buf + 4u);
+        if (phase_id == kPhaseEndMagic) {
+            break;
+        }
+        if (phase_id >= kMaxPhases) continue;
+
+        started     = true;
+        last_pkt_ns = rx_ns;
+
+        uint8_t rx_tos = 0u;
+        for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
+#if defined(IP_RECVTOS)
+            if (cm->cmsg_level == IPPROTO_IP && (cm->cmsg_type == IP_RECVTOS
+#if defined(IP_TOS)
+                || cm->cmsg_type == IP_TOS
+#endif
+            )) {
+                rx_tos = *reinterpret_cast<const uint8_t*>(CMSG_DATA(cm));
+            }
+#endif
+        }
+        const uint8_t rx_dscp = rx_tos >> 2u;
+
+        const uint32_t frame_id = read_u32_le(buf +  8u);
+        const uint16_t tot_f    = read_u16_le(buf + 14u);
+        const uint8_t  sub      = std::min<uint8_t>(3u, buf[16]);
+        const uint8_t  tx_dscp  = buf[17];
+        const uint32_t seq      = read_u32_le(buf + 28u);
+
+        PhaseStats& ps = stats[phase_id];
+        ++ps.rx_pkts_sub[sub];
+        ps.last_tx_dscp[sub] = tx_dscp;
+        ps.last_rx_dscp[sub] = rx_dscp;
+        if (rx_dscp == tx_dscp) ++ps.dscp_preserved[sub];
+        if (tx_dscp != 0u && rx_dscp == 0u) ++ps.dscp_bleached0[sub];
+
+        // Inter-packet arrival & Wi-Fi A-MPDU micro-train detection (<= 35 us = unpacked from same hardware A-MPDU!)
+        if (ps.prev_rx_ns != 0ull) {
+            const uint64_t dt_ns = rx_ns - ps.prev_rx_ns;
+            const double   dt_ms = static_cast<double>(dt_ns) * 1e-6;
+            if (dt_ms > ps.max_silence_ms) ps.max_silence_ms = dt_ms;
+            if (dt_ms >= 25.0) ++ps.gaps_gt_25ms;
+            if (dt_ms >= 80.0) ++ps.gaps_gt_80ms;
+
+            if (dt_ns <= 35'000ULL) {
+                ++ps.cur_ampdu_train;
+            } else {
+                ps.ampdu_trains.push_back(ps.cur_ampdu_train);
+                ps.cur_ampdu_train = 1u;
+            }
+        } else {
+            ps.cur_ampdu_train = 1u;
+        }
+        ps.prev_rx_ns = rx_ns;
+
+        if (sub == 0u) {
+            if (ps.prev_u0_rx_ns != 0ull && (rx_ns - ps.prev_u0_rx_ns) <= 35'000ULL) {
+                ++ps.cur_u0_train;
+            } else {
+                if (ps.cur_u0_train > 0u) ps.u0_ampdu_trains.push_back(ps.cur_u0_train);
+                ps.cur_u0_train = 1u;
+            }
+            ps.prev_u0_rx_ns = rx_ns;
+        }
+
+        if (!ps.has_seq) {
+            ps.has_seq = true;
+            ps.min_seq = seq;
+            ps.max_seq = seq;
+        } else {
+            if (seq < ps.max_seq) {
+                ++ps.out_of_order_pkts;
+            } else if (seq > ps.max_seq + 1u) {
+                ps.max_burst_gap = std::max<size_t>(ps.max_burst_gap, static_cast<size_t>(seq - ps.max_seq - 1u));
+                ps.max_seq = seq;
+            } else {
+                ps.max_seq = seq;
+            }
+        }
+
+        FrameWindow& fw = ps.frames[frame_id];
+        if (fw.expected_pkts == 0u) {
+            fw.expected_pkts = tot_f;
+            fw.first_rx_ns   = rx_ns;
+        } else {
+            fw.first_rx_ns   = std::min(fw.first_rx_ns, rx_ns);
+        }
+        fw.last_rx_ns = std::max(fw.last_rx_ns, rx_ns);
+        ++fw.rx_pkts;
+        if (sub != 2u) { // U0, U1, or UrgentRepair
+            fw.last_u0u1_rx_ns = std::max(fw.last_u0u1_rx_ns, rx_ns);
+            ++fw.rx_u0u1_pkts;
+        }
+    }
+
+    ::close(fd);
+
+    static const char* kPhaseNames[kMaxPhases] = {
+        "P0_FlatCS4_Paced",
+        "P1_VoU0_CS6_CS4_CS0",
+        "P2_SafeAmpdu_Def",
+        "P3_Unpaced_BurstDump",
+        "P4_PreviewOffAir_Tally"
+    };
+
+    std::printf("\n==================== GATE M4 ULLC BURST PROBE RADIO REPORT ====================\n");
+    for (uint32_t pid = 0u; pid < kMaxPhases; ++pid) {
+        PhaseStats& ps = stats[pid];
+        if (ps.cur_ampdu_train > 0u) ps.ampdu_trains.push_back(ps.cur_ampdu_train);
+        if (ps.cur_u0_train > 0u)    ps.u0_ampdu_trains.push_back(ps.cur_u0_train);
+
+        const size_t rx_tot = ps.rx_pkts_sub[0] + ps.rx_pkts_sub[1] + ps.rx_pkts_sub[2] + ps.rx_pkts_sub[3];
+        if (rx_tot == 0u) continue;
+
+        const size_t exp_tot = ps.has_seq ? static_cast<size_t>(ps.max_seq - ps.min_seq + 1u) : rx_tot;
+        const double loss_pct = (exp_tot > rx_tot) ? (100.0 * double(exp_tot - rx_tot) / double(exp_tot)) : 0.0;
+
+        std::vector<double> span_all_ms, span_u0u1_ms;
+        for (const auto& kv : ps.frames) {
+            const FrameWindow& fw = kv.second;
+            if (fw.rx_pkts >= 2u) {
+                span_all_ms.push_back(static_cast<double>(fw.last_rx_ns - fw.first_rx_ns) * 1e-6);
+            }
+            if (fw.rx_u0u1_pkts >= 2u) {
+                span_u0u1_ms.push_back(static_cast<double>(fw.last_u0u1_rx_ns - fw.first_rx_ns) * 1e-6);
+            }
+        }
+
+        std::printf("\n[%s] RX=%zu/%zu pkts (loss=%.2f%%, max_burst_loss=%zu, OoO=%zu) | Silence max=%.2f ms (>=25ms:%zu, >=80ms AWDL:%zu)\n",
+                    kPhaseNames[pid], rx_tot, exp_tot, loss_pct, ps.max_burst_gap, ps.out_of_order_pkts,
+                    ps.max_silence_ms, ps.gaps_gt_25ms, ps.gaps_gt_80ms);
+        std::printf("  [Frame Span ] U0+U1 Critical Span: P50=%.2f ms, P95=%.2f ms, P99=%.2f ms | Full(incl L2): P50=%.2f ms, P95=%.2f ms\n",
+                    pct(span_u0u1_ms, 50.0), pct(span_u0u1_ms, 95.0), pct(span_u0u1_ms, 99.0),
+                    pct(span_all_ms, 50.0), pct(span_all_ms, 95.0));
+        std::printf("  [A-MPDU Trn ] All-Pkts (<=35us): mean=%.2f pkts/burst (P90=%u) | U0-Sublayer: mean=%.2f pkts/burst (P90=%u)\n",
+                    mean_u32(ps.ampdu_trains), pct_u32(ps.ampdu_trains, 90.0),
+                    mean_u32(ps.u0_ampdu_trains), pct_u32(ps.u0_ampdu_trains, 90.0));
+        std::printf("  [DSCP Check ] ");
+        static const char* kSubLbl[4] = {"U0", "U1", "U2", "Rep"};
+        for (int s = 0; s < 4; ++s) {
+            if (ps.rx_pkts_sub[s] == 0u) continue;
+            const double keep = 100.0 * double(ps.dscp_preserved[s]) / double(ps.rx_pkts_sub[s]);
+            std::printf("%s(tx=%u->rx=%u, keep=%.0f%%, n=%zu) ",
+                        kSubLbl[s], unsigned(ps.last_tx_dscp[s]), unsigned(ps.last_rx_dscp[s]), keep, ps.rx_pkts_sub[s]);
+        }
+        std::printf("\n");
+    }
+    std::printf("===============================================================================\n");
+    return started ? 0 : 2;
+}

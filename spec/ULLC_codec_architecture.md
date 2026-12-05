@@ -82,8 +82,8 @@ To prevent `±18%` `30 Hz` $\Delta^*$ pumping when a `1–2` row horizontal forc
    Because wireless receiver acknowledgments `C(t)` return `3–6 ms` later, waiting for `C(t)` before reconstructing the reference slot would inject `~0.66–0.85 ms` directly onto the critical path of frame `t + 1`. Instead, post-`Δ*` GPU work executes as **one continuous burst**:
    - Quantize `batch 0` (`540` WGs = **`0.049 Mcycles`**: **`57 µs` @ `858 MHz` / `73 µs` @ `667 MHz`**) $\to$ signal Timeline Semaphore #1 so CPU NEON `rans4` starts immediately!
    - Immediately execute `slot_recon_deblock.comp` (`4,080` WGs = **`0.569 Mcycles`**: **`0.66 ms` @ `858 MHz` / `0.85 ms` @ `667 MHz`**) in parallel with CPU `rans4` & Wi-Fi transmission, optimistically reconstructing the full slot (`Pending == CleanConfirmed` per `T09`), and then release the GPU into **`0 MHz` power-gating for `> 10.5 ms` (`> 65%` of the frame)**.
-2. **Shared-Memory Tiled Subgroup `ME + 5-Tap 14b Wiener OBMC` (`me_obmc.comp`, `1.122 Mcycles`):**
-   Preloading `44×24` Luma + `24×14` Chroma reference aprons into `< 2.8 KB` shared memory and splitting `4` `16`-lane Valhall subgroups across `(sub-block × candidate-half)` (`2` barriers total instead of `70`, cutting global SSBO reads `> 200×`) executes full `10`-pt integer + `8`-pt `1/4-pel` ME + `5`-tap `14-bit` Wiener `OBMC` in **`1.122 × 10^6` GPU cycles** (**`1.31 ms` @ `858 MHz` / `1.68 ms` @ `667 MHz`** on `Mali-G78`).
+2. **`1/4`-Scale Box-Pyramid Coarse ME (`±64 px`, `0.247 Mcycles`) + Shifted-Tile Subgroup `ME + OBMC` (`1.118 Mcycles`):**
+   To support handheld walking/gesturing motion (`~10.8 px/frame`) and `d = 7` anchor-slot (`S_anchor`) parallax without overflowing Valhall `shared` memory, `pyr4_coarse_me.comp` first builds `480×272` `1/4`-scale Luma box-pyramids (`261 KB` in L2) and runs a `±16` pyr-px (**`±64 px` full-pel**) coarse search in **`0.247 × 10^6` GPU cycles** (**`0.29 ms` @ `858 MHz` / `0.37 ms` @ `667 MHz`**). `me_obmc.comp` then shifts each workgroup's `44×24` Luma + `24×14` Chroma `shared`-memory preload center by the `4 px` word-aligned coarse vector $(\hat{v}_x, \hat{v}_y)$ (`0` unaligned global read penalty!) and executes `1/4-pel` refinement + `5`-tap `14-bit` Wiener `OBMC` in **`1.118 × 10^6` GPU cycles** (**`1.30 ms` @ `858 MHz` / `1.68 ms` @ `667 MHz`** on `Mali-G78`).
 3. **Adaptive `16`-Frame `P10` ISP Readout Jitter Pre-Ignition (`IspPreIgnitionTracker`, `T13`):**
    Because Camera2 arrival time $t_{\text{ready}} = t_{\text{start}} + t_{\text{exp}} + \tau_{\text{rs}} + \tau_{\text{ISP}}$ shifts by `8–9 ms` across outdoor/indoor AE exposure jumps (`1/500 s` $\leftrightarrow$ `1/100 s`) and fluctuates by `±300–500 µs` in ISP post-processing while `mali_kbase` autosuspends after `~1.0 ms`, `IspPreIgnitionTracker` subtracts per-request `t_exp`, schedules primary ignition at $t_{\text{start}} + t_{\text{exp}} + P_{10}(\tau_{\text{rs}} + \tau_{\text{ISP}}) - 780\,\mu\text{s}$, and fires a conditional keep-warm pulse if ISP lags `>= 820 µs` (`0` autosuspend re-sleeps verified in `T13`; `Fence P50 = 976 µs` even at cold `129 MHz`, `173 µs` at active `576–858 MHz`).
 4. **Permissionless Cycle Tachometer ($\hat{f}_{\text{GPU}}$):**
@@ -114,12 +114,27 @@ To prevent `±18%` `30 Hz` $\Delta^*$ pumping when a `1–2` row horizontal forc
 
 | Hardware Stage (`1920×1088`) | Measured Invariant Cycles | `@ 667 MHz` (Active Cam) | `@ 858 MHz` (Boost) | Critical Path Role |
 |---|---|---|---|---|
-| **Stage 0: Tiled Subgroup `ME + 5-Tap 14b OBMC`** | **`1.122 × 10^6` cycles** | `1.682 ms` | `1.308 ms` | On TX critical path |
-| **Stage 1: Decoupled `E-DCT (4080) + Latin Probe (1020)`** | **`1.225 × 10^6` cycles** | `1.838 ms` | `1.456 ms` | On TX critical path |
+| **Stage 0a: `1/4` Box-Pyramid Coarse ME (`±64 px` range)** | **`0.247 × 10^6` cycles** | `0.370 ms` | `0.288 ms` | On TX critical path |
+| **Stage 0b: Shifted-Tile Subgroup `ME + 5-Tap 14b OBMC`** | **`1.118 × 10^6` cycles** | `1.676 ms` | `1.303 ms` | On TX critical path |
+| **Stage 1: Decoupled `E-DCT (4080) + Latin Probe (1020)`** | **`1.225 × 10^6` cycles** | `1.837 ms` | `1.428 ms` | On TX critical path |
 | **Host Fence + `Δ*` Log-Log Solve** | CPU `< 2 µs` | `0.173 ms` | `0.173 ms` | On TX critical path |
 | **Stage 2: `t_q[0]` (`Batch 0` `540` WGs -> Sem #1)** | **`0.049 × 10^6` cycles** | **`0.073 ms`** | **`0.057 ms`** | On TX critical path |
-| **Stage 3: `B = 8` Packet-Parallel NEON `rans4 + ALF` (`4T`)** | `Cortex-X1 + 3×A78` | **`0.760 ms` (35M) / `1.158 ms` (74M)** | **`0.760 / 1.158 ms`** | Pipelined with Stage 4 |
-| **Stage 4: Optimistic Slot `Dequant+IDCT+Deblock` (`4080` WG)** | **`0.569 × 10^6` cycles** | `0.853 ms` | `0.663 ms` | **Off network path (`0.00 ms` TX cost!)** |
-| **Total GPU Active Time / `0 MHz` Sleep Margin** | **`2.965 × 10^6` cycles** | `4.45 ms` (`12.2 ms` sleep!) | `3.48 ms` (`13.2 ms` sleep!) | `> 65–75%` `0 MHz` power-gating |
-| **First UDP Datagram on Air (`batch 0`, w/ Intra Wave!)** | — | **`3.91 ms` (35M) / `3.96 ms` (74M)** | **`3.13 / 3.18 ms`** | Sub-frame TX start |
-| **Full-Frame TX Completion (`T_ULLC_TX`, `4T`)** | — | **`4.53 ms` (35M) / `4.92 ms` (74M)** | **`3.75 / 4.15 ms`** | **PASS (`≤ 5.0–5.5 ms` Gate M3!)** |
+| **Stage 3: `B = 8` Packet-Parallel NEON `rans4 + ALF` (`4T`)** | `Cortex-X1 + 3×A78` | **`0.777 ms` (35M) / `1.195 ms` (75M)** | **`0.777 / 1.195 ms`** | Pipelined with Stage 4 |
+| **Stage 4: Optimistic Slot `Dequant+IDCT+Deblock` (`4080` WG)** | **`0.572 × 10^6` cycles** | `0.858 ms` | `0.667 ms` | **Off network path (`0.00 ms` TX cost!)** |
+| **Total GPU Active Time / `0 MHz` Sleep Margin** | **`3.211 × 10^6` cycles** | `4.81 ms` (`11.9 ms` sleep!) | `3.74 ms` (`12.9 ms` sleep!) | `> 70–77%` `0 MHz` power-gating |
+| **First UDP Datagram on Air (`batch 0`, w/ Intra Wave!)** | — | **`4.27 ms` (35M) / `4.33 ms` (75M)** | **`3.39 / 3.45 ms`** | Sub-frame TX start |
+| **Full-Frame TX Completion (`T_ULLC_TX`, `4T`)** | — | **`4.91 ms` (35M) / `5.32 ms` (75M)** | **`4.03 / 4.44 ms`** | **PASS (`≤ 5.5 ms` Gate M3 w/ `±64 px` ME!)** |
+
+---
+
+## 6. Gate M4 Cross-Layer Wireless Architecture (`U0/U1/U2`, `ref_excludes_l2`, Tally-EDCA, & `sendmmsg` Pacer)
+
+1. **Compact `U0 / U1 / U2` Packet Partition (`rans4.cpp`, Zero RD Change vs `v12.2-spec`):**
+   While keeping `v12.2` quantization step multipliers untouched (`g1` retains `0.90×`), `encode_batch_rans4_alf` splits wire packets into **`U0_Base` (`{hdr, MVs, Y g0, UV g16}` = `28.8–34.2%` w/ Intra wave, `~24%` pure INTER)**, **`U1_Main` (`{Y g1..7, UV g17..19}` = `51.7–57.6%`)**, and **`U2_Detail` (`{Y g8..15, UV g20..23}` = `13.6–14.1%`)**, cutting `GF(2^8)` RLC FEC parity overhead on `U0` by `~35%`.
+2. **`1`-Bit Non-Reference `L2` Mode (`ref_excludes_l2`, `T14`, Solves the `177–291` SB/Pkt `CS0` Granularity Paradox):**
+   Because a single `1,130 B` `L2` datagram spans `177–291` superblocks, marking all of them `Dirty` on one `CS0` drop would trigger an Intra/Anchor bitrate avalanche. Setting `ref_excludes_l2 = 1` (`bit 6` of `AlfPacketHeader::flags` and `bit 7` of `u_dims.w` in `slot_recon_deblock.comp`) excludes `L2` from `ReferenceSlotBank` reconstruction on **both** Phone and Studio PC while still adding surviving `L2` packets to the PC display buffer (`0` `Dirty` superblocks and `0` `64-bit FNV-1a` slot hash drift under `50–100%` `CS0` packet loss; verified in `T14`).
+3. **2D `(Sublayer, Tally)` `EDCA` Anti-Inversion & `A-MPDU`-Safe `DSCP` Policy (`select_wmm_dscp`, `T15`):**
+   - `PreviewOffAir` cameras are strictly capped at `<= CS4` (`U0 -> CS4 (32)`, `U1 -> CS1 (8, AC_BK)`, `U2 -> CS0 (0)`), preventing 3 preview cameras from preempting the `ProgramOnAir` camera's `U1` sublayer (`CS4`).
+   - In production `SafeAmpdu` mode (`ProgramOnAir`), `CS6 (48, AC_VO)` is reserved strictly for `<= 2–3%` control & urgent FEC repair packets, keeping `U0 + U1` inside `CS4 (AC_VI)` where Wi-Fi 6 firmware preserves full hardware `A-MPDU` aggregation.
+4. **User-Space `0.5 ms` Capacity-Paced `sendmmsg` TX Queue (`CapacityPacedTxQueue`, `tx_pacer.hpp`, `T16`):**
+   Paired with `SO_SNDBUF = 320 KB`, `PR_SET_TIMERSLACK = 1 ns`, and big-core affinity, `pump_quantum_mmsg` drains `Q0 -> Q1 -> Q2` at estimated wireless capacity $\hat{C}$ using vectorized Linux/Android `sendmmsg()` (cutting syscalls `15.8×` on `Galaxy S21` Android 15 from `10,890` down to `691` across `90` `65 Mbps` frames and avoiding `50.6 µs/pkt` BPF/KPTI `sendto` overhead) while shedding stale `L2` packets in user space **before** the Wi-Fi driver (`ullc_burst_probe_tx` / `ullc_burst_probe_rx`).

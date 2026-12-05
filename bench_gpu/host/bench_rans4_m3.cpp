@@ -474,12 +474,15 @@ int main(int argc, char** argv) {
             }
         }
 
-        // UEP Burst Loss Check: drop L2 Best-Effort packets via Gilbert-Elliott while protecting L0/L1
+        // UEP Burst Loss Check: verify BOTH modes under Gilbert-Elliott CS0 (L2) drops:
+        //   - Mode 0 (`ref_excludes_l2 = 0`): dirty-isolated SBs
+        //   - Mode 1 (`ref_excludes_l2 = 1`): 4080/4080 CleanConfirmed (0 Dirty SBs!) despite L2 loss!
         GilbertElliottLossSim ge_sim(2621u, 16384u, 0xD1B54A32D192ED03ull);
-        ReferenceSlotBank loss_bank(1920, 1088);
+        ReferenceSlotBank loss_bank(1920, 1088), nonref_bank(1920, 1088);
         loss_bank.invalidate_slot(0);
-        AlfFrameRxTracker loss_trk{};
-        std::vector<QuantizedSuperblock> loss_sbs(kTotalSb);
+        nonref_bank.invalidate_slot(0);
+        AlfFrameRxTracker loss_trk{}, nonref_trk{};
+        std::vector<QuantizedSuperblock> loss_sbs(kTotalSb), nonref_sbs(kTotalSb);
         size_t dropped_l2 = 0u;
         for (const auto& bp : batch_pkts) {
             for (const auto& p : bp) {
@@ -493,14 +496,32 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        size_t clean_sbs = 0u, l0l1_intact_sbs = 0u;
-        for (size_t sb = 0; sb < kTotalSb; ++sb) {
-            if (loss_trk.has_layer(sb, SubbandLayer::L0_Base) && loss_trk.has_layer(sb, SubbandLayer::L1_Mid)) {
-                ++l0l1_intact_sbs;
+        std::vector<AlfPacket> nonref_pkts;
+        for (size_t b = 0; b < kDefaultBatchCount; ++b) {
+            encode_batch_rans4_alf(
+                std::span<const QuantizedSuperblock>(frame_sbs).subspan(batch_offset(b), batch_len(b)),
+                180u, static_cast<uint8_t>(b), static_cast<uint16_t>(batch_offset(b)),
+                delta_q4, 144, kAlfInFlagRefExcludesL2, 8u, nonref_pkts);
+        }
+        for (const auto& p : nonref_pkts) {
+            if (p.layer() == SubbandLayer::L2_Detail) continue; // 100% L2 drop!
+            if (!decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, nonref_sbs, &nonref_bank, 0, &nonref_trk)) {
+                std::fprintf(stderr, "[FAIL] Non-ref L2 packet failed to decode!\n");
+                return 1;
             }
+        }
+        size_t clean_sbs = 0u, nonref_clean_sbs = 0u;
+        for (size_t sb = 0; sb < kTotalSb; ++sb) {
             if (loss_bank.state(0, static_cast<int>(sb)) == SuperblockCleanState::CleanConfirmed) {
                 ++clean_sbs;
             }
+            if (nonref_bank.state(0, static_cast<int>(sb)) == SuperblockCleanState::CleanConfirmed) {
+                ++nonref_clean_sbs;
+            }
+        }
+        if (nonref_clean_sbs != kTotalSb) {
+            std::fprintf(stderr, "[FAIL] Expected 4080/4080 CleanConfirmed under ref_excludes_l2=1, got %zu!\n", nonref_clean_sbs);
+            return 1;
         }
 
         const double wire_mbps_60  = (static_cast<double>(total_wire_bytes) * 8.0 * 60.0) * 1e-6;
@@ -516,7 +537,7 @@ int main(int argc, char** argv) {
                     static_cast<double>(total_wire_bytes) / 1024.0, wire_mbps_60,
                     100.0 * static_cast<double>(total_wire_bytes - total_pay_bytes) / static_cast<double>(total_wire_bytes),
                     avg_full_b, 100.0 * avg_full_b / 1200.0, avg_all_b);
-        std::printf("  [SoA Layers] L0(CS6 VO): %zu pkts (%.1f%%) | L1(CS4 VI): %zu pkts (%.1f%%) | L2(CS0 BE): %zu pkts (%.1f%%)\n",
+        std::printf("  [SoA Layers] U0_Base{hdr+MVs+g0+g16}: %zu pkts (%.1f%%) | U1_Main{g1..7+g17..19}: %zu pkts (%.1f%%) | U2_Detail{L2}: %zu pkts (%.1f%%)\n",
                     lay_pkts[0], 100.0 * double(lay_wire_bytes[0]) / double(total_wire_bytes),
                     lay_pkts[1], 100.0 * double(lay_wire_bytes[1]) / double(total_wire_bytes),
                     lay_pkts[2], 100.0 * double(lay_wire_bytes[2]) / double(total_wire_bytes));
@@ -530,8 +551,8 @@ int main(int argc, char** argv) {
         std::printf("  [Dec Stream] Frame 1T=%.3f ms | Streaming Per-Datagram Tail: P50=%.1f us (P95=%.1f us) after last UDP byte!\n",
                     percentile_us(dec_1t_us, 50.0) * 1e-3,
                     percentile_us(dec_pkt_us, 50.0), percentile_us(dec_pkt_us, 95.0));
-        std::printf("  [UEP L2Drp ] Dropped %zu/%zu L2(CS0) pkts -> %zu/4080 SBs hole-free L0+L1 display, %zu Full-Clean, %zu Dirty-isolated\n",
-                    dropped_l2, lay_pkts[2], l0l1_intact_sbs, clean_sbs, kTotalSb - clean_sbs);
+        std::printf("  [UEP L2Drp ] Dropped %zu/%zu L2 pkts -> ref_excludes_l2=0: %zu Dirty-isolated | ref_excludes_l2=1 (100%% L2 drop): %zu/4080 CleanConfirmed!\n",
+                    dropped_l2, lay_pkts[2], kTotalSb - clean_sbs, nonref_clean_sbs);
     }
 
     return 0;

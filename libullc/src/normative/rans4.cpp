@@ -21,14 +21,15 @@ constexpr uint32_t kScaleBins     = 8u;                   // 8 geometric scale b
 constexpr uint32_t kNumModels     = kScaleBins * 4u;      // 32 models (8 scale bins x 4 neighbor contexts)
 constexpr uint32_t kAlphabetSize  = 33u;                  // 0..31 + escape symbol 32
 
-// Exact normative SoA subband group partition per 32x16 superblock:
-//   L0 (3 groups) : Y {0, 1} + UV {16}
-//   L1 (9 groups) : Y {2..7} + UV {17..19}
-//   L2 (12 groups): Y {8..15} + UV {20..23}
-constexpr uint32_t kLayerGroupCount[3] = {3u, 9u, 12u};
+// Exact normative SoA subband group partition per 32x16 superblock (Gate M4 UEP-aligned):
+//   U0_Base   (2 groups) : Y {0} (DC + lowest 3 AC) + UV {16} (~20-25% of bits -> compact GF(2^8) RLC FEC!)
+//   U1_Main   (10 groups): Y {1..7} + UV {17..19}             (~60-65% of bits -> CS4 AC_VI full A-MPDU!)
+//   U2_Detail (12 groups): Y {8..15} + UV {20..23}            (~14% of bits    -> CS0 AC_BE, non-ref under congestion!)
+// Note: v12.2 quantization step multipliers remain unchanged (`g1` still uses L0_Base 0.90x step), preserving exact RD!
+constexpr uint32_t kLayerGroupCount[3] = {2u, 10u, 12u};
 constexpr uint8_t  kLayerGroups[3][12] = {
-    { 0u,  1u, 16u,  0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u},
-    { 2u,  3u,  4u,  5u,  6u,  7u, 17u, 18u, 19u,  0u,  0u,  0u},
+    { 0u, 16u,  0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u},
+    { 1u,  2u,  3u,  4u,  5u,  6u,  7u, 17u, 18u, 19u,  0u,  0u},
     { 8u,  9u, 10u, 11u, 12u, 13u, 14u, 15u, 20u, 21u, 22u, 23u}
 };
 
@@ -529,22 +530,22 @@ inline void prepare_single_superblock(const NormativeRansRom& rom,
                                        sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
                 if (zero_mvd) {
                     hdr_bits += 1u; // conditional l0_skip inside ZeroMVD == 1!
-                    if (pl.layer_nz_mask != 0u) hdr_bits += 3u;
+                    if (pl.layer_nz_mask != 0u) hdr_bits += 2u;
                 } else {
                     for (int m = 0; m < 4; ++m) {
                         hdr_bits += 1u;
                         if (sb.mv_diff_qpel[m] != 0) hdr_bits += se_bit_len(sb.mv_diff_qpel[m]);
                     }
-                    hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 3u : 0u);
+                    hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 2u : 0u);
                 }
             } else {
-                hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 3u : 0u);
+                hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 2u : 0u);
             }
         } else if (lay == 1u) {
             hdr_bits += 1u; // l1_any
             if (pl.layer_nz_mask != 0u) {
-                const bool uv_any = ((pl.layer_nz_mask >> 6u) != 0u);
-                hdr_bits += 1u + 6u + (uv_any ? 3u : 0u);
+                const bool uv_any = ((pl.layer_nz_mask >> 7u) != 0u);
+                hdr_bits += 1u + 7u + (uv_any ? 3u : 0u);
             }
         } else {
             hdr_bits += 1u; // l2_any
@@ -621,7 +622,7 @@ bool emit_planned_layer_packet(
                     const bool l0_skip = (mask == 0u);
                     bw.put_bits(l0_skip ? 1u : 0u, 1u);
                     if (l0_skip) continue;
-                    bw.put_bits(mask, 3u);
+                    bw.put_bits(mask, 2u);
                 } else {
                     for (int m = 0; m < 4; ++m) {
                         const int16_t d = sb.mv_diff_qpel[m];
@@ -630,19 +631,19 @@ bool emit_planned_layer_packet(
                     }
                     bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
                     if (mask == 0u) continue;
-                    bw.put_bits(mask, 3u);
+                    bw.put_bits(mask, 2u);
                 }
             } else {
                 bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
                 if (mask == 0u) continue;
-                bw.put_bits(mask, 3u);
+                bw.put_bits(mask, 2u);
             }
         } else if (lay == 1u) {
             bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
             if (mask == 0u) continue;
-            const uint32_t uv_m = (mask >> 6u) & 0x7u;
+            const uint32_t uv_m = (mask >> 7u) & 0x7u;
             bw.put_bits((uv_m != 0u) ? 1u : 0u, 1u);
-            bw.put_bits(mask & 0x3Fu, 6u);
+            bw.put_bits(mask & 0x7Fu, 7u);
             if (uv_m != 0u) bw.put_bits(uv_m, 3u);
         } else {
             bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
@@ -884,13 +885,16 @@ void encode_batch_rans4_alf(
         if (ws.prep[i].lay[1].layer_nz_mask != 0u) active_layers_mask |= 2u;
         if (ws.prep[i].lay[2].layer_nz_mask != 0u) active_layers_mask |= 4u;
     }
-    const bool is_anchor = ((flags & 1u) != 0u);
+    const bool is_anchor       = ((flags & kAlfInFlagAnchor) != 0u);
+    const bool ref_excludes_l2 = ((flags & kAlfInFlagRefExcludesL2) != 0u);
+    const bool tally_on_air    = ((flags & kAlfInFlagPreviewOffAir) == 0u);
 
-    // Phase B: Exact O(N) MTU packet slicer per layer (packs interior packets to ~1185-1200 B = 98.8%-100% MTU!)
+    // Phase B: Exact O(N) MTU packet slicer per layer (packs interior packets to ~1130-1180 B MTU!)
     for (uint8_t lay = 0u; lay < 3u; ++lay) {
         if (((active_layers_mask >> lay) & 1u) == 0u) continue;
         const size_t layer_plan_start = ws.plans.size();
-        const uint8_t pkt_flags = pack_alf_flags(is_anchor, static_cast<SubbandLayer>(lay), active_layers_mask);
+        const uint8_t pkt_flags = pack_alf_flags(
+            is_anchor, static_cast<SubbandLayer>(lay), active_layers_mask, ref_excludes_l2, tally_on_air);
 
         size_t cur = 0u;
         while (cur < n_sbs) {
@@ -1021,24 +1025,25 @@ bool decode_alf_packet_rans4(
                 const bool zero_mvd = (br.get_bit() != 0u);
                 if (zero_mvd) {
                     const bool l0_skip = (br.get_bit() != 0u);
-                    if (!l0_skip) mask = br.get_bits(3u);
+                    if (!l0_skip) mask = br.get_bits(2u);
                 } else {
                     for (int m = 0; m < 4; ++m) {
                         const bool z = (br.get_bit() != 0u);
                         sb.mv_diff_qpel[m] = z ? int16_t(0) : static_cast<int16_t>(br.get_se());
                     }
-                    if (br.get_bit() != 0u) mask = br.get_bits(3u);
+                    if (br.get_bit() != 0u) mask = br.get_bits(2u);
                 }
             } else {
-                if (br.get_bit() != 0u) mask = br.get_bits(3u);
+                if (br.get_bit() != 0u) mask = br.get_bits(2u);
             }
-            // If batch completely omitted an empty L1 or L2 stream, zero those groups deterministically
-            if ((act_mask & 2u) == 0u) {
+            // Zero any layer not yet received (or omitted by batch) so missing L1/L2 packets never leave stale data
+            const size_t cur_sb_idx = static_cast<size_t>(sb_start) + sbi;
+            if (((act_mask & 2u) == 0u) || (rx_tracker && !rx_tracker->has_layer(cur_sb_idx, SubbandLayer::L1_Mid))) {
                 for (uint32_t k = 0u; k < kLayerGroupCount[1]; ++k) {
                     std::memset(&sb.q[static_cast<size_t>(kLayerGroups[1][k]) * 32u], 0, 32u * sizeof(int16_t));
                 }
             }
-            if ((act_mask & 4u) == 0u) {
+            if (((act_mask & 4u) == 0u) || (rx_tracker && !rx_tracker->has_layer(cur_sb_idx, SubbandLayer::L2_Detail))) {
                 for (uint32_t k = 0u; k < kLayerGroupCount[2]; ++k) {
                     std::memset(&sb.q[static_cast<size_t>(kLayerGroups[2][k]) * 32u], 0, 32u * sizeof(int16_t));
                 }
@@ -1046,9 +1051,9 @@ bool decode_alf_packet_rans4(
         } else if (lay == 1u) {
             if (br.get_bit() != 0u) {
                 const bool uv_any = (br.get_bit() != 0u);
-                const uint32_t ym = br.get_bits(6u);
+                const uint32_t ym = br.get_bits(7u);
                 const uint32_t um = uv_any ? br.get_bits(3u) : 0u;
-                mask = ym | (um << 6u);
+                mask = ym | (um << 7u);
             }
         } else {
             if (br.get_bit() != 0u) {
@@ -1239,17 +1244,19 @@ bool decode_alf_packet_rans4(
         if (br.bad) return false;
     }
 
-    const uint8_t lay_bit = static_cast<uint8_t>(1u << lay);
+    const uint8_t lay_bit     = static_cast<uint8_t>(1u << lay);
+    const bool    ref_excl_l2 = unpack_alf_ref_excludes_l2(flags);
+    const uint8_t req_mask    = ref_excl_l2 ? static_cast<uint8_t>(act_mask & 0x3u) : act_mask;
     if (rx_tracker) {
         for (uint16_t sbi = 0u; sbi < sb_count; ++sbi) {
             const size_t sb_idx = static_cast<size_t>(sb_start) + sbi;
             const uint8_t got   = static_cast<uint8_t>(rx_tracker->sb_layer_rx_mask[sb_idx] | lay_bit);
             rx_tracker->sb_layer_rx_mask[sb_idx] = got;
-            if (decoder_slot_bank && (got & act_mask) == act_mask) {
+            if (decoder_slot_bank && (got & req_mask) == req_mask) {
                 decoder_slot_bank->set_state_direct(slot_idx, static_cast<int>(sb_idx), SuperblockCleanState::CleanConfirmed);
             }
         }
-    } else if (decoder_slot_bank && act_mask == lay_bit) {
+    } else if (decoder_slot_bank && (lay_bit & req_mask) == req_mask) {
         for (uint16_t sbi = 0u; sbi < sb_count; ++sbi) {
             decoder_slot_bank->set_state_direct(slot_idx, static_cast<int>(sb_start + sbi), SuperblockCleanState::CleanConfirmed);
         }

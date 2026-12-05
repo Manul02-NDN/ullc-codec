@@ -184,3 +184,27 @@ if(ULLC_BUILD_GPU_BENCH)
     endif()
   endif()
 endif()
+
+# ==============================================================================
+# 6. Gate M4 Wireless Radio Reconnaissance Suite (ULLC Burst Probe TX & RX)
+# ==============================================================================
+if(UNIX)
+  add_executable(ullc_burst_probe_tx
+    lab/burst_probe_tx.cpp
+  )
+  target_compile_options(ullc_burst_probe_tx PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(ullc_burst_probe_tx PRIVATE ullc Threads::Threads)
+
+  add_executable(ullc_burst_probe_rx
+    lab/burst_probe_rx.cpp
+  )
+  target_compile_options(ullc_burst_probe_rx PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(ullc_burst_probe_rx PRIVATE Threads::Threads)
+
+  if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
+    add_test(
+      NAME ullc_burst_probe_loopback_smoke
+      COMMAND /bin/sh -c "$<TARGET_FILE:ullc_burst_probe_rx> --port 51299 --timeout-sec 5 & RX_PID=$!; sleep 0.2; $<TARGET_FILE:ullc_burst_probe_tx> --dst 127.0.0.1 --port 51299 --smoke; wait $RX_PID"
+    )
+  endif()
+endif()

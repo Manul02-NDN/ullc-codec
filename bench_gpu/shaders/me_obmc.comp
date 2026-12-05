@@ -115,6 +115,11 @@ void main() {
     int  x0_sb = sbx * 32;
     int  y0_sb = sby * 16;
 
+    // Read per-superblock coarse full-pel candidate (cvx, cvy) in [-64..+64] from Stage 0a 1/4 pyramid ME!
+    int cmv = mv_out_packed[sb_idx];
+    int cvx = (cmv << 16) >> 16;
+    int cvy = cmv >> 16;
+
     {
         int ph  = int(tid >> 2u);
         int tap = int(tid & 3u);
@@ -142,7 +147,7 @@ void main() {
     }
     for (uint idx = tid; idx < 264u; idx += 64u) {
         int ry = int(idx / 11u), rx4 = int(idx % 11u) * 4;
-        s_ref_y[idx] = load_global_u8_4(kRefWordOff, x0_sb - 4 + rx4, y0_sb - 4 + ry, int(kWidth), int(kHeight));
+        s_ref_y[idx] = load_global_u8_4(kRefWordOff, x0_sb + cvx - 4 + rx4, y0_sb + cvy - 4 + ry, int(kWidth), int(kHeight));
     }
     for (uint idx = tid; idx < 128u; idx += 64u) {
         int ry = int(idx >> 3u), rx4 = int(idx & 7u) * 4;
@@ -152,7 +157,7 @@ void main() {
         uint pl = idx / 84u, rem = idx % 84u;
         int  ry = int(rem / 6u), rx4 = int(rem % 6u) * 4;
         uint p_off = kRefWordOff + (((pl == 0u) ? kUPlaneOff : kVPlaneOff) >> 2u);
-        s_ref_uv[idx] = load_global_u8_4(p_off, sbx * 16 - 2 + rx4, sby * 8 - 3 + ry, 960, 544);
+        s_ref_uv[idx] = load_global_u8_4(p_off, sbx * 16 + (cvx >> 1) - 2 + rx4, sby * 8 + (cvy >> 1) - 3 + ry, 960, 544);
     }
     barrier();
 
@@ -221,9 +226,9 @@ void main() {
         uint si = ws & 0xFFu;
         int fdx = base_dx_q4 + ((si < 8u) ? (s_subpel8[si].x * 4) : 0);
         int fdy = base_dy_q4 + ((si < 8u) ? (s_subpel8[si].y * 4) : 0);
-        s_best_mv[my_sub][0] = fdx;
+        s_best_mv[my_sub][0] = fdx; // relative to shifted tile origin (cvx, cvy)!
         s_best_mv[my_sub][1] = fdy;
-        mv_out_packed[sb_idx * 2u + my_sub] = int(pack_i16_pair(fdx >> 2, fdy >> 2));
+        mv_out_packed[4080u + sb_idx * 2u + my_sub] = int(pack_i16_pair(cvx * 4 + (fdx >> 2), cvy * 4 + (fdy >> 2)));
     }
     barrier();
 

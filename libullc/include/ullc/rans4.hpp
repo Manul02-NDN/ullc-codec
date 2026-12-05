@@ -15,35 +15,68 @@ inline constexpr size_t   kAlfMaxPayloadBytes  = 1168u;
 inline constexpr size_t   kAlfMaxDatagramBytes = kAlfHeaderBytes + kAlfMaxPayloadBytes; // 1200 B Wi-Fi MTU safe
 inline constexpr uint32_t kAlfMagicVer         = 0x3231554Cu; // "LU12" little-endian
 
-// Normative B=8 batch geometry for 1080p (1920x1088 = 60x68 = 4080 SBs):
-// Batches 0..6 = 9 SB-rows (144 px = 540 SBs), Batch 7 = 5 SB-rows (80 px = 300 SBs).
-// Every internal horizontal batch boundary y in {144, 288, ..., 1008} satisfies y % 144 == 0!
 inline constexpr uint32_t kDefaultBatchCount    = 8u;
 inline constexpr int      kDefaultBatchHeightPx = 144;
 
-// IEEE 802.11e WMM / DiffServ DSCP codepoints per SoA subband layer (Gate M4 UEP):
-//   L0_Base   -> DSCP CS6 (48, IP TOS 0xC0 -> 802.11 UP 6 AC_VO, strong RLC FEC)
-//   L1_Mid    -> DSCP CS4 (32, IP TOS 0x80 -> 802.11 UP 4 AC_VI, light RLC FEC)
-//   L2_Detail -> DSCP CS0 ( 0, IP TOS 0x00 -> 802.11 UP 0 AC_BE, 0% FEC Best-Effort)
-constexpr uint8_t layer_dscp_codepoint(SubbandLayer layer) noexcept {
-    switch (layer) {
-        case SubbandLayer::L0_Base:   return 48u; // CS6
-        case SubbandLayer::L1_Mid:    return 32u; // CS4
-        case SubbandLayer::L2_Detail: return 0u;  // CS0
+// Input flag bits passed via `flags` parameter to `encode_batch_rans4_alf`:
+inline constexpr uint8_t kAlfInFlagAnchor        = 0x01u; // bit 0: is_anchor_frame
+inline constexpr uint8_t kAlfInFlagRefExcludesL2 = 0x40u; // bit 6: non-reference L2 mode (0 Dirty SBs on CS0 loss!)
+inline constexpr uint8_t kAlfInFlagPreviewOffAir = 0x80u; // bit 7: 0 = ProgramOnAir (default), 1 = PreviewOffAir
+
+enum class TallyState : uint8_t {
+    PreviewOffAir = 0,
+    ProgramOnAir  = 1
+};
+
+enum class DscpProfile : uint8_t {
+    SafeAmpdu        = 0, // Default production: Repair/Ctrl->CS6(VO), ON-AIR U0+U1->CS4(VI, full A-MPDU!), U2->CS0(BE)
+    ExperimentalVoU0 = 1, // Gate M4 Burst Probe A/B test: ON-AIR U0->CS6(VO), U1->CS4(VI), U2->CS0(BE)
+    FlatCs4          = 2  // Gate M4 Burst Probe baseline: all ON-AIR video sublayers -> CS4(VI)
+};
+
+// 2D `(Sublayer, Tally, UrgentRepair)` -> DiffServ DSCP codepoint (Gate M4 EDCA anti-inversion & A-MPDU policy):
+//   1) `PreviewOffAir` cameras NEVER exceed CS4 (`U0 -> CS4`, `U1 -> CS1(8)`, `U2 -> CS0(0)`), preventing 3 preview
+//      streams from preempting the `ProgramOnAir` camera's main `U1` sublayer!
+//   2) In `SafeAmpdu` default mode, `CS6 (AC_VO)` is reserved strictly for low-rate control/FEC repair (`<= 2-3%`),
+//      keeping `U0 + U1` inside `CS4 (AC_VI)` where Broadcom/Qualcomm Wi-Fi firmware preserves full A-MPDU aggregation!
+constexpr uint8_t select_wmm_dscp(SubbandLayer layer,
+                                  TallyState tally = TallyState::ProgramOnAir,
+                                  bool is_urgent_repair_or_ctrl = false,
+                                  DscpProfile profile = DscpProfile::SafeAmpdu) noexcept {
+    if (tally == TallyState::PreviewOffAir) {
+        if (is_urgent_repair_or_ctrl || layer == SubbandLayer::L0_Base) return 32u; // CS4 max for OFF-AIR!
+        if (layer == SubbandLayer::L1_Mid) return 8u;                               // CS1 (AC_BK)
+        return 0u;                                                                  // CS0 (AC_BE)
     }
-    return 0u;
+    if (is_urgent_repair_or_ctrl) return 48u; // CS6 (AC_VO) strictly for <=2-3% control & FEC repair
+    if (profile == DscpProfile::FlatCs4) return 32u;
+    if (profile == DscpProfile::ExperimentalVoU0) {
+        if (layer == SubbandLayer::L0_Base) return 48u; // CS6
+        if (layer == SubbandLayer::L1_Mid)  return 32u; // CS4
+        return 0u;                                      // CS0
+    }
+    // SafeAmpdu default: U0 + U1 -> CS4 (AC_VI), U2 (L2) -> CS0 (AC_BE)
+    return (layer == SubbandLayer::L2_Detail) ? 0u : 32u;
 }
 
 // `flags` byte layout inside AlfPacketHeader (offset 19):
 //   bit  0    : is_anchor_frame
-//   bits 1..2 : subband_layer (0 = L0_Base, 1 = L1_Mid, 2 = L2_Detail)
-//   bits 3..5 : batch_active_layers_mask (bit 0 = L0, bit 1 = L1, bit 2 = L2 emitted in this batch)
-//   bits 6..7 : wmm_queue_id (2 = AC_VO/CS6, 1 = AC_VI/CS4, 0 = AC_BE/CS0)
-constexpr uint8_t pack_alf_flags(bool is_anchor, SubbandLayer layer, uint8_t active_layers_mask) noexcept {
+//   bits 1..2 : packet_sublayer (0 = U0_Base {hdr+MVs+g0+g16}, 1 = U1_Main {g1..g7+g17..19}, 2 = U2_Detail {L2})
+//   bits 3..5 : batch_active_layers_mask (bit 0 = U0, bit 1 = U1, bit 2 = U2)
+//   bit  6    : ref_excludes_l2 (1 => ReferenceSlotBank excludes U2/L2 on BOTH Phone & PC => 0 Dirty SBs on CS0 loss!)
+//   bit  7    : tally_on_air    (1 => ProgramOnAir, 0 => PreviewOffAir)
+constexpr uint8_t pack_alf_flags(bool is_anchor,
+                                 SubbandLayer layer,
+                                 uint8_t active_layers_mask,
+                                 bool ref_excludes_l2 = false,
+                                 bool tally_on_air = true) noexcept {
     const uint32_t lay = static_cast<uint32_t>(layer) & 3u;
-    const uint32_t wmm = (layer == SubbandLayer::L0_Base) ? 2u : ((layer == SubbandLayer::L1_Mid) ? 1u : 0u);
     const uint32_t act = static_cast<uint32_t>(active_layers_mask) & 7u;
-    return static_cast<uint8_t>((is_anchor ? 1u : 0u) | (lay << 1u) | (act << 3u) | (wmm << 6u));
+    return static_cast<uint8_t>((is_anchor ? 1u : 0u)
+                              | (lay << 1u)
+                              | (act << 3u)
+                              | (ref_excludes_l2 ? 0x40u : 0u)
+                              | (tally_on_air ? 0x80u : 0u));
 }
 
 constexpr SubbandLayer unpack_alf_layer(uint8_t flags) noexcept {
@@ -56,7 +89,14 @@ constexpr uint8_t unpack_alf_active_layers(uint8_t flags) noexcept {
     return (m != 0u) ? m : 7u;
 }
 
-// Exact 32-byte Application-Layer Framing (ALF) UDP packet header (SoA L0/L1/L2, Gate M3/M4)
+constexpr bool unpack_alf_ref_excludes_l2(uint8_t flags) noexcept {
+    return (flags & 0x40u) != 0u;
+}
+
+constexpr TallyState unpack_alf_tally(uint8_t flags) noexcept {
+    return ((flags & 0x80u) != 0u) ? TallyState::ProgramOnAir : TallyState::PreviewOffAir;
+}
+
 struct AlfPacketHeader {
     uint32_t magic_ver        = kAlfMagicVer;
     uint32_t frame_id         = 0u;
@@ -68,10 +108,10 @@ struct AlfPacketHeader {
     uint8_t  pkt_idx_in_layer = 0u;
     uint8_t  pkt_cnt_in_layer = 0u;
     uint8_t  flags            = 0u;
-    uint16_t fwd_bytes        = 0u; // forward bitstream byte length inside payload
-    uint16_t payload_bytes    = 0u; // total payload bytes (<= 1168)
-    uint32_t rdo_rans_groups  = 0u; // count of non-bypass rANS-coded 8x4 groups in packet
-    uint32_t fnv1a32          = 0u; // 32-bit FNV-1a integrity check over bytes [0..27] + payload
+    uint16_t fwd_bytes        = 0u;
+    uint16_t payload_bytes    = 0u;
+    uint32_t rdo_rans_groups  = 0u;
+    uint32_t fnv1a32          = 0u;
 };
 static_assert(sizeof(AlfPacketHeader) == kAlfHeaderBytes, "AlfPacketHeader must be exactly 32 bytes");
 
@@ -84,17 +124,17 @@ struct QuantizedSuperblock {
 
 struct AlfPacket {
     std::array<uint8_t, kAlfMaxDatagramBytes> bytes{};
-    uint16_t size = 0u; // kAlfHeaderBytes + header.payload_bytes
+    uint16_t size = 0u;
 
-    SubbandLayer layer() const noexcept { return unpack_alf_layer(bytes[19]); }
-    uint8_t      dscp()  const noexcept { return layer_dscp_codepoint(layer()); }
-    uint8_t      batch() const noexcept { return bytes[16]; }
+    SubbandLayer layer()           const noexcept { return unpack_alf_layer(bytes[19]); }
+    bool         ref_excludes_l2() const noexcept { return unpack_alf_ref_excludes_l2(bytes[19]); }
+    TallyState   tally()           const noexcept { return unpack_alf_tally(bytes[19]); }
+    uint8_t      dscp(DscpProfile prof = DscpProfile::SafeAmpdu, bool urgent_repair = false) const noexcept {
+        return select_wmm_dscp(layer(), tally(), urgent_repair, prof);
+    }
+    uint8_t      batch()           const noexcept { return bytes[16]; }
 };
 
-// Tracks per-superblock arrival of independent SoA layers (L0, L1, L2) across out-of-order WMM UDP queues.
-// A superblock becomes `CleanConfirmed` in `ReferenceSlotBank` iff all active layers of its batch arrived;
-// if an unprotected `L2` (CS0) packet drops, `L0 + L1` still reconstruct visually hole-free video while
-// keeping the slot state `Dirty` so encoder-decoder reference prediction never drifts!
 struct AlfFrameRxTracker {
     std::array<uint8_t, 8192> sb_layer_rx_mask{};
 
@@ -104,16 +144,10 @@ struct AlfFrameRxTracker {
     }
 };
 
-// Zero-allocation C callback for intra-batch / packet-level parallel dispatch across big.LITTLE cores
 using AlfParallelForFn = void (*)(void* pool_ctx, uint32_t task_count,
                                   void (*task_fn)(void* task_ctx, uint32_t task_idx),
                                   void* task_ctx) noexcept;
 
-// Normative integer-only SoA Layer-Separated (L0 / L1 / L2) 4-way rANS + conditional `sb_skip` batch encoder.
-// Emits separate self-decodable <= 1200 B ALF datagrams per subband layer (`layer_pkt_cnt[0..2]`),
-// packing interior datagrams to ~98-99.8% of the 1200 B MTU in a single zero-retry pass!
-// When `par_fn` is provided, parallelizes both SB preparation and individual packet rANS encoding inside the batch,
-// producing 100% bit-identical wire packets as single-thread execution!
 void encode_batch_rans4_alf(
     std::span<const QuantizedSuperblock> batch_sbs,
     uint32_t frame_id,
@@ -128,8 +162,6 @@ void encode_batch_rans4_alf(
     void* par_ctx = nullptr
 );
 
-// Decodes a single self-contained SoA ALF UDP datagram (`L0`, `L1`, or `L2`, in ANY arrival order!)
-// into `out_frame_sbs[hdr.sb_start .. +hdr.sb_count)`, touching ONLY that layer's fields/subbands.
 bool decode_alf_packet_rans4(
     std::span<const uint8_t> datagram,
     uint8_t bit_depth,
@@ -139,7 +171,6 @@ bool decode_alf_packet_rans4(
     AlfFrameRxTracker* rx_tracker = nullptr
 ) noexcept;
 
-// Deterministic integer-only Gilbert-Elliott 2-state burst Wi-Fi packet-loss simulator (0 FP instructions!).
 class GilbertElliottLossSim {
 public:
     GilbertElliottLossSim(uint16_t p_good_to_bad_q16, uint16_t p_bad_to_good_q16, uint64_t seed = 0xD1B54A32D192ED03ull) noexcept
