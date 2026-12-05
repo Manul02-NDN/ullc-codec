@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace ullc {
 
@@ -19,6 +20,17 @@ constexpr uint32_t kRansL         = 1u << 14u;            // 16384 (state < 2^30
 constexpr uint32_t kScaleBins     = 8u;                   // 8 geometric scale bins
 constexpr uint32_t kNumModels     = kScaleBins * 4u;      // 32 models (8 scale bins x 4 neighbor contexts)
 constexpr uint32_t kAlphabetSize  = 33u;                  // 0..31 + escape symbol 32
+
+// Exact normative SoA subband group partition per 32x16 superblock:
+//   L0 (3 groups) : Y {0, 1} + UV {16}
+//   L1 (9 groups) : Y {2..7} + UV {17..19}
+//   L2 (12 groups): Y {8..15} + UV {20..23}
+constexpr uint32_t kLayerGroupCount[3] = {3u, 9u, 12u};
+constexpr uint8_t  kLayerGroups[3][12] = {
+    { 0u,  1u, 16u,  0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u},
+    { 2u,  3u,  4u,  5u,  6u,  7u, 17u, 18u, 19u,  0u,  0u,  0u},
+    { 8u,  9u, 10u, 11u, 12u, 13u, 14u, 15u, 20u, 21u, 22u, 23u}
+};
 
 inline uint32_t clz_u32_nonzero(uint32_t x) noexcept {
 #if defined(_MSC_VER)
@@ -54,41 +66,35 @@ inline uint32_t msb_u32(uint32_t x) noexcept {
     return (x == 0u) ? 0u : (31u - clz_u32_nonzero(x));
 }
 
-// Exact Granlund-Montgomery unsigned 32-bit reciprocal divider for d in [1..4096] (zero udiv instructions!)
-struct FastDivU32 {
-    uint32_t mul   = 0u;
-    uint8_t  sh1   = 0u;
-    uint8_t  sh2   = 0u;
-    uint16_t d_val = 1u;
+inline uint32_t ue_bit_len(uint32_t v) noexcept {
+    return 2u * msb_u32(v + 1u) + 1u;
+}
 
-    constexpr void init(uint16_t d) noexcept {
-        d_val = d;
-        if (d <= 1u) {
-            mul = 0u; sh1 = 0u; sh2 = 0u;
-            return;
-        }
-        uint8_t l = 0u;
-        while ((1u << l) < static_cast<uint32_t>(d)) {
-            ++l;
-        }
-        const uint64_t m = ((1ull << (32u + l)) + static_cast<uint64_t>(d) - 1ull) / static_cast<uint64_t>(d);
-        mul = static_cast<uint32_t>(m - (1ull << 32u));
-        sh1 = (l > 1u) ? 1u : l;
-        sh2 = (l > 1u) ? static_cast<uint8_t>(l - 1u) : 0u;
-    }
+inline uint32_t se_bit_len(int32_t v) noexcept {
+    const uint32_t cn = (v == 0) ? 0u : ((v > 0) ? static_cast<uint32_t>(2 * v - 1) : static_cast<uint32_t>(-2 * v));
+    return ue_bit_len(cn);
+}
 
-    constexpr uint32_t div(uint32_t x) const noexcept {
-        if (d_val == 1u) return x;
-        const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * static_cast<uint64_t>(mul)) >> 32u);
-        return (t + ((x - t) >> sh1)) >> sh2;
+// Pure-integer tight upper bound on ceil((10 - log2(f)) * 256) for f in [1..1024] (0 FP instructions!).
+// Uses 2-chord concave lower bound on log2(1 + u): max slack < 0.015 bits/symbol (< 6 B per 1200 B packet!).
+constexpr uint16_t upper_rans_bits_q8(uint16_t f) noexcept {
+    if (f >= 1024u) return 0u;
+    uint32_t m = 0u;
+    while ((1u << (m + 1u)) <= static_cast<uint32_t>(f)) {
+        ++m;
     }
-};
+    const uint32_t u_q8    = ((static_cast<uint32_t>(f) - (1u << m)) << 8u) >> m;
+    const uint32_t frac_q8 = (u_q8 <= 128u) ? ((u_q8 * 296u) >> 8u)
+                                            : (148u + (((u_q8 - 128u) * 216u) >> 8u));
+    return static_cast<uint16_t>((10u - m) * 256u - frac_q8 + 1u);
+}
 
 struct alignas(16) RansEncSym {
-    uint64_t rcp42 = 0ull; // Exact 42-bit reciprocal: (uint64_t(state) * rcp42) >> 42 == state / freq for all freq in [1..1024]!
-    uint16_t freq  = 1u;
-    uint16_t cum   = 0u;
-    uint32_t pad   = 0u;
+    uint64_t rcp42   = 0ull; // Exact 42-bit reciprocal: (uint64_t(state) * rcp42) >> 42 == state / freq
+    uint16_t freq    = 1u;
+    uint16_t cum     = 0u;
+    uint16_t bits_q8 = 256u;
+    uint16_t pad     = 0u;
 };
 
 // Cache-split deterministic 32-model rANS ROM (0 floating-point instructions!):
@@ -99,6 +105,7 @@ struct NormativeRansRom {
     RansEncSym enc_models[kNumModels][kAlphabetSize]{};
     uint32_t   dec_info[kNumModels][kAlphabetSize]{}; // low 16 = freq, high 16 = cum_freq
     uint8_t    slot2sym[kNumModels][kRansScale]{};
+    uint8_t    bits_q4[kNumModels][kAlphabetSize]{};  // 1.03 KB L1D-resident Q4 bit-cost LUT (97.5%+ MTU fill!)
 
     NormativeRansRom() noexcept {
         static constexpr uint32_t kBaseMeanQ10[kScaleBins] = {
@@ -143,7 +150,9 @@ struct NormativeRansRom {
                     const uint16_t f = freq[a];
                     dec_info[mid][a] = static_cast<uint32_t>(f) | (static_cast<uint32_t>(cum) << 16u);
                     const uint64_t rcp42 = ((1ull << 42u) + static_cast<uint64_t>(f) - 1ull) / static_cast<uint64_t>(f);
-                    enc_models[mid][a] = RansEncSym{rcp42, f, cum, 0u};
+                    const uint16_t bq8   = upper_rans_bits_q8(f);
+                    enc_models[mid][a]   = RansEncSym{rcp42, f, cum, bq8, 0u};
+                    bits_q4[mid][a]      = static_cast<uint8_t>((bq8 + 15u) >> 4u); // ceiling to Q4 (fits <= 161 in uint8_t!)
                     for (uint16_t k = 0u; k < f; ++k) {
                         slot2sym[mid][cum + k] = static_cast<uint8_t>(a);
                     }
@@ -159,7 +168,7 @@ const NormativeRansRom& rans_rom() noexcept {
     return kRom;
 }
 
-// 32-bit word-accelerated FNV-1a-style deterministic integrity digest (4x faster than byte-serial FNV-1a)
+// 32-bit word-accelerated FNV-1a-style deterministic integrity digest
 inline uint32_t fnv1a_32(const uint8_t* data, size_t len, uint32_t hash = 0x811C9DC5u) noexcept {
     size_t i = 0u;
     for (; i + 4u <= len; i += 4u) {
@@ -201,7 +210,6 @@ inline uint32_t read_u32_le(const uint8_t* p) noexcept {
          | (static_cast<uint32_t>(p[3]) << 24u);
 }
 
-// Fast 64-bit MSB-first forward bit writer
 struct BitWriter {
     uint8_t* dst     = nullptr;
     size_t   cap     = 0u;
@@ -319,7 +327,6 @@ struct BitReader {
     }
 };
 
-// NEON-accelerated scan of a 32-element int16_t group -> returns (sum_abs, max_abs)
 inline void scan_group32_abs(const int16_t* q, uint32_t& out_sum, uint32_t& out_max) noexcept {
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
     const int16x8_t v0 = vld1q_s16(q +  0);
@@ -354,13 +361,6 @@ inline void scan_group32_abs(const int16_t* q, uint32_t& out_sum, uint32_t& out_
 #endif
 }
 
-struct SbScanMeta {
-    uint32_t nz_mask   = 0u;
-    uint16_t est_bytes = 2u;
-    uint32_t grp_sum[kGroupsPerSb]{};
-    uint32_t grp_max[kGroupsPerSb]{};
-};
-
 struct PreparedRansGroup {
     const int16_t* src_q     = nullptr;
     uint32_t       sign_bits = 0u;
@@ -370,15 +370,31 @@ struct PreparedRansGroup {
     uint8_t        sym[32];
 };
 
-// Branchless NEON / scalar preparation of a 32-coeff 8x4 rANS group:
-// clamps magnitudes to [0..32], evaluates exact causal context min(msb(1 + left + top), 3),
-// and packs non-zero sign bits into a single uint32_t word!
-inline void prepare_rans_group_32(const int16_t* qg, uint32_t s_bin, uint32_t grp_max, PreparedRansGroup& pg) noexcept {
+struct PreparedSbLayer {
+    uint16_t layer_nz_mask = 0u; // bit k in [0 .. kLayerGroupCount[lay]-1]
+    uint16_t fwd_bits      = 0u; // exact forward bitstream bit count for this (SB, layer)
+    uint32_t rans_bits_q8  = 0u; // tight upper bound on rANS bits (Q8) for this (SB, layer)
+    uint8_t  n_rans_grps   = 0u; // number of non-bypass rANS groups in `grps[0 .. n_rans_grps-1]`
+    uint8_t  bypass_mask_w[12]{}; // if >0: fixed-width `w` (1..15) for bypass group `k`, else 0
+};
+
+struct PreparedSbAll {
+    PreparedSbLayer  lay[3]{};
+    PreparedRansGroup grps[kGroupsPerSb]{}; // indexed by original group `g` in [0..23]
+};
+
+inline uint32_t prepare_rans_group_32(const NormativeRansRom& rom,
+                                      const int16_t* qg,
+                                      uint32_t s_bin,
+                                      uint32_t grp_max,
+                                      PreparedRansGroup& pg,
+                                      uint32_t& out_esc_bits) noexcept {
     pg.src_q   = qg;
     pg.has_esc = static_cast<uint8_t>(grp_max >= 32u);
     const uint8_t base_mid = static_cast<uint8_t>(s_bin << 2u);
     uint32_t nz_mask32  = 0u;
     uint32_t neg_mask32 = 0u;
+    uint32_t sum_sc     = 0u;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
     static const uint8_t kBitWeights[8] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
     const uint8x8_t  bw8   = vld1_u8(kBitWeights);
@@ -395,6 +411,7 @@ inline void prepare_rans_group_32(const int16_t* qg, uint32_t s_bin, uint32_t gr
         const uint16x8_t a16 = vreinterpretq_u16_s16(vqabsq_s16(v));
         const uint8x8_t  sc  = vmovn_u16(vminq_u16(a16, cap32));
         vst1_u8(pg.sym + r * 8, sc);
+        sum_sc += vaddlv_u8(sc);
 
         const uint8_t r_nz  = vaddv_u8(vand_u8(vtst_u8(sc, sc), bw8));
         const uint8_t r_neg = vaddv_u8(vand_u8(vmovn_u16(vcltzq_s16(v)), bw8));
@@ -418,6 +435,7 @@ inline void prepare_rans_group_32(const int16_t* qg, uint32_t s_bin, uint32_t gr
             const uint32_t a  = static_cast<uint32_t>((v < 0) ? -v : v);
             const uint32_t sc = (a < 32u) ? a : 32u;
             sym_clamped[idx] = sc;
+            sum_sc += sc;
             if (sc != 0u) {
                 nz_mask32 |= (1u << idx);
                 if (v < 0) neg_mask32 |= (1u << idx);
@@ -430,8 +448,7 @@ inline void prepare_rans_group_32(const int16_t* qg, uint32_t s_bin, uint32_t gr
         }
     }
 #endif
-    // Pack non-zero sign bits MSB-first so a single `bw.put_bits(sign_bits, n_signs)` emits them in index order!
-    uint32_t m = nz_mask32;
+    uint32_t m     = nz_mask32;
     uint32_t signs = 0u;
     uint32_t cnt   = 0u;
     while (m != 0u) {
@@ -442,9 +459,104 @@ inline void prepare_rans_group_32(const int16_t* qg, uint32_t s_bin, uint32_t gr
     }
     pg.sign_bits = signs;
     pg.n_signs   = static_cast<uint8_t>(cnt);
+
+    // 1.03 KB L1D-resident uint8_t Q4 lookup (16 cache lines total -> 97%+ MTU fill at zero L1 miss cost!)
+    (void)sum_sc;
+    uint32_t rbits_q4 = 0u;
+    for (int i = 0; i < 32; ++i) {
+        rbits_q4 += rom.bits_q4[pg.model_id[i]][pg.sym[i]];
+    }
+    const uint32_t rbits_q8 = rbits_q4 << 4u;
+    uint32_t ebits = 0u;
+    if (pg.has_esc) {
+        for (int i = 0; i < 32; ++i) {
+            if (pg.sym[i] == 32u) {
+                const int v = static_cast<int>(qg[i]);
+                ebits += ue_bit_len(static_cast<uint32_t>((v < 0) ? -v : v) - 32u);
+            }
+        }
+    }
+    out_esc_bits = ebits;
+    return rbits_q8;
 }
 
-// 100% branchless rANS symbol encoder (pure 64-bit rcp42 multiply-shift + CSEL renormalization!)
+inline void prepare_single_superblock(const NormativeRansRom& rom,
+                                      const QuantizedSuperblock& sb,
+                                      uint32_t bypass_thresh,
+                                      PreparedSbAll& out) noexcept {
+    // 1) Scan all 24 groups with NEON once and prepare active groups into L0 / L1 / L2
+    for (uint32_t lay = 0u; lay < 3u; ++lay) {
+        PreparedSbLayer& pl = out.lay[lay];
+        pl.layer_nz_mask = 0u;
+        pl.fwd_bits      = 0u;
+        pl.rans_bits_q8  = 0u;
+        pl.n_rans_grps   = 0u;
+
+        const uint32_t gcnt = kLayerGroupCount[lay];
+        uint32_t grp_bits   = 0u;
+        for (uint32_t k = 0u; k < gcnt; ++k) {
+            pl.bypass_mask_w[k] = 0u;
+            const uint8_t  g  = kLayerGroups[lay][k];
+            const int16_t* qg = &sb.q[static_cast<size_t>(g) * 32u];
+            uint32_t gs = 0u, gm = 0u;
+            scan_group32_abs(qg, gs, gm);
+            if (gs == 0u) continue;
+
+            pl.layer_nz_mask = static_cast<uint16_t>(pl.layer_nz_mask | (1u << k));
+            const bool bypass = (gm >= bypass_thresh) || (gs > 2048u);
+            if (bypass) {
+                const uint32_t w = msb_u32(gm) + 1u;
+                pl.bypass_mask_w[k] = static_cast<uint8_t>(w);
+                uint32_t nz_in_grp = 0u;
+                for (int i = 0; i < 32; ++i) nz_in_grp += (qg[i] != 0) ? 1u : 0u;
+                grp_bits += 1u + 4u + 32u * w + nz_in_grp;
+            } else {
+                const uint32_t s_bin = std::min<uint32_t>(msb_u32((gs + 1u) >> 1u), kScaleBins - 1u);
+                uint32_t esc_bits = 0u;
+                pl.rans_bits_q8 += prepare_rans_group_32(rom, qg, s_bin, gm, out.grps[g], esc_bits);
+                grp_bits += 1u + 3u + out.grps[g].n_signs + esc_bits;
+                ++pl.n_rans_grps;
+            }
+        }
+
+        // Compute exact SB header bits for layer `lay`
+        uint32_t hdr_bits = 0u;
+        if (lay == 0u) {
+            hdr_bits += 1u; // is_intra
+            if (!sb.is_intra) {
+                hdr_bits += 3u + 1u; // ref_slot (3b) + zero_mvd (1b)
+                const bool zero_mvd = (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
+                                       sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
+                if (zero_mvd) {
+                    hdr_bits += 1u; // conditional l0_skip inside ZeroMVD == 1!
+                    if (pl.layer_nz_mask != 0u) hdr_bits += 3u;
+                } else {
+                    for (int m = 0; m < 4; ++m) {
+                        hdr_bits += 1u;
+                        if (sb.mv_diff_qpel[m] != 0) hdr_bits += se_bit_len(sb.mv_diff_qpel[m]);
+                    }
+                    hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 3u : 0u);
+                }
+            } else {
+                hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 3u : 0u);
+            }
+        } else if (lay == 1u) {
+            hdr_bits += 1u; // l1_any
+            if (pl.layer_nz_mask != 0u) {
+                const bool uv_any = ((pl.layer_nz_mask >> 6u) != 0u);
+                hdr_bits += 1u + 6u + (uv_any ? 3u : 0u);
+            }
+        } else {
+            hdr_bits += 1u; // l2_any
+            if (pl.layer_nz_mask != 0u) {
+                const bool uv_any = ((pl.layer_nz_mask >> 8u) != 0u);
+                hdr_bits += 1u + 8u + (uv_any ? 4u : 0u);
+            }
+        }
+        pl.fwd_bits = static_cast<uint16_t>(hdr_bits + grp_bits);
+    }
+}
+
 inline uint32_t rans_step_div(uint32_t s, const RansEncSym& es) noexcept {
     const uint32_t freq = static_cast<uint32_t>(es.freq);
     const uint32_t q    = static_cast<uint32_t>((static_cast<uint64_t>(s) * es.rcp42) >> 42u);
@@ -453,108 +565,128 @@ inline uint32_t rans_step_div(uint32_t s, const RansEncSym& es) noexcept {
 
 inline void rans_put_sym_fast(uint32_t& state, const RansEncSym& es,
                               uint16_t* rev_words, size_t& rev_pos) noexcept {
-    const uint32_t x_max  = static_cast<uint32_t>(es.freq) << 20u; // ((16384 >> 10) << 16) * freq
+    const uint32_t x_max  = static_cast<uint32_t>(es.freq) << 20u;
     const uint32_t renorm = static_cast<uint32_t>(state >= x_max);
     rev_words[rev_pos]    = static_cast<uint16_t>(state & 0xFFFFu);
     rev_pos              += renorm;
     state                 = rans_step_div(renorm ? (state >> 16u) : state, es);
 }
 
-// Attempts to encode `slice` [0..slice.size()-1] into a single <= 1200-byte ALF packet.
-// Returns true if it fits within `kAlfMaxPayloadBytes` (1168 B), false on overflow so caller shrinks slice!
-bool try_encode_single_alf_packet(
-    std::span<const QuantizedSuperblock> slice,
-    std::span<const SbScanMeta> slice_meta,
+struct PacketSlicePlan {
+    uint8_t  layer            = 0u;
+    uint8_t  pkt_idx_in_layer = 0u;
+    uint8_t  pkt_cnt_in_layer = 0u;
+    uint8_t  flags            = 0u;
+    uint16_t sb_off           = 0u;
+    uint16_t sb_cnt           = 0u;
+};
+
+// Encodes one pre-planned SoA (layer, [sb_off .. sb_off + sb_cnt)) slice directly into `out_pkt` (zero retries!)
+bool emit_planned_layer_packet(
+    const NormativeRansRom& rom,
+    std::span<const QuantizedSuperblock> batch_sbs,
+    const PreparedSbAll* prep_sbs,
+    const PacketSlicePlan& plan,
     uint32_t frame_id,
     uint8_t  batch_id,
-    uint16_t sb_start,
+    uint16_t batch_sb_begin,
     uint16_t frame_delta_q4,
     int16_t  eff_y_clean,
-    uint8_t  flags,
-    uint8_t  bit_depth,
-    PreparedRansGroup* grp_scratch,
-    size_t grp_scratch_cap,
     AlfPacket& out_pkt) noexcept
 {
-    const NormativeRansRom& rom = rans_rom();
     uint8_t fwd_buf[kAlfMaxPayloadBytes];
     BitWriter bw{};
     bw.init(fwd_buf, kAlfMaxPayloadBytes);
 
+    const uint32_t lay  = plan.layer;
+    const uint32_t gcnt = kLayerGroupCount[lay];
+    const PreparedRansGroup* grp_ptrs[512];
     size_t n_grp = 0u;
-    const uint32_t bypass_thresh = 1u << (static_cast<uint32_t>(bit_depth) + 2u);
 
-    for (size_t sbi = 0; sbi < slice.size(); ++sbi) {
-        const QuantizedSuperblock& sb = slice[sbi];
-        const SbScanMeta& meta        = slice_meta[sbi];
-        const uint32_t nz_mask        = meta.nz_mask;
+    for (uint16_t i = 0u; i < plan.sb_cnt; ++i) {
+        const size_t idx               = static_cast<size_t>(plan.sb_off) + i;
+        const QuantizedSuperblock& sb  = batch_sbs[idx];
+        const PreparedSbAll& pa        = prep_sbs[idx];
+        const PreparedSbLayer& pl      = pa.lay[lay];
+        const uint32_t mask            = pl.layer_nz_mask;
 
-        bw.put_bits(sb.is_intra ? 1u : 0u, 1u);
-        if (!sb.is_intra) {
-            bw.put_bits(sb.ref_slot & 7u, 3u);
-            const bool zero_mvd = (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
-                                   sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
-            bw.put_bits(zero_mvd ? 1u : 0u, 1u);
-            if (zero_mvd) {
-                // Gate M3 Audit Fix: `sb_skip` is coded CONDITIONALLY inside `ZeroMVD == 1` ONLY!
-                // Zero extra overhead bits on active textured motion (`ZeroMVD == 0`)!
-                const bool sb_skip = (nz_mask == 0u);
-                bw.put_bits(sb_skip ? 1u : 0u, 1u);
-                if (sb_skip) {
-                    if (bw.overflow) return false;
-                    continue;
+        if (lay == 0u) {
+            bw.put_bits(sb.is_intra ? 1u : 0u, 1u);
+            if (!sb.is_intra) {
+                bw.put_bits(sb.ref_slot & 7u, 3u);
+                const bool zero_mvd = (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
+                                       sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
+                bw.put_bits(zero_mvd ? 1u : 0u, 1u);
+                if (zero_mvd) {
+                    const bool l0_skip = (mask == 0u);
+                    bw.put_bits(l0_skip ? 1u : 0u, 1u);
+                    if (l0_skip) continue;
+                    bw.put_bits(mask, 3u);
+                } else {
+                    for (int m = 0; m < 4; ++m) {
+                        const int16_t d = sb.mv_diff_qpel[m];
+                        bw.put_bits((d == 0) ? 1u : 0u, 1u);
+                        if (d != 0) bw.put_se(static_cast<int32_t>(d));
+                    }
+                    bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
+                    if (mask == 0u) continue;
+                    bw.put_bits(mask, 3u);
                 }
             } else {
-                for (int m = 0; m < 4; ++m) {
-                    const int16_t d = sb.mv_diff_qpel[m];
-                    bw.put_bits((d == 0) ? 1u : 0u, 1u);
-                    if (d != 0) bw.put_se(static_cast<int32_t>(d));
-                }
+                bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
+                if (mask == 0u) continue;
+                bw.put_bits(mask, 3u);
             }
+        } else if (lay == 1u) {
+            bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
+            if (mask == 0u) continue;
+            const uint32_t uv_m = (mask >> 6u) & 0x7u;
+            bw.put_bits((uv_m != 0u) ? 1u : 0u, 1u);
+            bw.put_bits(mask & 0x3Fu, 6u);
+            if (uv_m != 0u) bw.put_bits(uv_m, 3u);
+        } else {
+            bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
+            if (mask == 0u) continue;
+            const uint32_t uv_m = (mask >> 8u) & 0xFu;
+            bw.put_bits((uv_m != 0u) ? 1u : 0u, 1u);
+            bw.put_bits(mask & 0xFFu, 8u);
+            if (uv_m != 0u) bw.put_bits(uv_m, 4u);
         }
 
-        // Emit 3-tier hierarchical nonzero flags: Y_any (1b), UV_any (1b), then group masks
-        const uint32_t y_mask  = nz_mask & 0xFFFFu;
-        const uint32_t uv_mask = (nz_mask >> 16u) & 0xFFu;
-        bw.put_bits((y_mask  != 0u) ? 1u : 0u, 1u);
-        bw.put_bits((uv_mask != 0u) ? 1u : 0u, 1u);
-        if (y_mask  != 0u) bw.put_bits(y_mask,  16u);
-        if (uv_mask != 0u) bw.put_bits(uv_mask,  8u);
-
-        for (uint32_t g = 0u; g < static_cast<uint32_t>(kGroupsPerSb); ++g) {
-            if (((nz_mask >> g) & 1u) == 0u) continue;
-            const int16_t* qg = &sb.q[g * 32u];
-            const bool bypass = (meta.grp_max[g] >= bypass_thresh) || (meta.grp_sum[g] > 2048u);
-            if (bypass) {
-                bw.put_bits(1u, 1u); // bypass = 1
-                const uint32_t w = msb_u32(meta.grp_max[g]) + 1u; // 1..15
-                bw.put_bits(w - 1u, 4u);
-                for (int i = 0; i < 32; ++i) {
-                    const int v = static_cast<int>(qg[i]);
+        for (uint32_t k = 0u; k < gcnt; ++k) {
+            if (((mask >> k) & 1u) == 0u) continue;
+            const uint8_t  g  = kLayerGroups[lay][k];
+            const int16_t* qg = &sb.q[static_cast<size_t>(g) * 32u];
+            const uint8_t  bw_w = pl.bypass_mask_w[k];
+            if (bw_w != 0u) {
+                bw.put_bits(1u, 1u);
+                bw.put_bits(static_cast<uint32_t>(bw_w) - 1u, 4u);
+                for (int c = 0; c < 32; ++c) {
+                    const int v = static_cast<int>(qg[c]);
                     const uint32_t a = static_cast<uint32_t>((v < 0) ? -v : v);
-                    bw.put_bits(a, w);
+                    bw.put_bits(a, bw_w);
                     if (a != 0u) bw.put_bits((v < 0) ? 1u : 0u, 1u);
                 }
             } else {
-                if (n_grp >= grp_scratch_cap) return false;
-                bw.put_bits(0u, 1u); // bypass = 0 -> 4-way rANS group!
-                const uint32_t s_bin = std::min<uint32_t>(msb_u32((meta.grp_sum[g] + 1u) >> 1u), kScaleBins - 1u);
-                bw.put_bits(s_bin, 3u);
-                prepare_rans_group_32(qg, s_bin, meta.grp_max[g], grp_scratch[n_grp++]);
+                if (n_grp >= 512u) return false;
+                const PreparedRansGroup& pg = pa.grps[g];
+                bw.put_bits(0u, 1u);
+                bw.put_bits(static_cast<uint32_t>(pg.model_id[0] >> 2u), 3u);
+                grp_ptrs[n_grp++] = &pg;
             }
             if (bw.overflow) return false;
         }
     }
 
-    // Phase 1b: emit group-packed non-zero sign bits (1 call per group!) + rare escape suffixes (a >= 32)
+    // Phase 1b: packed group signs + rare escapes
     for (size_t gi = 0u; gi < n_grp; ++gi) {
-        const PreparedRansGroup& pg = grp_scratch[gi];
+        const PreparedRansGroup& pg = *grp_ptrs[gi];
         bw.put_bits(pg.sign_bits, pg.n_signs);
         if (pg.has_esc) {
             const int16_t* qg = pg.src_q;
-            for (int i = 0; i < 32; ++i) {
-                if (pg.sym[i] == 32u) {
-                    const int v = static_cast<int>(qg[i]);
+            for (int c = 0; c < 32; ++c) {
+                if (pg.sym[c] == 32u) {
+                    const int v = static_cast<int>(qg[c]);
                     bw.put_ue(static_cast<uint32_t>((v < 0) ? -v : v) - 32u);
                 }
             }
@@ -565,36 +697,33 @@ bool try_encode_single_alf_packet(
     const size_t fwd_bytes = bw.finish();
     if (bw.overflow || fwd_bytes > kAlfMaxPayloadBytes) return false;
 
-    // Encode all `grp_scratch` groups in 4-way group-interleaved branchless rANS (`grp_k` -> state `grp_k & 3`)
     static constexpr size_t kMaxRansWords = kAlfMaxPayloadBytes / 2u;
     uint16_t rev_words[kMaxRansWords + 136u];
     size_t   rev_pos   = 0u;
     uint32_t states[4] = {kRansL, kRansL, kRansL, kRansL};
 
-    // Reverse order of groups AND reverse order of elements (i = 31 down to 0) so forward decoder pops 0..31!
     const size_t rem = n_grp & 3u;
     if (rem != 0u) {
         const size_t base = n_grp - rem;
-        for (int i = 31; i >= 0; --i) {
+        for (int c = 31; c >= 0; --c) {
             for (int lane = static_cast<int>(rem) - 1; lane >= 0; --lane) {
-                const PreparedRansGroup& pg = grp_scratch[base + static_cast<size_t>(lane)];
-                rans_put_sym_fast(states[lane], rom.enc_models[pg.model_id[i]][pg.sym[i]], rev_words, rev_pos);
+                const PreparedRansGroup& pg = *grp_ptrs[base + static_cast<size_t>(lane)];
+                rans_put_sym_fast(states[lane], rom.enc_models[pg.model_id[c]][pg.sym[c]], rev_words, rev_pos);
             }
         }
         if (rev_pos > kMaxRansWords) return false;
     }
     for (size_t blk4 = n_grp - rem; blk4 >= 4u; blk4 -= 4u) {
         const size_t base = blk4 - 4u;
-        const PreparedRansGroup& g0 = grp_scratch[base + 0u];
-        const PreparedRansGroup& g1 = grp_scratch[base + 1u];
-        const PreparedRansGroup& g2 = grp_scratch[base + 2u];
-        const PreparedRansGroup& g3 = grp_scratch[base + 3u];
-        for (int i = 31; i >= 0; --i) {
-            // True 4-wide superscalar prefix-sum renormalization (zero cross-lane dependency on rev_pos!)
-            const RansEncSym& e3 = rom.enc_models[g3.model_id[i]][g3.sym[i]];
-            const RansEncSym& e2 = rom.enc_models[g2.model_id[i]][g2.sym[i]];
-            const RansEncSym& e1 = rom.enc_models[g1.model_id[i]][g1.sym[i]];
-            const RansEncSym& e0 = rom.enc_models[g0.model_id[i]][g0.sym[i]];
+        const PreparedRansGroup& g0 = *grp_ptrs[base + 0u];
+        const PreparedRansGroup& g1 = *grp_ptrs[base + 1u];
+        const PreparedRansGroup& g2 = *grp_ptrs[base + 2u];
+        const PreparedRansGroup& g3 = *grp_ptrs[base + 3u];
+        for (int c = 31; c >= 0; --c) {
+            const RansEncSym& e3 = rom.enc_models[g3.model_id[c]][g3.sym[c]];
+            const RansEncSym& e2 = rom.enc_models[g2.model_id[c]][g2.sym[c]];
+            const RansEncSym& e1 = rom.enc_models[g1.model_id[c]][g1.sym[c]];
+            const RansEncSym& e0 = rom.enc_models[g0.model_id[c]][g0.sym[c]];
 
             const uint32_t r3 = static_cast<uint32_t>(states[3] >= (static_cast<uint32_t>(e3.freq) << 20u));
             const uint32_t r2 = static_cast<uint32_t>(states[2] >= (static_cast<uint32_t>(e2.freq) << 20u));
@@ -622,38 +751,95 @@ bool try_encode_single_alf_packet(
 
     uint8_t* pkt_ptr = out_pkt.bytes.data();
     uint8_t* pay_ptr = pkt_ptr + kAlfHeaderBytes;
-    if (fwd_bytes > 0u) {
-        std::memcpy(pay_ptr, fwd_buf, fwd_bytes);
-    }
+    if (fwd_bytes > 0u) std::memcpy(pay_ptr, fwd_buf, fwd_bytes);
     if (n_grp > 0u) {
         uint8_t* st_ptr = pay_ptr + fwd_bytes;
-        for (size_t l = 0; l < 4u; ++l) {
-            write_u32_le(st_ptr + l * 4u, states[l]);
-        }
+        for (size_t l = 0; l < 4u; ++l) write_u32_le(st_ptr + l * 4u, states[l]);
         uint8_t* w_dst = st_ptr + 16u;
-        for (size_t k = 0; k < rev_pos; ++k) {
-            write_u16_le(w_dst + k * 2u, rev_words[rev_pos - 1u - k]);
-        }
+        for (size_t k = 0; k < rev_pos; ++k) write_u16_le(w_dst + k * 2u, rev_words[rev_pos - 1u - k]);
     }
 
-    // Serialize 32-byte ALF header (explicit little-endian byte packing)
     write_u32_le(pkt_ptr +  0u, kAlfMagicVer);
     write_u32_le(pkt_ptr +  4u, frame_id);
-    write_u16_le(pkt_ptr +  8u, sb_start);
-    write_u16_le(pkt_ptr + 10u, static_cast<uint16_t>(slice.size()));
+    write_u16_le(pkt_ptr +  8u, static_cast<uint16_t>(batch_sb_begin + plan.sb_off));
+    write_u16_le(pkt_ptr + 10u, plan.sb_cnt);
     write_u16_le(pkt_ptr + 12u, frame_delta_q4);
     write_u16_le(pkt_ptr + 14u, static_cast<uint16_t>(eff_y_clean));
     pkt_ptr[16] = batch_id;
-    pkt_ptr[17] = 0u; // patched once total packets in batch are known
-    pkt_ptr[18] = 0u;
-    pkt_ptr[19] = flags;
+    pkt_ptr[17] = plan.pkt_idx_in_layer;
+    pkt_ptr[18] = plan.pkt_cnt_in_layer;
+    pkt_ptr[19] = plan.flags;
     write_u16_le(pkt_ptr + 20u, static_cast<uint16_t>(fwd_bytes));
     write_u16_le(pkt_ptr + 22u, static_cast<uint16_t>(total_payload));
     write_u32_le(pkt_ptr + 24u, static_cast<uint32_t>(n_grp));
-    write_u32_le(pkt_ptr + 28u, 0u);
+
+    uint32_t h = fnv1a_32(pkt_ptr, 28u);
+    h = fnv1a_32(pay_ptr, total_payload, h);
+    write_u32_le(pkt_ptr + 28u, h);
 
     out_pkt.size = static_cast<uint16_t>(kAlfHeaderBytes + total_payload);
     return true;
+}
+
+inline size_t max_slice_payload_bytes(uint32_t sum_fwd_bits, uint32_t sum_rans_bits_q8, uint32_t sum_rans_grps) noexcept {
+    const size_t fwd_b = (sum_fwd_bits + 7u) >> 3u;
+    if (sum_rans_grps == 0u) return fwd_b;
+    // Telescope upper bound: ceil(sum_rans_bits_q8 / 4096) + 2 16-bit guard words + 16B final states
+    const size_t max_words = ((sum_rans_bits_q8 + 4095u) >> 12u) + 2u;
+    return fwd_b + 16u + max_words * 2u;
+}
+
+struct BatchWorkspace {
+    std::vector<PreparedSbAll>   prep;
+    std::vector<PacketSlicePlan> plans;
+};
+
+BatchWorkspace& tls_batch_workspace() {
+    thread_local BatchWorkspace ws;
+    return ws;
+}
+
+struct PrepParCtx {
+    const NormativeRansRom*             rom;
+    std::span<const QuantizedSuperblock> sbs;
+    PreparedSbAll*                      dst;
+    uint32_t                            bypass_thresh;
+    size_t                              grain;
+};
+
+void prep_chunk_task(void* raw, uint32_t task_idx) noexcept {
+    const auto* c = static_cast<const PrepParCtx*>(raw);
+    const size_t beg = static_cast<size_t>(task_idx) * c->grain;
+    const size_t end = std::min<size_t>(c->sbs.size(), beg + c->grain);
+    for (size_t i = beg; i < end; ++i) {
+        prepare_single_superblock(*c->rom, c->sbs[i], c->bypass_thresh, c->dst[i]);
+    }
+}
+
+struct EmitParCtx {
+    const NormativeRansRom*              rom;
+    std::span<const QuantizedSuperblock> sbs;
+    const PreparedSbAll*                 prep;
+    const PacketSlicePlan*               plans;
+    AlfPacket*                           out_pkts;
+    uint32_t                             frame_id;
+    uint8_t                              batch_id;
+    uint16_t                             sb_begin;
+    uint16_t                             frame_delta_q4;
+    int16_t                              eff_y_clean;
+};
+
+void emit_pkt_task(void* raw, uint32_t pkt_idx) noexcept {
+    const auto* c = static_cast<const EmitParCtx*>(raw);
+    const PacketSlicePlan& pl = c->plans[pkt_idx];
+    if (!emit_planned_layer_packet(
+            *c->rom, c->sbs, c->prep, pl,
+            c->frame_id, c->batch_id, c->sb_begin,
+            c->frame_delta_q4, c->eff_y_clean,
+            c->out_pkts[pkt_idx])) {
+        // Defensive fallback if an adversarial single SB ever exceeded 1168B
+        c->out_pkts[pkt_idx].size = 0u;
+    }
 }
 
 } // namespace
@@ -667,78 +853,98 @@ void encode_batch_rans4_alf(
     int16_t  eff_y_clean,
     uint8_t  flags,
     uint8_t  bit_depth,
-    std::vector<AlfPacket>& out_packets)
+    std::vector<AlfPacket>& out_packets,
+    AlfParallelForFn par_fn,
+    void* par_ctx)
 {
     if (batch_sbs.empty()) return;
-    const size_t first_pkt_idx = out_packets.size();
+    const NormativeRansRom& rom = rans_rom();
+    BatchWorkspace& ws = tls_batch_workspace();
+    if (ws.prep.size() < batch_sbs.size()) ws.prep.resize(batch_sbs.size());
+    ws.plans.clear();
 
-    static constexpr size_t kMaxChunkSbs    = 512u;
-    static constexpr size_t kMaxScratchGrps = 512u;
-    SbScanMeta        sb_meta[kMaxChunkSbs];
-    PreparedRansGroup grp_scratch[kMaxScratchGrps];
+    const uint32_t bypass_thresh = 1u << (static_cast<uint32_t>(bit_depth) + 2u);
+    const size_t   n_sbs         = batch_sbs.size();
 
-    for (size_t chunk_off = 0u; chunk_off < batch_sbs.size(); chunk_off += kMaxChunkSbs) {
-        const size_t chunk_len = std::min<size_t>(kMaxChunkSbs, batch_sbs.size() - chunk_off);
-        const auto   chunk_sbs = batch_sbs.subspan(chunk_off, chunk_len);
-
-        // Single-pass NEON group scan cached on stack (zero heap allocations, zero redundant scans!)
-        for (size_t i = 0; i < chunk_len; ++i) {
-            SbScanMeta& m = sb_meta[i];
-            m.nz_mask = 0u;
-            uint32_t sum_tot = 0u, nz_grps = 0u;
-            for (uint32_t g = 0u; g < static_cast<uint32_t>(kGroupsPerSb); ++g) {
-                scan_group32_abs(&chunk_sbs[i].q[g * 32u], m.grp_sum[g], m.grp_max[g]);
-                if (m.grp_sum[g] != 0u) {
-                    m.nz_mask |= (1u << g);
-                    sum_tot += m.grp_sum[g];
-                    ++nz_grps;
-                }
-            }
-            const uint32_t est = (nz_grps == 0u) ? 1u : (3u + nz_grps * 2u + ((sum_tot * 9u) >> 5u));
-            m.est_bytes = static_cast<uint16_t>(std::min<uint32_t>(est, 1200u));
-        }
-
-        const std::span<const SbScanMeta> meta_span(sb_meta, chunk_len);
-        size_t cur = 0u;
-        while (cur < chunk_len) {
-            size_t cnt = 1u;
-            uint32_t acc_est = static_cast<uint32_t>(sb_meta[cur].est_bytes) + 18u; // +16B rANS states
-            while (cur + cnt < chunk_len && acc_est + sb_meta[cur + cnt].est_bytes <= 900u) {
-                acc_est += sb_meta[cur + cnt].est_bytes;
-                ++cnt;
-            }
-
-            AlfPacket pkt{};
-            while (true) {
-                if (try_encode_single_alf_packet(
-                        chunk_sbs.subspan(cur, cnt),
-                        meta_span.subspan(cur, cnt),
-                        frame_id, batch_id,
-                        static_cast<uint16_t>(sb_begin + chunk_off + cur),
-                        frame_delta_q4, eff_y_clean, flags, bit_depth,
-                        grp_scratch, kMaxScratchGrps, pkt)) {
-                    break;
-                }
-                if (cnt == 1u) {
-                    break;
-                }
-                cnt = std::max<size_t>(1u, (cnt * 3u) >> 2u);
-            }
-            out_packets.push_back(pkt);
-            cur += cnt;
+    // Phase A: Prepare all superblocks into L0 / L1 / L2 (parallelized across 64-SB sub-slices if par_fn provided!)
+    if (par_fn && n_sbs > 96u) {
+        constexpr size_t kGrain = 64u;
+        const uint32_t n_tasks = static_cast<uint32_t>((n_sbs + kGrain - 1u) / kGrain);
+        PrepParCtx pctx{&rom, batch_sbs, ws.prep.data(), bypass_thresh, kGrain};
+        par_fn(par_ctx, n_tasks, &prep_chunk_task, &pctx);
+    } else {
+        for (size_t i = 0; i < n_sbs; ++i) {
+            prepare_single_superblock(rom, batch_sbs[i], bypass_thresh, ws.prep[i]);
         }
     }
 
-    const uint8_t pkt_cnt = static_cast<uint8_t>(std::min<size_t>(255u, out_packets.size() - first_pkt_idx));
-    for (size_t idx = first_pkt_idx; idx < out_packets.size(); ++idx) {
-        AlfPacket& p = out_packets[idx];
-        uint8_t* b   = p.bytes.data();
-        b[17] = static_cast<uint8_t>(std::min<size_t>(255u, idx - first_pkt_idx));
-        b[18] = pkt_cnt;
-        const uint16_t pay_len = read_u16_le(b + 22u);
-        uint32_t h = fnv1a_32(b, 28u);
-        h = fnv1a_32(b + kAlfHeaderBytes, pay_len, h);
-        write_u32_le(b + 28u, h);
+    // Determine which SoA layers have non-zero data in this batch (L0 is always emitted to carry MVs/modes)
+    uint8_t active_layers_mask = 1u; // bit 0: L0 always active
+    for (size_t i = 0; i < n_sbs; ++i) {
+        if (ws.prep[i].lay[1].layer_nz_mask != 0u) active_layers_mask |= 2u;
+        if (ws.prep[i].lay[2].layer_nz_mask != 0u) active_layers_mask |= 4u;
+    }
+    const bool is_anchor = ((flags & 1u) != 0u);
+
+    // Phase B: Exact O(N) MTU packet slicer per layer (packs interior packets to ~1185-1200 B = 98.8%-100% MTU!)
+    for (uint8_t lay = 0u; lay < 3u; ++lay) {
+        if (((active_layers_mask >> lay) & 1u) == 0u) continue;
+        const size_t layer_plan_start = ws.plans.size();
+        const uint8_t pkt_flags = pack_alf_flags(is_anchor, static_cast<SubbandLayer>(lay), active_layers_mask);
+
+        size_t cur = 0u;
+        while (cur < n_sbs) {
+            uint32_t sum_fwd_bits = ws.prep[cur].lay[lay].fwd_bits;
+            uint32_t sum_rbits_q8 = ws.prep[cur].lay[lay].rans_bits_q8;
+            uint32_t sum_rgrps    = ws.prep[cur].lay[lay].n_rans_grps;
+            size_t   cnt          = 1u;
+
+            while (cur + cnt < n_sbs) {
+                const PreparedSbLayer& nxt = ws.prep[cur + cnt].lay[lay];
+                const uint32_t nfwd   = sum_fwd_bits + nxt.fwd_bits;
+                const uint32_t nrbits = sum_rbits_q8 + nxt.rans_bits_q8;
+                const uint32_t nrgrps = sum_rgrps    + nxt.n_rans_grps;
+                if (nrgrps > 500u || max_slice_payload_bytes(nfwd, nrbits, nrgrps) > kAlfMaxPayloadBytes) {
+                    break;
+                }
+                sum_fwd_bits = nfwd;
+                sum_rbits_q8 = nrbits;
+                sum_rgrps    = nrgrps;
+                ++cnt;
+            }
+
+            PacketSlicePlan plan{};
+            plan.layer  = lay;
+            plan.flags  = pkt_flags;
+            plan.sb_off = static_cast<uint16_t>(cur);
+            plan.sb_cnt = static_cast<uint16_t>(cnt);
+            ws.plans.push_back(plan);
+            cur += cnt;
+        }
+
+        const size_t l_cnt = ws.plans.size() - layer_plan_start;
+        const uint8_t pkt_cnt_u8 = static_cast<uint8_t>(std::min<size_t>(255u, l_cnt));
+        for (size_t k = 0u; k < l_cnt; ++k) {
+            ws.plans[layer_plan_start + k].pkt_idx_in_layer = static_cast<uint8_t>(std::min<size_t>(255u, k));
+            ws.plans[layer_plan_start + k].pkt_cnt_in_layer = pkt_cnt_u8;
+        }
+    }
+
+    // Phase C: Emit all packets (parallelized at individual packet granularity when par_fn is provided!)
+    const size_t base_out = out_packets.size();
+    const size_t n_pkts   = ws.plans.size();
+    out_packets.resize(base_out + n_pkts);
+
+    EmitParCtx ectx{
+        &rom, batch_sbs, ws.prep.data(), ws.plans.data(),
+        &out_packets[base_out], frame_id, batch_id, sb_begin, frame_delta_q4, eff_y_clean
+    };
+    if (par_fn && n_pkts > 1u) {
+        par_fn(par_ctx, static_cast<uint32_t>(n_pkts), &emit_pkt_task, &ectx);
+    } else {
+        for (uint32_t p = 0u; p < static_cast<uint32_t>(n_pkts); ++p) {
+            emit_pkt_task(&ectx, p);
+        }
     }
 }
 
@@ -747,7 +953,8 @@ bool decode_alf_packet_rans4(
     uint8_t bit_depth,
     std::span<QuantizedSuperblock> out_frame_sbs,
     ReferenceSlotBank* decoder_slot_bank,
-    int slot_idx) noexcept
+    int slot_idx,
+    AlfFrameRxTracker* rx_tracker) noexcept
 {
     if (datagram.size() < kAlfHeaderBytes || datagram.size() > kAlfMaxDatagramBytes) return false;
     const uint8_t* b = datagram.data();
@@ -755,6 +962,7 @@ bool decode_alf_packet_rans4(
 
     const uint16_t sb_start   = read_u16_le(b +  8u);
     const uint16_t sb_count   = read_u16_le(b + 10u);
+    const uint8_t  flags      = b[19];
     const uint16_t fwd_bytes  = read_u16_le(b + 20u);
     const uint16_t pay_bytes  = read_u16_le(b + 22u);
     const uint32_t rans_grps  = read_u32_le(b + 24u);
@@ -762,6 +970,11 @@ bool decode_alf_packet_rans4(
 
     if (sb_count == 0u || static_cast<size_t>(sb_start) + sb_count > out_frame_sbs.size()) return false;
     if (kAlfHeaderBytes + pay_bytes != datagram.size() || fwd_bytes > pay_bytes) return false;
+
+    const SubbandLayer layer_enum = unpack_alf_layer(flags);
+    const uint32_t     lay        = static_cast<uint32_t>(layer_enum);
+    const uint8_t      act_mask   = unpack_alf_active_layers(flags);
+    if (lay >= 3u) return false;
 
     uint32_t calc_fnv = fnv1a_32(b, 28u);
     calc_fnv = fnv1a_32(b + kAlfHeaderBytes, pay_bytes, calc_fnv);
@@ -771,7 +984,6 @@ bool decode_alf_packet_rans4(
     BitReader br{};
     br.init(pay_ptr, fwd_bytes);
 
-    // Prepare 4-way rANS decoder state with stack guard padding for 100% branchless renormalization!
     uint32_t states[4]{};
     alignas(8) uint8_t w_buf[kAlfMaxPayloadBytes + 272u]{};
     const uint8_t* w_ptr      = w_buf;
@@ -785,8 +997,6 @@ bool decode_alf_packet_rans4(
         w_real_end = w_buf + w_bytes;
     }
 
-    // First pass over forward bitstream: decode SB headers, bypass groups, and record pointers to rANS groups
-    // together with their `s_bin` so we can decode rANS groups in 4-way SIMD/ILP batches of 4!
     struct RansTarget {
         int16_t* dst_q;
         uint8_t  s_bin;
@@ -794,40 +1004,64 @@ bool decode_alf_packet_rans4(
     RansTarget targets[512];
     if (rans_grps > 512u) return false;
     uint32_t t_cnt = 0u;
+    const uint32_t gcnt = kLayerGroupCount[lay];
 
+    // Phase 1: Decode SoA layer headers & bypass groups, touching ONLY `lay`'s groups/fields!
     for (uint16_t sbi = 0u; sbi < sb_count; ++sbi) {
         QuantizedSuperblock& sb = out_frame_sbs[sb_start + sbi];
-        sb.mv_diff_qpel[0] = 0; sb.mv_diff_qpel[1] = 0;
-        sb.mv_diff_qpel[2] = 0; sb.mv_diff_qpel[3] = 0;
-        sb.ref_slot = 0u;
+        uint32_t mask = 0u;
 
-        sb.is_intra = static_cast<uint8_t>(br.get_bit());
-        if (!sb.is_intra) {
-            sb.ref_slot = static_cast<uint8_t>(br.get_bits(3u));
-            const bool zero_mvd = (br.get_bit() != 0u);
-            if (zero_mvd) {
-                const bool sb_skip = (br.get_bit() != 0u);
-                if (sb_skip) {
-                    std::memset(sb.q, 0, sizeof(sb.q));
-                    continue;
+        if (lay == 0u) {
+            sb.mv_diff_qpel[0] = 0; sb.mv_diff_qpel[1] = 0;
+            sb.mv_diff_qpel[2] = 0; sb.mv_diff_qpel[3] = 0;
+            sb.ref_slot = 0u;
+            sb.is_intra = static_cast<uint8_t>(br.get_bit());
+            if (!sb.is_intra) {
+                sb.ref_slot = static_cast<uint8_t>(br.get_bits(3u));
+                const bool zero_mvd = (br.get_bit() != 0u);
+                if (zero_mvd) {
+                    const bool l0_skip = (br.get_bit() != 0u);
+                    if (!l0_skip) mask = br.get_bits(3u);
+                } else {
+                    for (int m = 0; m < 4; ++m) {
+                        const bool z = (br.get_bit() != 0u);
+                        sb.mv_diff_qpel[m] = z ? int16_t(0) : static_cast<int16_t>(br.get_se());
+                    }
+                    if (br.get_bit() != 0u) mask = br.get_bits(3u);
                 }
             } else {
-                for (int m = 0; m < 4; ++m) {
-                    const bool z = (br.get_bit() != 0u);
-                    sb.mv_diff_qpel[m] = z ? int16_t(0) : static_cast<int16_t>(br.get_se());
+                if (br.get_bit() != 0u) mask = br.get_bits(3u);
+            }
+            // If batch completely omitted an empty L1 or L2 stream, zero those groups deterministically
+            if ((act_mask & 2u) == 0u) {
+                for (uint32_t k = 0u; k < kLayerGroupCount[1]; ++k) {
+                    std::memset(&sb.q[static_cast<size_t>(kLayerGroups[1][k]) * 32u], 0, 32u * sizeof(int16_t));
                 }
+            }
+            if ((act_mask & 4u) == 0u) {
+                for (uint32_t k = 0u; k < kLayerGroupCount[2]; ++k) {
+                    std::memset(&sb.q[static_cast<size_t>(kLayerGroups[2][k]) * 32u], 0, 32u * sizeof(int16_t));
+                }
+            }
+        } else if (lay == 1u) {
+            if (br.get_bit() != 0u) {
+                const bool uv_any = (br.get_bit() != 0u);
+                const uint32_t ym = br.get_bits(6u);
+                const uint32_t um = uv_any ? br.get_bits(3u) : 0u;
+                mask = ym | (um << 6u);
+            }
+        } else {
+            if (br.get_bit() != 0u) {
+                const bool uv_any = (br.get_bit() != 0u);
+                const uint32_t ym = br.get_bits(8u);
+                const uint32_t um = uv_any ? br.get_bits(4u) : 0u;
+                mask = ym | (um << 8u);
             }
         }
 
-        const bool y_any  = (br.get_bit() != 0u);
-        const bool uv_any = (br.get_bit() != 0u);
-        const uint32_t y_mask  = y_any  ? br.get_bits(16u) : 0u;
-        const uint32_t uv_mask = uv_any ? br.get_bits(8u)  : 0u;
-        const uint32_t nz_mask = y_mask | (uv_mask << 16u);
-
-        for (uint32_t g = 0u; g < static_cast<uint32_t>(kGroupsPerSb); ++g) {
-            int16_t* qg = &sb.q[g * 32u];
-            if (((nz_mask >> g) & 1u) == 0u) {
+        for (uint32_t k = 0u; k < gcnt; ++k) {
+            int16_t* qg = &sb.q[static_cast<size_t>(kLayerGroups[lay][k]) * 32u];
+            if (((mask >> k) & 1u) == 0u) {
                 std::memset(qg, 0, 32u * sizeof(int16_t));
                 continue;
             }
@@ -835,11 +1069,11 @@ bool decode_alf_packet_rans4(
             if (bypass) {
                 const uint32_t w = br.get_bits(4u) + 1u;
                 if (w > static_cast<uint32_t>(bit_depth) + 7u) return false;
-                for (int i = 0; i < 32; ++i) {
+                for (int c = 0; c < 32; ++c) {
                     const uint32_t a = br.get_bits(w);
                     int v = static_cast<int>(a);
                     if (a != 0u && br.get_bit() != 0u) v = -v;
-                    qg[i] = static_cast<int16_t>(v);
+                    qg[c] = static_cast<int16_t>(v);
                 }
             } else {
                 const uint8_t s_bin = static_cast<uint8_t>(br.get_bits(3u));
@@ -851,7 +1085,7 @@ bool decode_alf_packet_rans4(
     }
     if (t_cnt != rans_grps) return false;
 
-    // Phase 2a: Pure uninterrupted 4-way group-interleaved branchless rANS magnitude decode!
+    // Phase 2a: 4-wide superscalar prefix-sum rANS magnitude decode
     const NormativeRansRom& rom = rans_rom();
     auto pop_rans_fast = [&](uint32_t& st, uint8_t model_idx) noexcept -> uint8_t {
         const uint32_t slot   = st & (kRansScale - 1u);
@@ -889,7 +1123,6 @@ bool decode_alf_packet_rans4(
                 const uint8_t m2 = static_cast<uint8_t>(sb2 | static_cast<uint8_t>((x2 >= 2u) + (x2 >= 4u) + (x2 >= 8u)));
                 const uint8_t m3 = static_cast<uint8_t>(sb3 | static_cast<uint8_t>((x3 >= 2u) + (x3 >= 4u) + (x3 >= 8u)));
 
-                // True 4-wide superscalar prefix-sum decode (zero cross-lane dependency on w_ptr!)
                 const uint32_t sl0 = states[0] & (kRansScale - 1u);
                 const uint32_t sl1 = states[1] & (kRansScale - 1u);
                 const uint32_t sl2 = states[2] & (kRansScale - 1u);
@@ -905,20 +1138,20 @@ bool decode_alf_packet_rans4(
                 const uint32_t in2 = rom.dec_info[m2][sy2];
                 const uint32_t in3 = rom.dec_info[m3][sy3];
 
-                uint32_t ns0 = (in0 & 0xFFFFu) * (states[0] >> kRansScaleBits) + sl0 - (in0 >> 16u);
-                uint32_t ns1 = (in1 & 0xFFFFu) * (states[1] >> kRansScaleBits) + sl1 - (in1 >> 16u);
-                uint32_t ns2 = (in2 & 0xFFFFu) * (states[2] >> kRansScaleBits) + sl2 - (in2 >> 16u);
-                uint32_t ns3 = (in3 & 0xFFFFu) * (states[3] >> kRansScaleBits) + sl3 - (in3 >> 16u);
+                const uint32_t ns0 = (in0 & 0xFFFFu) * (states[0] >> kRansScaleBits) + sl0 - (in0 >> 16u);
+                const uint32_t ns1 = (in1 & 0xFFFFu) * (states[1] >> kRansScaleBits) + sl1 - (in1 >> 16u);
+                const uint32_t ns2 = (in2 & 0xFFFFu) * (states[2] >> kRansScaleBits) + sl2 - (in2 >> 16u);
+                const uint32_t ns3 = (in3 & 0xFFFFu) * (states[3] >> kRansScaleBits) + sl3 - (in3 >> 16u);
 
                 const size_t r0 = static_cast<size_t>(ns0 < kRansL);
                 const size_t r1 = static_cast<size_t>(ns1 < kRansL);
                 const size_t r2 = static_cast<size_t>(ns2 < kRansL);
                 const size_t r3 = static_cast<size_t>(ns3 < kRansL);
 
-                states[0] = r0 ? ((ns0 << 16u) | static_cast<uint32_t>(read_u16_le(w_ptr)))                      : ns0;
-                states[1] = r1 ? ((ns1 << 16u) | static_cast<uint32_t>(read_u16_le(w_ptr + r0 * 2u)))            : ns1;
-                states[2] = r2 ? ((ns2 << 16u) | static_cast<uint32_t>(read_u16_le(w_ptr + (r0 + r1) * 2u)))     : ns2;
-                states[3] = r3 ? ((ns3 << 16u) | static_cast<uint32_t>(read_u16_le(w_ptr + (r0 + r1 + r2) * 2u))): ns3;
+                states[0] = r0 ? ((ns0 << 16u) | static_cast<uint32_t>(read_u16_le(w_ptr)))                       : ns0;
+                states[1] = r1 ? ((ns1 << 16u) | static_cast<uint32_t>(read_u16_le(w_ptr + r0 * 2u)))             : ns1;
+                states[2] = r2 ? ((ns2 << 16u) | static_cast<uint32_t>(read_u16_le(w_ptr + (r0 + r1) * 2u)))      : ns2;
+                states[3] = r3 ? ((ns3 << 16u) | static_cast<uint32_t>(read_u16_le(w_ptr + (r0 + r1 + r2) * 2u))) : ns3;
                 w_ptr += (r0 + r1 + r2 + r3) * 2u;
 
                 d0[idx] = static_cast<int16_t>(sy0);
@@ -947,13 +1180,12 @@ bool decode_alf_packet_rans4(
         if (w_ptr > w_real_end) return false;
     }
 
-    // Verify all 4 rANS states unwound cleanly to kRansL and consumed exact word stream!
     if (rans_grps > 0u) {
         if (w_ptr != w_real_end) return false;
         if (states[0] != kRansL || states[1] != kRansL || states[2] != kRansL || states[3] != kRansL) return false;
     }
 
-    // Phase 2b: Group-packed sign bits (1 BitReader call per 32-coeff group!) + rare escape suffixes
+    // Phase 2b: Group-packed sign bits + rare escape suffixes
     const int32_t max_coeff = (1 << (static_cast<int>(bit_depth) + 7)) - 1;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
     static const uint8_t kBitWeights[8] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
@@ -976,21 +1208,21 @@ bool decode_alf_packet_rans4(
                   | (static_cast<uint32_t>(vaddv_u8(vand_u8(vtst_u8(s2, s2), bw8))) << 16u)
                   | (static_cast<uint32_t>(vaddv_u8(vand_u8(vtst_u8(s3, s3), bw8))) << 24u);
 #else
-        for (int i = 0; i < 32; ++i) {
-            if (dq[i] != 0) {
-                nz_mask32 |= (1u << i);
-                if (dq[i] >= 32) has_esc = true;
+        for (int c = 0; c < 32; ++c) {
+            if (dq[c] != 0) {
+                nz_mask32 |= (1u << c);
+                if (dq[c] >= 32) has_esc = true;
             }
         }
 #endif
         const uint32_t cnt   = popcnt_u32(nz_mask32);
         const uint32_t signs = br.get_bits(cnt);
         if (has_esc) {
-            for (int i = 0; i < 32; ++i) {
-                if (dq[i] == 32) {
+            for (int c = 0; c < 32; ++c) {
+                if (dq[c] == 32) {
                     const int32_t mag = 32 + static_cast<int32_t>(br.get_ue());
                     if (mag > max_coeff) return false;
-                    dq[i] = static_cast<int16_t>(mag);
+                    dq[c] = static_cast<int16_t>(mag);
                 }
             }
         }
@@ -1007,7 +1239,17 @@ bool decode_alf_packet_rans4(
         if (br.bad) return false;
     }
 
-    if (decoder_slot_bank) {
+    const uint8_t lay_bit = static_cast<uint8_t>(1u << lay);
+    if (rx_tracker) {
+        for (uint16_t sbi = 0u; sbi < sb_count; ++sbi) {
+            const size_t sb_idx = static_cast<size_t>(sb_start) + sbi;
+            const uint8_t got   = static_cast<uint8_t>(rx_tracker->sb_layer_rx_mask[sb_idx] | lay_bit);
+            rx_tracker->sb_layer_rx_mask[sb_idx] = got;
+            if (decoder_slot_bank && (got & act_mask) == act_mask) {
+                decoder_slot_bank->set_state_direct(slot_idx, static_cast<int>(sb_idx), SuperblockCleanState::CleanConfirmed);
+            }
+        }
+    } else if (decoder_slot_bank && act_mask == lay_bit) {
         for (uint16_t sbi = 0u; sbi < sb_count; ++sbi) {
             decoder_slot_bank->set_state_direct(slot_idx, static_cast<int>(sb_start + sbi), SuperblockCleanState::CleanConfirmed);
         }

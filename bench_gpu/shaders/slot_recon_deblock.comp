@@ -1,0 +1,242 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered  : require
+
+// ULLC Gate M2/M3 Optimistic Tail Slot Reconstruction (T09: Pending == CleanConfirmed, off the network critical path!):
+// Executes: Batches 1..7 Quantize + Full-Frame MMSE Centroid Dequant + 2D 8x8 Loeffler Inverse E-DCT
+// + Pred Add + Normative 2-Tap 8x8 In-Loop Deblocking (Pass V -> Pass H) into Reconstructed Slot VRAM!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer FrameBank {
+    uint yuv_words[]; // Pred read + Reconstructed slot write
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer CoeffIn {
+    int coeff_packed[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer QuantOut {
+    int quant_packed[];
+};
+
+layout(set = 0, binding = 3, std140) uniform ProbeParams {
+    uvec4 u_dims;
+    uvec4 u_inv_delta_y_q16[6];
+    uvec4 u_delta_y_q4[6];
+    uvec4 u_inv_delta_uv_q16[6];
+    uvec4 u_delta_uv_q4[6];
+    uvec4 u_xi_theta_q16;
+    vec4  u_lambda_fdct_y[2];
+    vec4  u_lambda_fdct_uv[2];
+    uvec4 u_rans_lut[16];
+    uvec4 u_pos_of_rank[4];
+};
+
+shared uint s_packed16[12 * 33];
+shared uint s_pos_of_rank[64];
+shared uint s_luma_px[16][32]; // 32x16 reconstructed Luma tile for in-tile Pass V -> Pass H 8x8 deblocking!
+
+uint pack_i16_pair(int lo, int hi) { return (uint(lo) & 0xFFFFu) | (uint(hi) << 16u); }
+int unpack_lo_i16(uint p) { return (int(p) << 16) >> 16; }
+int unpack_hi_i16(uint p) { return int(p) >> 16; }
+
+// Normative 1D 8-point Loeffler Inverse E-DCT (exact transpose of `fdct8_1d_normative`)
+void idct8_1d_normative(int y0, int y1, int y2, int y3, int y4, int y5, int y6, int y7, int shift,
+                        out int x0, out int x1, out int x2, out int x3,
+                        out int x4, out int x5, out int x6, out int x7) {
+    const int kW1 = 11363, kW3 = 9633, kW5 = 6436, kW6 = 4433, kS6 = 10703, kW7 = 2260;
+    int e0 = (y0 + y4) << 12;
+    int e1 = (y0 - y4) << 12;
+    int e2 = (y2 * kW6 - y6 * kS6) >> 1;
+    int e3 = (y2 * kS6 + y6 * kW6) >> 1;
+    int s07 = e0 + e3, s34 = e0 - e3, s16 = e1 + e2, s25 = e1 - e2;
+
+    int d07 = (y1 * kW1 + y3 * kW3 + y5 * kW5 + y7 * kW7) >> 1;
+    int d16 = (y1 * kW3 - y3 * kW7 - y5 * kW1 - y7 * kW5) >> 1;
+    int d25 = (y1 * kW5 - y3 * kW1 + y5 * kW7 + y7 * kW3) >> 1;
+    int d34 = (y1 * kW7 - y3 * kW5 + y5 * kW3 - y7 * kW1) >> 1;
+
+    int rnd = 1 << (shift - 1);
+    x0 = (s07 + d07 + rnd) >> shift; x7 = (s07 - d07 + rnd) >> shift;
+    x1 = (s16 + d16 + rnd) >> shift; x6 = (s16 - d16 + rnd) >> shift;
+    x2 = (s25 + d25 + rnd) >> shift; x5 = (s25 - d25 + rnd) >> shift;
+    x3 = (s34 + d34 + rnd) >> shift; x4 = (s34 - d34 + rnd) >> shift;
+}
+
+void main() {
+    uint sb_idx = gl_WorkGroupID.x;
+    if (sb_idx >= u_dims.x * u_dims.y) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint rk_word = u_pos_of_rank[tid >> 4u][(tid >> 2u) & 3u];
+    s_pos_of_rank[tid] = (rk_word >> ((tid & 3u) * 8u)) & 0xFFu;
+    for (uint k = 0u; k < 6u; ++k) {
+        uint idx = k * 64u + tid;
+        s_packed16[(idx >> 5u) * 33u + (idx & 31u)] = 0u;
+    }
+    barrier();
+
+    uint hw_lane    = gl_SubgroupInvocationID;
+    uint sub_lane   = hw_lane & 15u;
+    uint cluster_id = (gl_SubgroupID * (gl_SubgroupSize >> 4u)) + (hw_lane >> 4u);
+    uint r          = sub_lane >> 2u;
+    uint pc         = sub_lane & 3u;
+    uint base_off   = sb_idx * 384u;
+
+    uvec4 iy = u_inv_delta_y_q16[2], dy = u_delta_y_q4[2];
+    uvec4 ic = u_inv_delta_uv_q16[2], dc = u_delta_uv_q4[2];
+    uint theta_q16 = u_xi_theta_q16.w;
+    float lam_y  = u_lambda_fdct_y[0].z;
+    float lam_uv = u_lambda_fdct_uv[0].z;
+
+    // 1) Quantize (writing batches 1..7 to QuantOut) + MMSE Centroid Dequantize + Scatter to 8x8 blocks
+    for (uint iter = 0u; iter < 6u; ++iter) {
+        uint g      = iter * 4u + cluster_id;
+        bool is_uv  = (g >= 16u);
+        uint lay    = is_uv ? ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u))
+                            : ((g < 2u)   ? 0u : ((g < 8u)  ? 1u : 2u));
+        bool is_dc  = (g == 0u && r == 0u);
+        uint xi_q16 = (lay == 0u) ? u_xi_theta_q16.x : ((lay == 1u) ? u_xi_theta_q16.y : u_xi_theta_q16.z);
+
+        uint inv_d = is_uv ? ((lay == 0u) ? ic.x : ((lay == 1u) ? ic.y : ic.z))
+                           : ((lay == 0u) ? (is_dc ? iy.w : iy.x) : ((lay == 1u) ? iy.y : iy.z));
+        uint dq4   = is_uv ? ((lay == 0u) ? dc.x : ((lay == 1u) ? dc.y : dc.z))
+                           : ((lay == 0u) ? (is_dc ? dy.w : dy.x) : ((lay == 1u) ? dy.y : dy.z));
+
+        int  pair = coeff_packed[base_off + g * 16u + sub_lane];
+        int  c0   = (pair << 16) >> 16, c1 = pair >> 16;
+        uint m0   = uint(abs(c0)), m1 = uint(abs(c1));
+        uint a0   = (m0 == 0u) ? 0u : min((m0 * inv_d + xi_q16) >> 16u, 32767u);
+        uint a1   = (m1 == 0u) ? 0u : min((m1 * inv_d + xi_q16) >> 16u, 32767u);
+        int  q0   = (c0 < 0) ? -int(a0) : int(a0);
+        int  q1   = (c1 < 0) ? -int(a1) : int(a1);
+        uint off_q4 = (theta_q16 * dq4 + 32768u) >> 16u;
+        int  rc0  = (a0 == 0u) ? 0 : (((c0 < 0) ? -1 : 1) * int((a0 * dq4 + off_q4 + 8u) >> 4u));
+        int  rc1  = (a1 == 0u) ? 0 : (((c1 < 0) ? -1 : 1) * int((a1 * dq4 + off_q4 + 8u) >> 4u));
+
+        if (lay != 0u) {
+            uint sum_a = subgroupClusteredAdd(a0 + a1, 16u);
+            if (sum_a > 0u) {
+                float dk = subgroupClusteredAdd(float((c0 - rc0) * (c0 - rc0) + (c1 - rc1) * (c1 - rc1)), 16u);
+                float dz = subgroupClusteredAdd(float(c0 * c0 + c1 * c1), 16u);
+                if (dz <= dk + (is_uv ? lam_uv : lam_y) * (5.0 + 2.2 * float(sum_a))) {
+                    q0 = 0; q1 = 0; rc0 = 0; rc1 = 0;
+                }
+            }
+        }
+        if (sb_idx >= 540u) {
+            quant_packed[base_off + g * 16u + sub_lane] = int(pack_i16_pair(q0, q1));
+        }
+
+        // Scatter dequantized coefficients back into 12 x 8x8 blocks (using atomicOr into zeroed s_packed16)
+        uint pos = is_uv ? s_pos_of_rank[(g - 16u) * 8u + (sub_lane >> 1u)] : s_pos_of_rank[g * 4u + r];
+        uint b0  = is_uv ? (8u + (sub_lane & 1u) * 2u) : (pc * 2u);
+        uint sh  = (pos & 1u) * 16u;
+        if (rc0 != 0) atomicOr(s_packed16[b0 * 33u + (pos >> 1u)],       (uint(rc0) & 0xFFFFu) << sh);
+        if (rc1 != 0) atomicOr(s_packed16[(b0 + 1u) * 33u + (pos >> 1u)], (uint(rc1) & 0xFFFFu) << sh);
+    }
+    barrier();
+
+    // 2) 2D 8x8 Loeffler Inverse E-DCT across all 12 blocks (Columns -> Rows)
+    if (tid < 48u) {
+        uint bbase = (tid >> 2u) * 33u + (tid & 3u);
+        int y0[8], y1[8], x0[8], x1[8];
+        for (uint rr = 0u; rr < 8u; ++rr) {
+            uint w = s_packed16[bbase + rr * 4u];
+            y0[rr] = unpack_lo_i16(w); y1[rr] = unpack_hi_i16(w);
+        }
+        idct8_1d_normative(y0[0], y0[1], y0[2], y0[3], y0[4], y0[5], y0[6], y0[7], 15,
+                           x0[0], x0[1], x0[2], x0[3], x0[4], x0[5], x0[6], x0[7]);
+        idct8_1d_normative(y1[0], y1[1], y1[2], y1[3], y1[4], y1[5], y1[6], y1[7], 15,
+                           x1[0], x1[1], x1[2], x1[3], x1[4], x1[5], x1[6], x1[7]);
+        for (uint rr = 0u; rr < 8u; ++rr) {
+            s_packed16[bbase + rr * 4u] = pack_i16_pair(clamp(x0[rr], -32767, 32767), clamp(x1[rr], -32767, 32767));
+        }
+    }
+    barrier();
+
+    int prec = clamp(10 - int(u_dims.z), 0, 2);
+    for (uint row_id = tid; row_id < 96u; row_id += 64u) {
+        uint pbase = (row_id >> 3u) * 33u + (row_id & 7u) * 4u;
+        uint p01 = s_packed16[pbase + 0u], p23 = s_packed16[pbase + 1u];
+        uint p45 = s_packed16[pbase + 2u], p67 = s_packed16[pbase + 3u];
+        int z0, z1, z2, z3, z4, z5, z6, z7;
+        idct8_1d_normative(unpack_lo_i16(p01), unpack_hi_i16(p01), unpack_lo_i16(p23), unpack_hi_i16(p23),
+                           unpack_lo_i16(p45), unpack_hi_i16(p45), unpack_lo_i16(p67), unpack_hi_i16(p67), 15 + prec,
+                           z0, z1, z2, z3, z4, z5, z6, z7);
+        s_packed16[pbase + 0u] = pack_i16_pair(z0, z1); s_packed16[pbase + 1u] = pack_i16_pair(z2, z3);
+        s_packed16[pbase + 2u] = pack_i16_pair(z4, z5); s_packed16[pbase + 3u] = pack_i16_pair(z6, z7);
+    }
+    barrier();
+
+    // 3) Reconstruct 32x16 Luma tile into shared memory + Pass V -> Pass H 2-tap 8x8 Deblocking -> Write Slot VRAM
+    uint sbx = sb_idx % u_dims.x, sby = sb_idx / u_dims.x;
+    for (uint it = 0u; it < 4u; ++it) {
+        uint pid  = it * 64u + tid;
+        uint blk  = pid >> 5u, ib = pid & 31u;
+        uint lx   = (blk & 3u) * 8u + (ib & 3u) * 2u;
+        uint ly   = (blk >> 2u) * 8u + (ib >> 2u);
+        uint w    = s_packed16[blk * 33u + ib];
+        uint word_idx = ((sby * 16u + ly) * 1920u + (sbx * 32u + lx)) >> 2u;
+        uint pred_w   = yuv_words[783360u + word_idx];
+        uint sh       = (lx & 2u) * 8u;
+        int  p0       = int((pred_w >> sh) & 0xFFu);
+        int  p1       = int((pred_w >> (sh + 8u)) & 0xFFu);
+        s_luma_px[ly][lx + 0u] = uint(clamp(p0 + unpack_lo_i16(w), 0, 255));
+        s_luma_px[ly][lx + 1u] = uint(clamp(p1 + unpack_hi_i16(w), 0, 255));
+    }
+    barrier();
+
+    int beta = max(4, int((dy.y * 22u + 4096u) >> 13u));
+    int tc   = max(1, int((dy.y *  5u + 4096u) >> 13u));
+    // Pass V: internal vertical 8x8 edges x = 8, 16, 24 across 16 rows (48 edge sites < 64 threads!)
+    if (tid < 48u) {
+        uint edge_x = ((tid / 16u) + 1u) * 8u;
+        uint ly     = tid % 16u;
+        int p1 = int(s_luma_px[ly][edge_x - 2u]), p0 = int(s_luma_px[ly][edge_x - 1u]);
+        int q0 = int(s_luma_px[ly][edge_x + 0u]), q1 = int(s_luma_px[ly][edge_x + 1u]);
+        if (abs(p0 - q0) < beta && abs(p1 - p0) < (beta >> 1) && abs(q1 - q0) < (beta >> 1)) {
+            int d = clamp((9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4, -tc, tc);
+            s_luma_px[ly][edge_x - 1u] = uint(clamp(p0 + d, 0, 255));
+            s_luma_px[ly][edge_x + 0u] = uint(clamp(q0 - d, 0, 255));
+        }
+    }
+    barrier();
+
+    // Pass H: internal horizontal 8x8 edge y = 8 across 32 cols (32 edge sites!)
+    if (tid < 32u) {
+        uint lx = tid;
+        int p1 = int(s_luma_px[6u][lx]), p0 = int(s_luma_px[7u][lx]);
+        int q0 = int(s_luma_px[8u][lx]), q1 = int(s_luma_px[9u][lx]);
+        if (abs(p0 - q0) < beta && abs(p1 - p0) < (beta >> 1) && abs(q1 - q0) < (beta >> 1)) {
+            int d = clamp((9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4, -tc, tc);
+            s_luma_px[7u][lx] = uint(clamp(p0 + d, 0, 255));
+            s_luma_px[8u][lx] = uint(clamp(q0 - d, 0, 255));
+        }
+    }
+    barrier();
+
+    // Store reconstructed 32x16 Luma (128 uint32 words across 64 threads = 2 words/thread) + 16x8 Chroma
+    for (uint it = 0u; it < 2u; ++it) {
+        uint wid = it * 64u + tid; // 0..127 -> 16 rows x 8 words
+        uint ly  = wid >> 3u, wx = (wid & 7u) * 4u;
+        uint packed4 = s_luma_px[ly][wx + 0u]
+                     | (s_luma_px[ly][wx + 1u] << 8u)
+                     | (s_luma_px[ly][wx + 2u] << 16u)
+                     | (s_luma_px[ly][wx + 3u] << 24u);
+        yuv_words[((sby * 16u + ly) * 1920u + sbx * 32u) / 4u + (wid & 7u)] = packed4;
+    }
+    if (tid < 64u) {
+        uint cblk = tid >> 4u, cr = (tid & 15u) >> 1u, cw = (tid & 1u) * 4u;
+        uint pbase = (8u + cblk) * 33u + cr * 4u + (cw >> 1u);
+        uint w0 = s_packed16[pbase], w1 = s_packed16[pbase + 1u];
+        uint u0 = uint(clamp(128 + unpack_lo_i16(w0), 0, 255));
+        uint u1 = uint(clamp(128 + unpack_hi_i16(w0), 0, 255));
+        uint u2 = uint(clamp(128 + unpack_lo_i16(w1), 0, 255));
+        uint u3 = uint(clamp(128 + unpack_hi_i16(w1), 0, 255));
+        uint plane_off = (cblk >= 2u) ? (652800u) : (522240u);
+        uint dst_w = plane_off + ((sby * 8u + cr) * 960u + sbx * 16u + (cblk & 1u) * 8u + cw) / 4u;
+        yuv_words[dst_w] = u0 | (u1 << 8u) | (u2 << 16u) | (u3 << 24u);
+    }
+}

@@ -77,38 +77,49 @@ To prevent `±18%` `30 Hz` $\Delta^*$ pumping when a `1–2` row horizontal forc
 - Every single superblock row `sby ∈ [0..67]` samples **exactly `15` of `60` superblocks (`25.000%`)** via `sbx = col_cell * 4 + ((row_perm + (frame_id & 3)) & 3)` with `row_perm = ((sby & 1) << 1) ^ ((sby >> 1) & 1)`.
 - **Verified on `Galaxy S21` (`k = 180` real camera residual + `1`-row forced-Intra wave):** Rate estimation error is **`-0.07%` (`Δ* = 10.25 px`)** on even row `20` vs **`-0.05%` (`Δ* = 10.19 px`)** on odd row `21` (`0.02%` inter-row spread!), and full-frame budget accuracy across `20..65 Mbit/s` is **`0.06% – 1.67%`**.
 
-### §4.3 Single Post-`Δ*` GPU Burst, `onCaptureStarted` Pre-Ignition, & Permissionless Tachometer
-1. **Single Fused Post-`Δ*` Quantize+Reconstruct Burst (`0 MHz` Sleep Preservation):**
-   Rather than keeping the GPU awake with periodic `1.6–2.0 ms` micro-ticks (which defeats `0 MHz` power-gating and wastes `> 1 W` static leakage on `5LPE`), post-`Δ*` GPU work executes as **one continuous burst**: quantize `batch 0` (`~80 µs`) $\to$ signal timeline semaphore #1 so CPU NEON `rans4` starts immediately $\to$ quantize `batches 1..B-1` + slot IDCT/deblocking $\to$ release GPU into deep **`0 MHz` power-gating for the remaining `~11–12 ms` (`~70%` of the frame)**.
-2. **ISP `onCaptureStarted` Pre-Ignition (`~0.9 ms` Lead Inside Driver Autosuspend Window):**
-   A non-blocking `1`-WG compute pulse fired `~0.9 ms` before ISP frame readout completes wakes the Mali power domain & PLL in parallel with final sensor lines (`-513 µs` cold `0 MHz` fence wakeup eliminated on `Galaxy S21` without re-entering autosuspend).
-3. **Permissionless Cycle Tachometer ($\hat{f}_{\text{GPU}}$):**
-   Because Android SELinux blocks unprivileged reads to `/sys/kernel/gpu/*` (`EACCES`), ULLC computes effective GPU clock directly from standard `VK_QUERY_TYPE_TIMESTAMP` deltas via hardware cycle invariance $\hat{f}_{\text{GPU}} = C_{\text{cycles}} / t_{\text{GPU}}$ (`C = 1.225 × 10^6` for `1/4`, `0.996 × 10^6` for `1/8`; verified within `-0.77%` of true clock on `Mali-G78`), automatically switching `1/4 -> 1/8` probe if $\hat{f}_{\text{GPU}} < 350\text{ MHz}$.
+### §4.3 Optimistic Post-`Δ*` GPU Burst, Adaptive `P10` Pre-Ignition (`T13`), & Cycle Tachometer
+1. **Single Post-`Δ*` Burst + Optimistic Tail Slot Reconstruction (`T09`, Off Network Critical Path):**
+   Because wireless receiver acknowledgments `C(t)` return `3–6 ms` later, waiting for `C(t)` before reconstructing the reference slot would inject `~0.66–0.85 ms` directly onto the critical path of frame `t + 1`. Instead, post-`Δ*` GPU work executes as **one continuous burst**:
+   - Quantize `batch 0` (`540` WGs = **`0.049 Mcycles`**: **`57 µs` @ `858 MHz` / `73 µs` @ `667 MHz`**) $\to$ signal Timeline Semaphore #1 so CPU NEON `rans4` starts immediately!
+   - Immediately execute `slot_recon_deblock.comp` (`4,080` WGs = **`0.569 Mcycles`**: **`0.66 ms` @ `858 MHz` / `0.85 ms` @ `667 MHz`**) in parallel with CPU `rans4` & Wi-Fi transmission, optimistically reconstructing the full slot (`Pending == CleanConfirmed` per `T09`), and then release the GPU into **`0 MHz` power-gating for `> 10.5 ms` (`> 65%` of the frame)**.
+2. **Shared-Memory Tiled Subgroup `ME + 5-Tap 14b Wiener OBMC` (`me_obmc.comp`, `1.122 Mcycles`):**
+   Preloading `44×24` Luma + `24×14` Chroma reference aprons into `< 2.8 KB` shared memory and splitting `4` `16`-lane Valhall subgroups across `(sub-block × candidate-half)` (`2` barriers total instead of `70`, cutting global SSBO reads `> 200×`) executes full `10`-pt integer + `8`-pt `1/4-pel` ME + `5`-tap `14-bit` Wiener `OBMC` in **`1.122 × 10^6` GPU cycles** (**`1.31 ms` @ `858 MHz` / `1.68 ms` @ `667 MHz`** on `Mali-G78`).
+3. **Adaptive `16`-Frame `P10` ISP Readout Jitter Pre-Ignition (`IspPreIgnitionTracker`, `T13`):**
+   Because Camera2 arrival time $t_{\text{ready}} = t_{\text{start}} + t_{\text{exp}} + \tau_{\text{rs}} + \tau_{\text{ISP}}$ shifts by `8–9 ms` across outdoor/indoor AE exposure jumps (`1/500 s` $\leftrightarrow$ `1/100 s`) and fluctuates by `±300–500 µs` in ISP post-processing while `mali_kbase` autosuspends after `~1.0 ms`, `IspPreIgnitionTracker` subtracts per-request `t_exp`, schedules primary ignition at $t_{\text{start}} + t_{\text{exp}} + P_{10}(\tau_{\text{rs}} + \tau_{\text{ISP}}) - 780\,\mu\text{s}$, and fires a conditional keep-warm pulse if ISP lags `>= 820 µs` (`0` autosuspend re-sleeps verified in `T13`; `Fence P50 = 976 µs` even at cold `129 MHz`, `173 µs` at active `576–858 MHz`).
+4. **Permissionless Cycle Tachometer ($\hat{f}_{\text{GPU}}$):**
+   Computes effective GPU clock directly from `VK_QUERY_TYPE_TIMESTAMP` via $\hat{f}_{\text{GPU}} = C_{\text{cycles}} / t_{\text{GPU}}$ (`0` `/sys/` reads, `0` SELinux denials; `< 0.8%` error on `Mali-G78`), switching `1/4 -> 1/8` probe if $\hat{f}_{\text{GPU}} < 350\text{ MHz}$.
 
 ---
 
-## 5. Gate M3 Normative 4-Way Integer `rans4`, `32 B` ALF Framing, & Closed `T_ULLC` Budget
+## 5. Gate M3 SoA `L0/L1/L2` `rans4 + ALF`, `94%+` MTU Fill, & Fully Silicon-Verified `T_ULLC`
 
-### §5.1 L1D-Resident 4-Wide Superscalar Integer `rans4` & `32-Byte` ALF Datagram (`rans4.cpp`)
-- **Zero-FP Cache-Split Static ROM:** `32` models (`8` geometric scale bins $\times$ `4` causal `left + top` contexts, `M = 1024`, `L = 16384`), constructed in pure `Q10/Q16/Q24` fixed-point (`16.9 KB` `rcp42` encoder table + `36.2 KB` decoder `slot2sym` + `dec_info`, **100% L1D-resident** on `Cortex-X1`, `Cortex-A78`, and `Apple M1`). All `6/6` object files in `ullc_normative` pass `scripts/check_no_fp.sh` (`0` floating-point instructions on both macOS and Android NDK ARM64).
-- **4-Wide Branchless Prefix-Sum Interleaving + Group-Packed Signs:** `8×4` subband groups interleave across `4` independent rANS states (`grp_k -> state[grp_k & 3]`) using 4-wide prefix-sum word offsets (`0` cross-lane pointer serializations, `0` per-symbol branches). Causal clamping `min(|q|, 32)` preserves exact neighbor context `min(msb(1 + left + top), 3)` (`1 + 32 >= 8 => ctx == 3`), decoupling Phase 2a rANS magnitude decoding from Phase 2b group-packed non-zero sign bits (`1` `BitReader` call per 32-coeff group).
-- **Self-Decodable `<= 1,200 B` ALF UDP Datagrams (`T10` & `T11` Gates):** Each packet carries an explicit `32-byte` little-endian `AlfPacketHeader` (`3.29%` wire header overhead at `30–65 Mbit/s`), fresh `rANS` state initialization/termination (`L = 16384`), and a `32-bit` word-accelerated FNV-1a integrity digest, guaranteeing zero error propagation across surviving packets under Gilbert-Elliott burst Wi-Fi packet loss (`T11`).
+### §5.1 SoA Layer-Separated (`L0 / L1 / L2`) Packet-Parallel `rans4` (`rans4.cpp`, `T10..T12`)
+- **Strict SoA Layer Isolation (`T12`) for Gate M4 WMM (`DSCP`) & UEP:** Within each of the **`B = 8` batches** (`7 × 540 + 1 × 300 = 4,080` SBs, `batch_height = 144 px`), `encode_batch_rans4_alf` emits **separate self-decodable `<= 1,200 B` UDP datagrams** for `L0_Base` (`DSCP CS6`, `Y 0..1 + UV 16` + MVs/modes), `L1_Mid` (`DSCP CS4`, `Y 2..7 + UV 17..19`), and `L2_Detail` (`DSCP CS0`, `Y 8..15 + UV 20..23`). Each layer decodes in **any out-of-order WMM arrival sequence**; dropping `100%` of `L2 (CS0)` packets preserves **`4,080 / 4,080` hole-free `L0+L1` superblocks for display** while `AlfFrameRxTracker` keeps missing-`L2` superblocks `Dirty` in `ReferenceSlotBank` (`0` reference drift!).
+- **Telescope Upper-Bound `94.1–94.6%` MTU Packing (`1,129–1,135 / 1,200 B` Interior Datagrams):** A `1.03 KB` L1D-resident `Q4` bit-cost LUT bounds `rANS` word output before emission (`0` trial-and-error retries), raising interior packet fill from `80.9%` (`971 B`) to **`94.1–94.6%` (`1,129–1,135 B`)** and keeping wire header overhead at **`3.06–3.33%`**.
+- **Intra-Batch & Packet-Level Work Stealing (`1T == 4T` Bit-Exact):** Dynamic task stealing across `64`-SB prep chunks and individual `AlfPacket`s eliminates `10 mod 4` tail-wave stalls and crushes a **`3×` heavy forced-Intra refresh wave inside `batch 0` (`21.9–35.2 KB`)** on `Exynos 2100` from `366.8–541.1 µs` (`1T`) down to **`139.3–189.9 µs` (`4T`)** (`96.0–135.5 µs` on `M1 Pro`) with **100% bit-identical wire output**.
+- **Streaming Per-Datagram Receiver (`~21–30 µs` Tail):** Although causal L1D table-lookup chains make full-frame `1T` `rANS` decode `~1.25–1.37×` slower than encode, independent per-datagram decoding in a receiver worker pool takes **`22.7–24.2 µs/pkt` on `M1 Pro`** (`26.3–30.1 µs/pkt` on `Exynos 2100`), leaving **only the final datagram (`~23 µs`)** after the last UDP byte exits the NIC!
 
-### §5.2 Empirical Gate M3 CPU/NEON Benchmark (`1080p60` Real Camera Residual `k = 180`)
+### §5.2 Empirical Gate M3 Benchmark (`1080p60` Real `Pixel 8 Pro` Residual + Heavy Intra Wave in `Batch 0`)
 
-| Platform & Mode (`B = 10 × 408 SBs`) | Bitrate (`Wire`) | `t_ent[b]` 1T (`P50 / P95`) | Encode `1T` (`P50 / P95`) | Encode `2T` (`P50 / P95`) | Encode `4T` (`P50 / P95`) | Decode `1T` (`P50`) |
-|---|---|---|---|---|---|---|
-| **`Galaxy S21` (`Exynos 2100`: `X1+3×A78`) — Prod** | `28.98 Mbit/s` (`62` pkts) | `147.5 / 177.4 µs` | **`1.459 / 1.499 ms`** | **`0.778 / 0.921 ms`** | **`0.494 / 0.567 ms`** | `1.996 ms` |
-| **`Galaxy S21` (`Exynos 2100`: `X1+3×A78`) — Max M3** | **`66.67 Mbit/s`** (`143` pkts) | `255.7 / 301.0 µs` | `2.574 / 2.603 ms` | **`1.374 / 1.472 ms`** | **`0.829 / 0.962 ms`** | `3.723 ms` |
-| **`Apple M1 Pro` (`Firestorm`) — Prod** | `28.98 Mbit/s` (`62` pkts) | `103.0 / 155.4 µs` | **`1.072 / 1.216 ms`** | **`0.542 / 0.613 ms`** | **`0.308 / 0.374 ms`** | `1.567 ms` |
-| **`Apple M1 Pro` (`Firestorm`) — Max M3** | **`66.67 Mbit/s`** (`143` pkts) | `194.8 / 265.8 µs` | **`1.961 / 2.242 ms`** | **`1.002 / 1.101 ms`** | **`0.590 / 0.676 ms`** | `3.125 ms` |
+| Platform & Mode (`B = 8`, Intra Wave in `Batch 0`) | Wire Bitrate & Interior MTU Fill | Heavy `Batch 0` (`1T -> 4T`) | Frame Encode `2T` (`P50 / P95`) | Frame Encode `4T` (`P50 / P95`) | Streaming Dec Tail (`P50 / P95`) |
+|---|---|---|---|---|---|
+| **`Galaxy S21` (`Exynos 2100`) — Prod + Wave** | `35.10 Mbps` (`76` pkts, **`1,135 B = 94.6%`**) | `366.8 ->` **`139.3 µs`** | **`1.131 / 1.191 ms`** | **`0.760 / 0.852 ms`** | **`30.1 / 64.3 µs`** |
+| **`Galaxy S21` (`Exynos 2100`) — Max M3 + Wave** | **`74.25 Mbps`** (`148` pkts, **`1,129 B = 94.1%`**) | `541.1 ->` **`189.9 µs`** | **`1.880 / 1.899 ms`** | **`1.158 / 1.211 ms`** | **`26.3 / 47.4 µs`** |
+| **`Apple M1 Pro` (`Firestorm`) — Prod + Wave** | `35.10 Mbps` (`76` pkts, **`1,135 B = 94.6%`**) | `261.1 ->` **`96.0 µs`** | **`0.792 / 0.869 ms`** | **`0.504 / 0.599 ms`** | **`24.2 / 44.0 µs`** |
+| **`Apple M1 Pro` (`Firestorm`) — Max M3 + Wave** | **`74.25 Mbps`** (`148` pkts, **`1,129 B = 94.1%`**) | `385.5 ->` **`135.5 µs`** | **`1.328 / 1.444 ms`** | **`0.805 / 0.892 ms`** | **`22.7 / 35.4 µs`** |
 
-### §5.3 Closed Transmitter Critical-Path Equation (`T_ULLC` on `Samsung Galaxy S21`)
+> **Gate M4 UEP Discovery on Real `OBMC` Camera Residuals:** Because `4`-tap Wiener `OBMC` + camera optical MTF + `1.20·Δ*` RDO zeroing concentrate surviving temporal residual energy into low-to-mid radial frequencies (`L0 = 43.8–50.2%`, `L1 = 35.6–42.5%`, `L2 = 13.7–14.2%`), Gate M4 multi-camera Wi-Fi `EDCA` must **not** route all of `L0` (`~45%` of total bitrate) into `AC_VO (CS6)` across 4 cameras; instead, `AC_VO (CS6)` + strong RLC FEC should protect strictly `Headers + MVs + Group 0 DC` (`~15%` of bits), while `AC_VI (CS4)` carries `g1..g7` and `AC_BE (CS0)` carries `L2` (`0%` FEC).
 
-```text
-T_ULLC_TX = t_ME_OBMC + t_EDCT_probe + t_fence + t_q[0] + Σ_{b=1..B} max(t_ent[b−1], t_q[b])
-```
+### §5.3 Fully Silicon-Measured `T_ULLC` Hardware Budget (`Samsung Galaxy S21`: `Mali-G78` + `Exynos 2100`)
 
-On `Exynos 2100` (`Mali-G78` @ `667 MHz` active camera band + `2`-core `Cortex-X1 + A78` NEON `rans4` worker pair):
-- **`30 Mbit/s` Production:** `0.95 ms` (`ME+OBMC`) + `1.84 ms` (`Split 4080+1020`) + `0.17 ms` (`fence`) + `0.08 ms` (`t_q[0]`) + `0.85 ms` (`max(t_ent, t_q)` pipeline) = **`3.89 ms`** full-frame TX completion (**`3.12 ms` to first UDP batch on air**).
-- **`65 Mbit/s` Studio Mezzanine (Worst-Case Gate M3):** `0.95 ms` + `1.84 ms` + `0.17 ms` + `0.08 ms` + **`1.38 ms`** (`2T rans4 + ALF`, or **`0.83 ms`** `4T` -> **`4.42 ms`**) = **`3.87 – 4.42 ms`** full-frame TX completion — comfortably inside the **`≤ 5.0–5.5 ms`** sub-frame Gate M3 target with `> 11 ms` of `0 MHz` GPU thermal/battery sleep margin per `16.67 ms` frame.
+| Hardware Stage (`1920×1088`) | Measured Invariant Cycles | `@ 667 MHz` (Active Cam) | `@ 858 MHz` (Boost) | Critical Path Role |
+|---|---|---|---|---|
+| **Stage 0: Tiled Subgroup `ME + 5-Tap 14b OBMC`** | **`1.122 × 10^6` cycles** | `1.682 ms` | `1.308 ms` | On TX critical path |
+| **Stage 1: Decoupled `E-DCT (4080) + Latin Probe (1020)`** | **`1.225 × 10^6` cycles** | `1.838 ms` | `1.456 ms` | On TX critical path |
+| **Host Fence + `Δ*` Log-Log Solve** | CPU `< 2 µs` | `0.173 ms` | `0.173 ms` | On TX critical path |
+| **Stage 2: `t_q[0]` (`Batch 0` `540` WGs -> Sem #1)** | **`0.049 × 10^6` cycles** | **`0.073 ms`** | **`0.057 ms`** | On TX critical path |
+| **Stage 3: `B = 8` Packet-Parallel NEON `rans4 + ALF` (`4T`)** | `Cortex-X1 + 3×A78` | **`0.760 ms` (35M) / `1.158 ms` (74M)** | **`0.760 / 1.158 ms`** | Pipelined with Stage 4 |
+| **Stage 4: Optimistic Slot `Dequant+IDCT+Deblock` (`4080` WG)** | **`0.569 × 10^6` cycles** | `0.853 ms` | `0.663 ms` | **Off network path (`0.00 ms` TX cost!)** |
+| **Total GPU Active Time / `0 MHz` Sleep Margin** | **`2.965 × 10^6` cycles** | `4.45 ms` (`12.2 ms` sleep!) | `3.48 ms` (`13.2 ms` sleep!) | `> 65–75%` `0 MHz` power-gating |
+| **First UDP Datagram on Air (`batch 0`, w/ Intra Wave!)** | — | **`3.91 ms` (35M) / `3.96 ms` (74M)** | **`3.13 / 3.18 ms`** | Sub-frame TX start |
+| **Full-Frame TX Completion (`T_ULLC_TX`, `4T`)** | — | **`4.53 ms` (35M) / `4.92 ms` (74M)** | **`3.75 / 4.15 ms`** | **PASS (`≤ 5.0–5.5 ms` Gate M3!)** |

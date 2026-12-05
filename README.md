@@ -14,14 +14,14 @@ ullc-codec/
 ├── spec/
 │   └── ULLC_codec_architecture.md       # Normative architecture & Gate M1/M2/M3 specification (v12.2)
 ├── bench_gpu/
-│   ├── shaders/                         # Decoupled 4080-WG E-DCT + 15x68 Latin 6-point R(Δ) probe (GLSL, SPIR-V & Metal)
-│   └── host/                            # Metal/Vulkan Gate M2 & NEON Gate M3 (65 Mbps rANS4 + ALF) benchmarks
+│   ├── shaders/                         # Tiled ME+OBMC, 4080-WG E-DCT, 15x68 Latin probe, t_q[0] & slot recon+deblock
+│   └── host/                            # Metal/Vulkan Gate M2 & NEON Gate M3 (SoA L0/L1/L2 B=8 rANS4 + ALF) benchmarks
 ├── lab/                                 # Gate M1 raw 1080p60 capture + RT-paced ASIC replay harness
 └── libullc/
-    ├── include/ullc/                    # Public C++20 headers (types, rans4, delta_solver, ois_observer)
+    ├── include/ullc/                    # Public C++20 headers (types, rans4, delta_solver, ois_observer, isp_ignition)
     ├── src/normative/                   # Int-only (-fno-fast-math -ffp-contract=off): edct8x8, dequant, slot_bank, interp_obmc, deblock8x8, rans4
     ├── src/encoder/                     # CPU <5 us log-log Δ* solver, 4-DOF Virtual OIS Observer & H5 whip gate
-    └── tests/                           # Deterministic normative T01..T11 (OIS, T08/T09 blackout, rANS4+ALF & burst loss)
+    └── tests/                           # Deterministic normative T01..T13 (OIS, T08/T09, SoA WMM/UEP, P10 ISP pre-ignition)
 ```
 
 ## Quick Build & Verification

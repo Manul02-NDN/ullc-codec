@@ -1,0 +1,90 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered  : require
+
+// ULLC Gate M2/M3 Post-Delta* Quantizer (`batch 0` = 540 WGs -> signals Timeline Semaphore #1 for CPU NEON rans4!)
+// Evaluates exact normative deadzone quantization + RDO group zeroing at solved `delta*` (slot p=2 of ProbeParams)
+// and writes quantized frequency-grouped int16 coefficients directly to host-cached / coherent staging RAM.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, std430) readonly buffer CoeffIn {
+    int coeff_packed[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer QuantOut {
+    int quant_packed[];
+};
+
+layout(set = 0, binding = 3, std140) uniform ProbeParams {
+    uvec4 u_dims; // .w bits 16..31 = sb_offset for sub-range dispatch!
+    uvec4 u_inv_delta_y_q16[6];
+    uvec4 u_delta_y_q4[6];
+    uvec4 u_inv_delta_uv_q16[6];
+    uvec4 u_delta_uv_q4[6];
+    uvec4 u_xi_theta_q16;
+    vec4  u_lambda_fdct_y[2];
+    vec4  u_lambda_fdct_uv[2];
+    uvec4 u_rans_lut[16];
+    uvec4 u_pos_of_rank[4];
+};
+
+int unpack_lo_i16(int p) { return (p << 16) >> 16; }
+int unpack_hi_i16(int p) { return p >> 16; }
+uint pack_i16_pair(int lo, int hi) { return (uint(lo) & 0xFFFFu) | (uint(hi) << 16u); }
+
+void main() {
+    uint sb_off = u_dims.w >> 16u;
+    uint sb_idx = sb_off + gl_WorkGroupID.x;
+    if (sb_idx >= u_dims.x * u_dims.y) return;
+
+    uint hw_lane    = gl_SubgroupInvocationID;
+    uint sub_lane   = hw_lane & 15u;
+    uint cluster_id = (gl_SubgroupID * (gl_SubgroupSize >> 4u)) + (hw_lane >> 4u);
+    uint r          = sub_lane >> 2u;
+    uint base_off   = sb_idx * 384u;
+
+    uvec4 iy = u_inv_delta_y_q16[2], dy = u_delta_y_q4[2];
+    uvec4 ic = u_inv_delta_uv_q16[2], dc = u_delta_uv_q4[2];
+    uint theta_q16 = u_xi_theta_q16.w;
+    float lam_y  = u_lambda_fdct_y[0].z;
+    float lam_uv = u_lambda_fdct_uv[0].z;
+
+    for (uint iter = 0u; iter < 6u; ++iter) {
+        uint g      = iter * 4u + cluster_id;
+        bool is_uv  = (g >= 16u);
+        uint lay    = is_uv ? ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u))
+                            : ((g < 2u)   ? 0u : ((g < 8u)  ? 1u : 2u));
+        bool is_dc  = (g == 0u && r == 0u);
+        bool can_rz = (lay != 0u);
+        uint xi_q16 = (lay == 0u) ? u_xi_theta_q16.x : ((lay == 1u) ? u_xi_theta_q16.y : u_xi_theta_q16.z);
+
+        uint inv_d = is_uv ? ((lay == 0u) ? ic.x : ((lay == 1u) ? ic.y : ic.z))
+                           : ((lay == 0u) ? (is_dc ? iy.w : iy.x) : ((lay == 1u) ? iy.y : iy.z));
+        uint dq4   = is_uv ? ((lay == 0u) ? dc.x : ((lay == 1u) ? dc.y : dc.z))
+                           : ((lay == 0u) ? (is_dc ? dy.w : dy.x) : ((lay == 1u) ? dy.y : dy.z));
+
+        int  pair = coeff_packed[base_off + g * 16u + sub_lane];
+        int  c0   = unpack_lo_i16(pair), c1 = unpack_hi_i16(pair);
+        uint m0   = uint(abs(c0)), m1 = uint(abs(c1));
+        uint a0   = (m0 == 0u) ? 0u : min((m0 * inv_d + xi_q16) >> 16u, 32767u);
+        uint a1   = (m1 == 0u) ? 0u : min((m1 * inv_d + xi_q16) >> 16u, 32767u);
+        int  q0   = (c0 < 0) ? -int(a0) : int(a0);
+        int  q1   = (c1 < 0) ? -int(a1) : int(a1);
+
+        if (can_rz) {
+            uint sum_a = subgroupClusteredAdd(a0 + a1, 16u);
+            if (sum_a > 0u) {
+                int r0 = (a0 == 0u) ? 0 : (((c0 < 0) ? -1 : 1) * int(((uint(a0) * dq4 + ((theta_q16 * dq4 + 32768u) >> 16u)) + 8u) >> 4u));
+                int r1 = (a1 == 0u) ? 0 : (((c1 < 0) ? -1 : 1) * int(((uint(a1) * dq4 + ((theta_q16 * dq4 + 32768u) >> 16u)) + 8u) >> 4u));
+                float dk = subgroupClusteredAdd(float((c0 - r0) * (c0 - r0) + (c1 - r1) * (c1 - r1)), 16u);
+                float dz = subgroupClusteredAdd(float(c0 * c0 + c1 * c1), 16u);
+                float lam = is_uv ? lam_uv : lam_y;
+                if (dz <= dk + lam * (5.0 + 2.2 * float(sum_a))) {
+                    q0 = 0; q1 = 0;
+                }
+            }
+        }
+        quant_packed[base_off + g * 16u + sub_lane] = int(pack_i16_pair(q0, q1));
+    }
+}

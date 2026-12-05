@@ -27,14 +27,19 @@ inline constexpr int      kAnchorPeriodFrames      = 8;     // Whole-frame Ancho
 inline constexpr uint16_t kAnchorStepScaleQ8       = 210u;  // 0.82 * delta* on anchor frames
 
 enum class SubbandLayer : uint8_t {
-    L0_Base   = 0, // Groups 0..2 (never RDO-zeroed)
-    L1_Mid    = 1, // Groups 3..11
-    L2_Detail = 2  // Groups 12..23
+    L0_Base   = 0, // Y groups 0..1 + UV group 16 (3 groups, never RDO-zeroed; DSCP CS6 / AC_VO)
+    L1_Mid    = 1, // Y groups 2..7 + UV groups 17..19 (9 groups; DSCP CS4 / AC_VI)
+    L2_Detail = 2  // Y groups 8..15 + UV groups 20..23 (12 groups; DSCP CS0 / AC_BE)
 };
 
 constexpr SubbandLayer group_layer(uint32_t group_idx) noexcept {
-    if (group_idx < 3u) return SubbandLayer::L0_Base;
-    if (group_idx < 12u) return SubbandLayer::L1_Mid;
+    if (group_idx >= 16u) {
+        if (group_idx == 16u) return SubbandLayer::L0_Base;
+        if (group_idx < 20u)  return SubbandLayer::L1_Mid;
+        return SubbandLayer::L2_Detail;
+    }
+    if (group_idx < 2u) return SubbandLayer::L0_Base;
+    if (group_idx < 8u) return SubbandLayer::L1_Mid;
     return SubbandLayer::L2_Detail;
 }
 

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "ullc/delta_solver.hpp"
+#include "ullc/isp_ignition.hpp"
 #include "ullc/ois_observer.hpp"
 #include "ullc/rans4.hpp"
 #include "ullc/types.hpp"
@@ -490,27 +491,31 @@ void test_t09_100frame_feedback_blackout_convergence() {
 }
 
 // =============================================================================
-// T10: Gate M3 Normative 4-Way rANS + Conditional sb_skip + 32B ALF Roundtrip
+// T10: Gate M3 SoA L0/L1/L2 4-Way rANS + B=8 + Parallel Bit-Identity Roundtrip
 // =============================================================================
+void reverse_order_par_for(void* /*ctx*/, uint32_t task_count,
+                           void (*task_fn)(void* task_ctx, uint32_t task_idx),
+                           void* task_ctx) noexcept {
+    for (uint32_t i = task_count; i > 0u; --i) {
+        task_fn(task_ctx, i - 1u);
+    }
+}
+
 void test_t10_rans4_alf_4080sb_roundtrip() {
-    constexpr size_t TOTAL_SB = 4080u; // 1920x1088
-    constexpr size_t BATCHES  = 10u;   // 408 SBs per batch
+    constexpr size_t TOTAL_SB = 4080u; // 1920x1088 (60x68)
     std::vector<QuantizedSuperblock> src_sbs(TOTAL_SB);
 
-    // Populate heterogeneous 1080p frame: 35% sb_skip, 45% textured Inter (ZeroMVD=0 + escapes), 15% ZeroMVD=1+res, 5% Intra/bypass
     for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
         QuantizedSuperblock& s = src_sbs[sb];
         if (sb % 20 == 0) {
-            // Forced-Intra wave superblock including high-energy bypass group (max_a >= 1024)
             s.is_intra = 1u;
             for (int i = 0; i < 32; ++i) s.q[i] = static_cast<int16_t>((i & 1) ? 1350 : -1120);
-            for (int g = 1; g < 12; ++g) {
+            for (int g = 1; g < 22; ++g) {
                 for (int i = 0; i < 32; ++i) {
-                    s.q[g * 32 + i] = static_cast<int16_t>(((int(sb * 7 + g * 13 + i * 5) % 85) - 42)); // includes |q| >= 32 escapes!
+                    s.q[g * 32 + i] = static_cast<int16_t>(((int(sb * 7 + g * 13 + i * 5) % 85) - 42));
                 }
             }
         } else if (sb % 3 == 0) {
-            // Flat background superblock: ZeroMVD == 1 and all 24 groups == 0 -> conditional sb_skip == 1!
             s.ref_slot = 0u;
         } else {
             s.ref_slot = static_cast<uint8_t>(sb & 1u);
@@ -520,7 +525,7 @@ void test_t10_rans4_alf_4080sb_roundtrip() {
                 s.mv_diff_qpel[2] = static_cast<int16_t>(int((sb / 5) % 7) - 3);
                 s.mv_diff_qpel[3] = 0;
             }
-            for (int g = 0; g < 18; ++g) {
+            for (int g = 0; g < 24; ++g) {
                 if (((sb + size_t(g)) % 4u) == 0u) continue;
                 for (int i = 0; i < 32; ++i) {
                     const int v = (int((sb * 31 + size_t(g) * 17 + size_t(i) * 23) % 19)) - 9;
@@ -530,34 +535,45 @@ void test_t10_rans4_alf_4080sb_roundtrip() {
         }
     }
 
-    std::vector<AlfPacket> wire_pkts;
-    wire_pkts.reserve(256u);
-    const size_t sb_per_batch = TOTAL_SB / BATCHES;
-    for (size_t b = 0; b < BATCHES; ++b) {
-        const size_t sb0 = b * sb_per_batch;
+    // Normative B=8 batch layout: 7 x 540 SBs + 1 x 300 SBs = 4080 SBs
+    std::vector<AlfPacket> wire_pkts_1t, wire_pkts_mt;
+    size_t sb_off = 0u;
+    for (uint8_t b = 0u; b < kDefaultBatchCount; ++b) {
+        const size_t b_cnt = (b < 7u) ? 540u : 300u;
         encode_batch_rans4_alf(
-            std::span<const QuantizedSuperblock>(&src_sbs[sb0], sb_per_batch),
-            /*frame_id=*/42u, static_cast<uint8_t>(b), static_cast<uint16_t>(sb0),
-            /*frame_delta_q4=*/84u, /*eff_y_clean=*/544, /*flags=*/1u, /*bit_depth=*/8u,
-            wire_pkts);
+            std::span<const QuantizedSuperblock>(&src_sbs[sb_off], b_cnt),
+            42u, b, static_cast<uint16_t>(sb_off), 84u, 544, 1u, 8u, wire_pkts_1t);
+        encode_batch_rans4_alf(
+            std::span<const QuantizedSuperblock>(&src_sbs[sb_off], b_cnt),
+            42u, b, static_cast<uint16_t>(sb_off), 84u, 544, 1u, 8u, wire_pkts_mt,
+            &reverse_order_par_for, nullptr);
+        sb_off += b_cnt;
     }
-    ULLC_CHECK(!wire_pkts.empty());
+    ULLC_CHECK(sb_off == TOTAL_SB);
+    ULLC_CHECK(!wire_pkts_1t.empty() && wire_pkts_1t.size() == wire_pkts_mt.size());
 
-    size_t total_wire_bytes = 0u;
-    for (const AlfPacket& p : wire_pkts) {
+    // Verify 1T vs parallel sub-batch/packet encode produces 100% BIT-IDENTICAL wire datagrams!
+    size_t total_wire_bytes = 0u, full_pkts = 0u, full_pkt_bytes = 0u;
+    for (size_t i = 0; i < wire_pkts_1t.size(); ++i) {
+        const AlfPacket& p = wire_pkts_1t[i];
         ULLC_CHECK(p.size >= kAlfHeaderBytes && p.size <= kAlfMaxDatagramBytes);
+        ULLC_CHECK(p.size == wire_pkts_mt[i].size);
+        ULLC_CHECK(std::memcmp(p.bytes.data(), wire_pkts_mt[i].bytes.data(), p.size) == 0);
         total_wire_bytes += p.size;
+        if (p.bytes[17] + 1u < p.bytes[18]) { // Interior non-flush packet
+            ++full_pkts;
+            full_pkt_bytes += p.size;
+        }
     }
 
     std::vector<QuantizedSuperblock> dec_sbs(TOTAL_SB);
     ReferenceSlotBank dec_bank(1920, 1088);
     dec_bank.invalidate_slot(0);
+    AlfFrameRxTracker rx_trk{};
 
-    for (const AlfPacket& p : wire_pkts) {
-        const bool ok = decode_alf_packet_rans4(
-            std::span<const uint8_t>(p.bytes.data(), p.size),
-            /*bit_depth=*/8u, dec_sbs, &dec_bank, 0);
-        ULLC_CHECK(ok);
+    for (const AlfPacket& p : wire_pkts_1t) {
+        ULLC_CHECK(decode_alf_packet_rans4(
+            std::span<const uint8_t>(p.bytes.data(), p.size), 8u, dec_sbs, &dec_bank, 0, &rx_trk));
     }
 
     for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
@@ -565,41 +581,46 @@ void test_t10_rans4_alf_4080sb_roundtrip() {
         ULLC_CHECK(std::memcmp(&src_sbs[sb], &dec_sbs[sb], sizeof(QuantizedSuperblock)) == 0);
     }
 
-    // Verify 1-bit payload corruption is immediately rejected by FNV-1a-32 integrity check
-    AlfPacket corrupted = wire_pkts[wire_pkts.size() / 2u];
+    AlfPacket corrupted = wire_pkts_1t[wire_pkts_1t.size() / 2u];
     corrupted.bytes[kAlfHeaderBytes] ^= 0x01u;
     ULLC_CHECK(!decode_alf_packet_rans4(std::span<const uint8_t>(corrupted.bytes.data(), corrupted.size), 8u, dec_sbs));
 
-    std::printf("[PASS] T10: test_t10_rans4_alf_4080sb_roundtrip (%zu ALF pkts, %.1f KB wire, 0-bit diff across 3,133,440 coeffs)\n",
-                wire_pkts.size(), static_cast<double>(total_wire_bytes) / 1024.0);
+    const double avg_full = full_pkts ? (static_cast<double>(full_pkt_bytes) / static_cast<double>(full_pkts)) : 0.0;
+    std::printf("[PASS] T10: test_t10_rans4_alf_4080sb_roundtrip (%zu SoA pkts, %.1f KB wire, interior MTU=%.0f/1200 B, 1T==MT bit-exact)\n",
+                wire_pkts_1t.size(), static_cast<double>(total_wire_bytes) / 1024.0, avg_full);
 }
 
 // =============================================================================
-// T11: Gate M3 Gilbert-Elliott Wi-Fi Burst Packet-Loss Isolation Simulator
+// T11: Gate M3 Gilbert-Elliott Burst Loss Isolation Across SoA L0/L1/L2
 // =============================================================================
 void test_t11_gilbert_elliott_burst_loss_isolation() {
     constexpr size_t TOTAL_SB = 4080u;
     std::vector<QuantizedSuperblock> src_sbs(TOTAL_SB);
     for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
         src_sbs[sb].mv_diff_qpel[0] = static_cast<int16_t>((sb % 5) - 2);
-        for (int i = 0; i < 32; ++i) {
-            src_sbs[sb].q[i] = static_cast<int16_t>(((int(sb * 13 + i * 7) % 25) - 12));
+        for (int g = 0; g < 24; ++g) {
+            if (((sb + size_t(g)) & 1u) != 0u) continue;
+            for (int i = 0; i < 32; ++i) {
+                src_sbs[sb].q[g * 32 + i] = static_cast<int16_t>(((int(sb * 13 + g * 5 + i * 7) % 15) - 7));
+            }
         }
     }
 
     std::vector<AlfPacket> pkts;
-    for (size_t b = 0; b < 10u; ++b) {
+    size_t sb_off = 0u;
+    for (uint8_t b = 0u; b < kDefaultBatchCount; ++b) {
+        const size_t b_cnt = (b < 7u) ? 540u : 300u;
         encode_batch_rans4_alf(
-            std::span<const QuantizedSuperblock>(&src_sbs[b * 408u], 408u),
-            101u, static_cast<uint8_t>(b), static_cast<uint16_t>(b * 408u),
-            96u, 1088, 0u, 8u, pkts);
+            std::span<const QuantizedSuperblock>(&src_sbs[sb_off], b_cnt),
+            101u, b, static_cast<uint16_t>(sb_off), 96u, 1088, 0u, 8u, pkts);
+        sb_off += b_cnt;
     }
 
-    // Simulate ~12% bursty Wi-Fi UDP loss (p_gb = 3.5% -> 2294, p_bg = 25% -> 16384 => avg burst ~4 packets)
     GilbertElliottLossSim ge_sim(2294u, 16384u, 0xCAFEBABE12345678ull);
     std::vector<QuantizedSuperblock> dec_sbs(TOTAL_SB);
     ReferenceSlotBank dec_bank(1920, 1088);
-    dec_bank.invalidate_slot(0); // All Dirty until packet arrives
+    dec_bank.invalidate_slot(0);
+    AlfFrameRxTracker rx_trk{};
 
     size_t dropped_pkts = 0u, received_pkts = 0u;
     for (const AlfPacket& p : pkts) {
@@ -608,12 +629,11 @@ void test_t11_gilbert_elliott_burst_loss_isolation() {
             continue;
         }
         ++received_pkts;
-        ULLC_CHECK(decode_alf_packet_rans4(std::span<const uint8_t>(p.bytes.data(), p.size), 8u, dec_sbs, &dec_bank, 0));
+        ULLC_CHECK(decode_alf_packet_rans4(
+            std::span<const uint8_t>(p.bytes.data(), p.size), 8u, dec_sbs, &dec_bank, 0, &rx_trk));
     }
     ULLC_CHECK(dropped_pkts > 0u && received_pkts > 0u);
 
-    // Every single CleanConfirmed superblock MUST match encoder `src_sbs` BIT-FOR-BIT (zero cross-packet bleed!),
-    // while every superblock belonging to a dropped packet remains strictly Dirty!
     size_t clean_sbs = 0u, dirty_sbs = 0u;
     for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
         if (dec_bank.state(0, static_cast<int>(sb)) == SuperblockCleanState::CleanConfirmed) {
@@ -629,6 +649,115 @@ void test_t11_gilbert_elliott_burst_loss_isolation() {
                 dropped_pkts, pkts.size(), clean_sbs, dirty_sbs);
 }
 
+// =============================================================================
+// T12: Gate M4 Readiness — Out-of-Order WMM (CS0/CS4/CS6) & UEP L2-Drop Graceful Isolation
+// =============================================================================
+void test_t12_wmm_out_of_order_and_uep_l2_drop() {
+    constexpr size_t BATCH_SBS = 540u;
+    std::vector<QuantizedSuperblock> src_sbs(BATCH_SBS);
+    for (size_t sb = 0; sb < BATCH_SBS; ++sb) {
+        src_sbs[sb].ref_slot = static_cast<uint8_t>(sb & 3u);
+        src_sbs[sb].mv_diff_qpel[0] = static_cast<int16_t>((sb % 7) - 3);
+        for (int g = 0; g < 24; ++g) {
+            for (int i = 0; i < 32; ++i) {
+                src_sbs[sb].q[g * 32 + i] = static_cast<int16_t>(((int(sb * 11 + g * 3 + i) % 13) - 6));
+            }
+        }
+    }
+
+    std::vector<AlfPacket> pkts;
+    encode_batch_rans4_alf(src_sbs, 77u, 0u, 0u, 80u, 144, 0u, 8u, pkts);
+    size_t n_l0 = 0u, n_l1 = 0u, n_l2 = 0u;
+    for (const auto& p : pkts) {
+        if (p.layer() == SubbandLayer::L0_Base)   { ++n_l0; ULLC_CHECK(p.dscp() == 48u); }
+        if (p.layer() == SubbandLayer::L1_Mid)    { ++n_l1; ULLC_CHECK(p.dscp() == 32u); }
+        if (p.layer() == SubbandLayer::L2_Detail) { ++n_l2; ULLC_CHECK(p.dscp() == 0u);  }
+    }
+    ULLC_CHECK(n_l0 > 0u && n_l1 > 0u && n_l2 > 0u);
+
+    // 1) Decode in completely reversed WMM queue order (L2 CS0 -> L1 CS4 -> L0 CS6): must match 100% bit-exact!
+    {
+        std::vector<QuantizedSuperblock> dec_rev(BATCH_SBS);
+        ReferenceSlotBank bank_rev(1920, 1088);
+        bank_rev.invalidate_slot(0);
+        AlfFrameRxTracker trk_rev{};
+        for (size_t i = pkts.size(); i > 0u; --i) {
+            const auto& p = pkts[i - 1u];
+            ULLC_CHECK(decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, dec_rev, &bank_rev, 0, &trk_rev));
+        }
+        for (size_t sb = 0; sb < BATCH_SBS; ++sb) {
+            ULLC_CHECK(bank_rev.state(0, static_cast<int>(sb)) == SuperblockCleanState::CleanConfirmed);
+            ULLC_CHECK(std::memcmp(&src_sbs[sb], &dec_rev[sb], sizeof(QuantizedSuperblock)) == 0);
+        }
+    }
+
+    // 2) Drop ALL L2 (CS0 Best-Effort) packets while keeping protected L0 (CS6) + L1 (CS4):
+    //    L0 MVs + L0/L1 coefficients MUST decode 100% intact (hole-free display!), while slot stays `Dirty` (0 reference drift!).
+    {
+        std::vector<QuantizedSuperblock> dec_uep(BATCH_SBS);
+        ReferenceSlotBank bank_uep(1920, 1088);
+        bank_uep.invalidate_slot(0);
+        AlfFrameRxTracker trk_uep{};
+        for (const auto& p : pkts) {
+            if (p.layer() == SubbandLayer::L2_Detail) continue; // 100% L2 Best-Effort drop!
+            ULLC_CHECK(decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, dec_uep, &bank_uep, 0, &trk_uep));
+        }
+        for (size_t sb = 0; sb < BATCH_SBS; ++sb) {
+            ULLC_CHECK(bank_uep.state(0, static_cast<int>(sb)) == SuperblockCleanState::Dirty);
+            ULLC_CHECK(dec_uep[sb].ref_slot == src_sbs[sb].ref_slot);
+            ULLC_CHECK(std::memcmp(dec_uep[sb].mv_diff_qpel, src_sbs[sb].mv_diff_qpel, sizeof(src_sbs[sb].mv_diff_qpel)) == 0);
+            for (uint32_t g = 0u; g < 24u; ++g) {
+                if (group_layer(g) != SubbandLayer::L2_Detail) {
+                    ULLC_CHECK(std::memcmp(&dec_uep[sb].q[g * 32u], &src_sbs[sb].q[g * 32u], 32u * sizeof(int16_t)) == 0);
+                } else {
+                    for (int i = 0; i < 32; ++i) ULLC_CHECK(dec_uep[sb].q[g * 32u + size_t(i)] == 0);
+                }
+            }
+        }
+    }
+    std::printf("[PASS] T12: test_t12_wmm_out_of_order_and_uep_l2_drop (L0=%zu CS6, L1=%zu CS4, L2=%zu CS0; L0+L1 intact on 100%% L2 drop)\n",
+                n_l0, n_l1, n_l2);
+}
+
+// =============================================================================
+// T13: Adaptive P10 ISP Readout Jitter Pre-Ignition Across 8 ms Exposure Jumps
+// =============================================================================
+void test_t13_adaptive_isp_pre_ignition_tracker() {
+    IspPreIgnitionTracker tracker;
+    // Simulate 64 camera frames with sudden 2.0 ms (1/500s outdoor) -> 10.0 ms (1/100s indoor) exposure step
+    // and +-420 us ISP post-processing jitter around 11.40 ms readout+ISP delay.
+    static constexpr int64_t kJitterUs[8] = {-420, -280, -110, 0, +95, +210, +340, +420};
+    int64_t t_start_ns = 1'000'000'000LL;
+    size_t  keepwarm_fires = 0u;
+
+    for (size_t f = 0; f < 64u; ++f) {
+        const int64_t t_exp_ns = (f < 24u) ? 2'000'000LL : 10'000'000LL; // +8.0 ms AE jump at frame 24!
+        const int64_t isp_jit  = kJitterUs[(f * 5u + 3u) & 7u] * 1'000LL;
+        const int64_t t_ready  = t_start_ns + t_exp_ns + 11'400'000LL + isp_jit;
+
+        if (f >= 16u) {
+            const int64_t t_ign = tracker.next_ignition_timestamp_ns(t_start_ns, t_exp_ns);
+            int64_t last_pulse  = t_ign;
+            // Check every 100 us until t_ready whether keep-warm fires before 1.0 ms mali_kbase autosuspend
+            for (int64_t now = t_ign + 100'000LL; now < t_ready; now += 100'000LL) {
+                if (tracker.should_fire_keepwarm_pulse(now, last_pulse)) {
+                    last_pulse = now;
+                    ++keepwarm_fires;
+                }
+            }
+            const int64_t primary_lead_us = (t_ready - t_ign) / 1'000LL;
+            const int64_t idle_gap_us     = (t_ready - last_pulse) / 1'000LL;
+            // Primary pulse must lead t_ready by >= 550 us AND GPU idle gap must NEVER exceed 950 us (< 1.0 ms autosuspend)!
+            ULLC_CHECK(primary_lead_us >= 550 && idle_gap_us >= 0 && idle_gap_us <= 950);
+        }
+
+        tracker.observe_completed_frame(t_start_ns, t_exp_ns, t_ready);
+        t_start_ns += 16'666'667LL;
+    }
+    std::printf("[PASS] T13: test_t13_adaptive_isp_pre_ignition_tracker (AE jump 2->10 ms, 0 autosuspend misses, %zu keep-warm pulses)\n",
+                keepwarm_fires);
+}
+
 } // namespace
 
 int main() {
@@ -642,6 +771,8 @@ int main() {
     test_t09_100frame_feedback_blackout_convergence();
     test_t10_rans4_alf_4080sb_roundtrip();
     test_t11_gilbert_elliott_burst_loss_isolation();
-    std::printf("ALL ULLC v12.2 CORE & GATE M3 (T01..T11) TESTS PASSED\n");
+    test_t12_wmm_out_of_order_and_uep_l2_drop();
+    test_t13_adaptive_isp_pre_ignition_tracker();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2 & GATE M3 (T01..T13) TESTS PASSED\n");
     return 0;
 }
