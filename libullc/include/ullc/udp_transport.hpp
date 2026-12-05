@@ -395,8 +395,9 @@ public:
         size_t valid = 0u;
         for (ULONG i = 0; i < removed; ++i) {
             if (!entries[i].lpOverlapped) continue;
-            const auto slot_idx = static_cast<size_t>(entries[i].lpOverlapped - &slots_[0].ov);
-            if (slot_idx >= slots_.size()) continue;
+            const auto* sl_ptr = reinterpret_cast<const Slot*>(entries[i].lpOverlapped);
+            if (sl_ptr < slots_.data() || sl_ptr >= slots_.data() + slots_.size()) continue;
+            const auto slot_idx = static_cast<size_t>(sl_ptr - slots_.data());
             Slot& sl = slots_[slot_idx];
             const size_t nbytes = static_cast<size_t>(entries[i].dwNumberOfBytesTransferred);
             if (nbytes == 0u || nbytes > kMaxPktSize) {

@@ -800,7 +800,7 @@ bool EwRlcDecoder::ingest_repair_packet(std::span<const uint8_t> datagram, std::
     row.code_len = code_len;
     std::memcpy(row.rhs.data(), b + kEwRlcHeaderBytes, code_len);
 
-    for (uint32_t w = (win_first >> 6u); w <= (win_last >> 6u); ++w) {
+    for (uint32_t w = static_cast<uint32_t>(win_first >> 6u); w <= static_cast<uint32_t>(win_last >> 6u); ++w) {
         // 1) Substitute already-known source packets (`col_mask & gs.known_mask`) via SIMD `gf256_mul_add_region`
         uint64_t km = col_mask[w] & gs.known_mask[w];
         while (km != 0ull) {
