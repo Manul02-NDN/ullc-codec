@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -218,6 +220,148 @@ int run_child_primary_mode(uint16_t port, uint16_t stream_id) {
     }
 }
 
+int run_coexist_monitor_mode(const char* monitor_exe_path) {
+    constexpr uint16_t kPort = 51450u;
+    constexpr uint16_t kSid  = 1u;
+    constexpr int W = 1920, H = 1088, VH = 1080;
+    constexpr int TOTAL_SB = (W / 32) * (H / 16);
+
+    UllcD3d11ReceiverEngine probe_gpu{};
+    if (!probe_gpu.init_gpu_only(W, VH, 0ull)) {
+        std::fprintf(stderr, "[FAIL] probe_gpu init_gpu_only failed\n");
+        return 1;
+    }
+    const uint64_t discrete_luid = probe_gpu.adapter_luid();
+
+    const char* stats_file = "mon_coexist_stats.txt";
+    ::DeleteFileA(stats_file);
+
+    char cmd[1024]{};
+    std::snprintf(cmd, sizeof(cmd),
+                  "\"%s\" --ullc-stream %u --ullc-port %u --no-audio --run-seconds 4.5 --stats-out \"%s\"",
+                  monitor_exe_path, unsigned(kSid), unsigned(kPort), stats_file);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!::CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        std::fprintf(stderr, "[FAIL] Failed to launch LanVidMonitor.exe: %s\n", cmd);
+        return 1;
+    }
+
+    // Let LanVidMonitor.exe claim Primary FIRST (testing reverse launch order + OBS LUID & Tally sync!)
+    ::Sleep(600);
+
+    UllcD3d11ReceiverEngine obs_host{};
+    UllcD3d11ReceiverConfig ocfg{};
+    ocfg.listen_port       = kPort;
+    ocfg.stream_id         = kSid;
+    ocfg.width             = W;
+    ocfg.visible_height    = VH;
+    ocfg.obs_required_luid = discrete_luid;
+    ocfg.is_obs_host       = true;
+    if (!obs_host.start(ocfg)) {
+        ::TerminateProcess(pi.hProcess, 9);
+        std::fprintf(stderr, "[FAIL] obs_host start() failed\n");
+        return 1;
+    }
+    obs_host.set_obs_tally_state(1u); // Preview initially
+
+    std::vector<QuantizedSuperblock> frame_sbs(TOTAL_SB);
+    for (int i = 0; i < TOTAL_SB; ++i) {
+        frame_sbs[size_t(i)].mode = SuperblockMode::Intra;
+        frame_sbs[size_t(i)].y_blocks[0][0] = static_cast<int16_t>((i % 31) - 15);
+    }
+
+    std::atomic<bool> stop_tx{false};
+    std::atomic<uint32_t> rx_ctrl_on_air_seen{0u};
+    std::atomic<uint32_t> rx_ctrl_pvw_seen{0u};
+    std::atomic<uint32_t> rx_ctrl_total{0u};
+
+    std::thread live_tx([&]() {
+        ConnectedDscpTransport tx{};
+        (void)tx.open_connected("127.0.0.1", kPort);
+        EwRlcEncoder fec_enc{};
+        std::vector<AlfPacket> pkts;
+        std::vector<EwRlcRepairPacket> reps;
+        uint32_t fid = 1u;
+        uint8_t cbuf[128]{};
+        while (!stop_tx.load(std::memory_order_acquire)) {
+            for (uint8_t b = 0u; b < 8u; ++b) {
+                const uint16_t sb0 = static_cast<uint16_t>(b * 540u);
+                const uint16_t cnt = (b == 7u) ? 300u : 540u;
+                pkts.clear();
+                encode_batch_rans4_alf({&frame_sbs[sb0], cnt}, fid, b, sb0, 128u, 160, 0u, 8u, pkts);
+                fec_enc.encode_batch(pkts, fid, kSid, b, b == 7u, reps);
+                for (const auto& p : pkts) (void)tx.send_one(p.bytes.data(), p.size, 32u);
+                for (const auto& r : reps) (void)tx.send_one(r.bytes.data(), r.size, 32u);
+            }
+            for (int poll = 0; poll < 8; ++poll) {
+                uint8_t rx_dscp = 0u;
+                const ptrdiff_t n = tx.recv_ctrl(cbuf, sizeof(cbuf), &rx_dscp);
+                if (n <= 0) break;
+                UllcCtrlFeedbackWire fb{};
+                if (parse_ctrl_feedback(cbuf, size_t(n), fb)) {
+                    rx_ctrl_total.fetch_add(1u, std::memory_order_relaxed);
+                    if (fb.tally_on_air != 0u && fb.tx_hold_delay_us == 0u) {
+                        rx_ctrl_on_air_seen.fetch_add(1u, std::memory_order_relaxed);
+                    } else if (fb.tally_on_air == 0u) {
+                        rx_ctrl_pvw_seen.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            }
+            ++fid;
+            ::Sleep(16);
+        }
+    });
+
+    ::Sleep(1200);
+    // Switch OBS scene from Preview (1) -> Program ON AIR (2)!
+    obs_host.set_obs_tally_state(2u);
+    ::Sleep(1600);
+
+    UllcSharedGpuSlot obs_slot{};
+    const bool obs_got_frame = obs_host.acquire_latest_shared_frame(0ull, obs_slot);
+    const auto obs_st = obs_host.stats();
+
+    (void)::WaitForSingleObject(pi.hProcess, 6000);
+    DWORD mon_exit = 99;
+    ::GetExitCodeProcess(pi.hProcess, &mon_exit);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+
+    stop_tx.store(true);
+    live_tx.join();
+    obs_host.stop();
+
+    std::printf("--- LanVidMonitor.exe Coexistence Telemetry ---\n");
+    std::ifstream in(stats_file);
+    std::string line;
+    bool mon_has_frame = false;
+    while (std::getline(in, line)) {
+        std::printf("  %s\n", line.c_str());
+        if (line.find("video_has_frame=1") != std::string::npos) mon_has_frame = true;
+    }
+
+    const uint32_t c_tot = rx_ctrl_total.load();
+    const uint32_t c_air = rx_ctrl_on_air_seen.load();
+    const uint32_t c_pvw = rx_ctrl_pvw_seen.load();
+    if (!obs_got_frame || !mon_has_frame || mon_exit != 0 || c_air == 0u || c_pvw == 0u) {
+        std::fprintf(stderr,
+                     "[FAIL] Coexist gate failed: obs_frame=%d mon_frame=%d mon_exit=%lu C(t)_tot=%u pvw=%u air=%u\n",
+                     obs_got_frame ? 1 : 0, mon_has_frame ? 1 : 0,
+                     static_cast<unsigned long>(mon_exit), c_tot, c_pvw, c_air);
+        return 1;
+    }
+
+    std::printf("[PASS] Gate M5.3 Coexistence: Simultaneous OBS-Host + LanVidMonitor.exe on Stream #1 (1.0x socket, OBS_role=%s, KMT=0x%llX, Seq=%llu, C(t) PVW=%u -> ON_AIR(0us)=%u)\n",
+                obs_st.is_primary ? "PRIMARY" : "SECONDARY-SHM",
+                static_cast<unsigned long long>(obs_slot.dxgi_shared_handle),
+                static_cast<unsigned long long>(obs_slot.frame_seq),
+                c_pvw, c_air);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -226,6 +370,9 @@ int main(int argc, char** argv) {
             const auto port = static_cast<uint16_t>(std::atoi(argv[i + 1]));
             const auto sid  = static_cast<uint16_t>(std::atoi(argv[i + 2]));
             return run_child_primary_mode(port, sid);
+        }
+        if (std::strcmp(argv[i], "--coexist-monitor") == 0 && i + 1 < argc) {
+            return run_coexist_monitor_mode(argv[i + 1]);
         }
     }
 
