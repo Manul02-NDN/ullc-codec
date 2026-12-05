@@ -269,8 +269,8 @@ int run_coexist_monitor_mode(const char* monitor_exe_path) {
 
     std::vector<QuantizedSuperblock> frame_sbs(TOTAL_SB);
     for (int i = 0; i < TOTAL_SB; ++i) {
-        frame_sbs[size_t(i)].mode = SuperblockMode::Intra;
-        frame_sbs[size_t(i)].y_blocks[0][0] = static_cast<int16_t>((i % 31) - 15);
+        frame_sbs[size_t(i)].is_intra = 1u;
+        frame_sbs[size_t(i)].q[0] = static_cast<int16_t>((i % 31) - 15);
     }
 
     std::atomic<bool> stop_tx{false};
@@ -286,7 +286,15 @@ int run_coexist_monitor_mode(const char* monitor_exe_path) {
         std::vector<EwRlcRepairPacket> reps;
         uint32_t fid = 1u;
         uint8_t cbuf[128]{};
+        const uint16_t cport = tx.canonical_ctrl_port();
         while (!stop_tx.load(std::memory_order_acquire)) {
+            uint8_t hello[20]{};
+            // kUllcHelloMagic = 0x4C484C55u ("ULHL"), ctrl_port @ +6
+            hello[0] = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x4Cu;
+            hello[4] = uint8_t(kSid); hello[5] = uint8_t(kSid >> 8u);
+            hello[6] = uint8_t(cport); hello[7] = uint8_t(cport >> 8u);
+            (void)tx.send_one(hello, sizeof(hello), 48u);
+
             for (uint8_t b = 0u; b < 8u; ++b) {
                 const uint16_t sb0 = static_cast<uint16_t>(b * 540u);
                 const uint16_t cnt = (b == 7u) ? 300u : 540u;
@@ -298,10 +306,10 @@ int run_coexist_monitor_mode(const char* monitor_exe_path) {
             }
             for (int poll = 0; poll < 8; ++poll) {
                 uint8_t rx_dscp = 0u;
-                const ptrdiff_t n = tx.recv_ctrl(cbuf, sizeof(cbuf), &rx_dscp);
-                if (n <= 0) break;
+                const size_t n = tx.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp);
+                if (n == 0u) break;
                 UllcCtrlFeedbackWire fb{};
-                if (parse_ctrl_feedback(cbuf, size_t(n), fb)) {
+                if (parse_ctrl_feedback(cbuf, n, fb)) {
                     rx_ctrl_total.fetch_add(1u, std::memory_order_relaxed);
                     if (fb.tally_on_air != 0u && fb.tx_hold_delay_us == 0u) {
                         rx_ctrl_on_air_seen.fetch_add(1u, std::memory_order_relaxed);
