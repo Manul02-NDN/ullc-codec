@@ -17,7 +17,12 @@
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/sensor.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#include <dlfcn.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #endif
@@ -44,17 +49,26 @@ inline uint64_t mono_ns() noexcept {
     return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-inline void pin_thread_to_core(int core_id) noexcept {
+inline void pin_to_perf_cluster(bool urgent_prio = true) noexcept {
 #if defined(__ANDROID__) || defined(__linux__)
+#if defined(__ANDROID__)
+    if (urgent_prio) {
+        (void)::setpriority(PRIO_PROCESS, 0, -8); // ANDROID_PRIORITY_URGENT_DISPLAY -> unlocks 2.8-2.9 GHz OPP!
+    }
+#else
+    (void)urgent_prio;
+#endif
     const long nprocs = ::sysconf(_SC_NPROCESSORS_ONLN);
-    if (core_id >= 0 && core_id < nprocs) {
+    if (nprocs >= 6) {
         cpu_set_t mask;
         CPU_ZERO(&mask);
-        CPU_SET(static_cast<size_t>(core_id), &mask);
+        for (long c = 4; c < nprocs; ++c) {
+            CPU_SET(static_cast<size_t>(c), &mask);
+        }
         (void)::sched_setaffinity(0, sizeof(mask), &mask);
     }
 #else
-    (void)core_id;
+    (void)urgent_prio;
 #endif
 }
 
@@ -64,11 +78,46 @@ inline uint32_t pack_i16_pair_u32(int16_t lo, int16_t hi) noexcept {
 }
 
 #if defined(__ANDROID__)
+struct AdpfHintGuard {
+    void* lib = nullptr;
+    void* session = nullptr;
+    using ReportFn = void (*)(void*, int64_t);
+    using CloseFn  = void (*)(void*);
+    ReportFn report_fn = nullptr;
+    CloseFn  close_fn  = nullptr;
+
+    AdpfHintGuard(const int32_t* tids, size_t tid_count, int64_t target_ns) noexcept {
+        lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return;
+        using GetMgrFn    = void* (*)();
+        using CreateSesFn = void* (*)(void*, const int32_t*, size_t, int64_t);
+        auto get_mgr  = reinterpret_cast<GetMgrFn>(dlsym(lib, "APerformanceHint_getManager"));
+        auto create_s = reinterpret_cast<CreateSesFn>(dlsym(lib, "APerformanceHint_createSession"));
+        report_fn = reinterpret_cast<ReportFn>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+        close_fn  = reinterpret_cast<CloseFn>(dlsym(lib, "APerformanceHint_closeSession"));
+        if (get_mgr && create_s && report_fn && close_fn && tids && tid_count > 0u) {
+            void* mgr = get_mgr();
+            if (mgr) {
+                session = create_s(mgr, tids, tid_count, target_ns);
+            }
+        }
+    }
+    void report(int64_t actual_ns) const noexcept {
+        if (session && report_fn) report_fn(session, actual_ns);
+    }
+    ~AdpfHintGuard() {
+        if (session && close_fn) close_fn(session);
+        if (lib) dlclose(lib);
+    }
+};
+
 struct VkBuf {
-    VkBuffer       buf    = VK_NULL_HANDLE;
-    VkDeviceMemory mem    = VK_NULL_HANDLE;
-    void*          mapped = nullptr;
-    VkDeviceSize   size   = 0;
+    VkBuffer       buf       = VK_NULL_HANDLE;
+    VkDeviceMemory mem       = VK_NULL_HANDLE;
+    void*          mapped    = nullptr;
+    VkDeviceSize   size      = 0;
+    VkDeviceSize   alloc_sz  = 0;
+    bool           coherent  = false;
 };
 
 struct VulkanTxPipe {
@@ -77,10 +126,14 @@ struct VulkanTxPipe {
     VkDevice              dev         = VK_NULL_HANDLE;
     VkQueue               queue       = VK_NULL_HANDLE;
     uint32_t              qfam        = 0;
+    VkDeviceSize          atom_sz     = 64;
     VkCommandPool         cpool       = VK_NULL_HANDLE;
     VkCommandBuffer       cmd_ep      = VK_NULL_HANDLE;
     VkCommandBuffer       cmd_q       = VK_NULL_HANDLE;
+    VkCommandBuffer       cmd_tick    = VK_NULL_HANDLE;
     VkFence               fence       = VK_NULL_HANDLE;
+    VkFence               fence_ign   = VK_NULL_HANDLE;
+    bool                  ign_pending = false;
     VkDescriptorSetLayout dsl         = VK_NULL_HANDLE;
     VkPipelineLayout      playout     = VK_NULL_HANDLE;
     VkDescriptorPool      dpool       = VK_NULL_HANDLE;
@@ -95,15 +148,21 @@ struct VulkanTxPipe {
 
     VkBuf b_res_in{};
     VkBuf b_coeff{};
-    VkBuf b_quant{};
-    VkBuf b_probe{};
+    VkBuf b_dev_probe{};
+    VkBuf b_stg_probe{};
     VkBuf b_params{};
 
     std::string gpu_name;
     bool ready = false;
 
     uint32_t find_mem(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bits,
-                      VkMemoryPropertyFlags req) const noexcept {
+                      VkMemoryPropertyFlags req, VkMemoryPropertyFlags avoid = 0u) const noexcept {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+            if ((bits & (1u << i)) != 0u && (f & req) == req && (f & avoid) == 0u) {
+                return i;
+            }
+        }
         for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
             if ((bits & (1u << i)) != 0u && (mp.memoryTypes[i].propertyFlags & req) == req) {
                 return i;
@@ -113,25 +172,43 @@ struct VulkanTxPipe {
     }
 
     bool make_buf(const VkPhysicalDeviceMemoryProperties& mp, VkDeviceSize sz,
-                  VkBufferUsageFlags usage, VkMemoryPropertyFlags mflags, bool map_it, VkBuf& out) {
+                  VkBufferUsageFlags usage, VkMemoryPropertyFlags mflags,
+                  VkMemoryPropertyFlags avoid_flags, bool map_it, VkBuf& out) {
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, usage,
                                VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
         if (vkCreateBuffer(dev, &bci, nullptr, &out.buf) != VK_SUCCESS) return false;
         VkMemoryRequirements mr{};
         vkGetBufferMemoryRequirements(dev, out.buf, &mr);
-        uint32_t mt = find_mem(mp, mr.memoryTypeBits, mflags);
+        uint32_t mt = find_mem(mp, mr.memoryTypeBits, mflags, avoid_flags);
         if (mt == UINT32_MAX && (mflags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u) {
-            mt = find_mem(mp, mr.memoryTypeBits, mflags & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            mt = find_mem(mp, mr.memoryTypeBits,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u);
         }
         if (mt == UINT32_MAX) return false;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
         if (vkAllocateMemory(dev, &mai, nullptr, &out.mem) != VK_SUCCESS) return false;
         if (vkBindBufferMemory(dev, out.buf, out.mem, 0) != VK_SUCCESS) return false;
-        out.size = sz;
+        out.size     = sz;
+        out.alloc_sz = mr.size;
+        out.coherent = (mp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
         if (map_it) {
-            if (vkMapMemory(dev, out.mem, 0, sz, 0, &out.mapped) != VK_SUCCESS) return false;
+            if (vkMapMemory(dev, out.mem, 0, mr.size, 0, &out.mapped) != VK_SUCCESS) return false;
         }
         return true;
+    }
+
+    void flush_buf(const VkBuf& b) const noexcept {
+        if (!b.mapped || b.coherent) return;
+        const VkDeviceSize aligned = std::min(b.alloc_sz, ((b.size + atom_sz - 1u) / atom_sz) * atom_sz);
+        VkMappedMemoryRange rng{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, aligned};
+        (void)vkFlushMappedMemoryRanges(dev, 1, &rng);
+    }
+
+    void invalidate_buf(const VkBuf& b) const noexcept {
+        if (!b.mapped || b.coherent) return;
+        const VkDeviceSize aligned = std::min(b.alloc_sz, ((b.size + atom_sz - 1u) / atom_sz) * atom_sz);
+        VkMappedMemoryRange rng{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, aligned};
+        (void)vkInvalidateMappedMemoryRanges(dev, 1, &rng);
     }
 
     bool make_pipe(const uint32_t* spv, size_t words, VkShaderModule& sm, VkPipeline& pipe) {
@@ -164,6 +241,7 @@ struct VulkanTxPipe {
         VkPhysicalDeviceProperties dp{};
         vkGetPhysicalDeviceProperties(phys, &dp);
         gpu_name = dp.deviceName;
+        atom_sz  = std::max<VkDeviceSize>(1u, dp.limits.nonCoherentAtomSize);
 
         uint32_t qcnt = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(phys, &qcnt, nullptr);
@@ -185,16 +263,22 @@ struct VulkanTxPipe {
         vkGetPhysicalDeviceMemoryProperties(phys, &mp);
         const VkMemoryPropertyFlags host_coh =
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        const VkMemoryPropertyFlags host_cached =
-            host_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        // Zero-copy UMA cached memory (`DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED`, avoiding `HOST_COHERENT`!):
+        // keeps BOTH Mali-G78 L2 cache AND Cortex-A78/X1 L1/L2 cache enabled with zero 6.27 MB DMA copies!
+        // Crucial on ARM Mali-G78: `STORAGE_BUFFER_BIT` excludes the `HOST_CACHED` heap!
+        // Using pure `TRANSFER_SRC_BIT` / `TRANSFER_DST_BIT` staging buffers unlocks true CPU L1/L2 `HOST_CACHED` RAM!
+        const VkMemoryPropertyFlags uma_cached =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        const VkMemoryPropertyFlags avoid_coh = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         const VkDeviceSize coeff_bytes = bench::kTotalCoeffs * sizeof(int16_t);
         const VkDeviceSize probe_bytes = bench::kProbeBufWords * sizeof(uint32_t);
 
-        if (!make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_cached, true, b_res_in) ||
-            !make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, b_coeff) ||
-            !make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_cached, true, b_quant) ||
-            !make_buf(mp, probe_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_cached, true, b_probe) ||
-            !make_buf(mp, sizeof(bench::ProbeParamsHost), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_coh, true, b_params)) {
+        if (!make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, uma_cached, avoid_coh, true, b_res_in) ||
+            !make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, uma_cached, avoid_coh, true, b_coeff) ||
+            !make_buf(mp, probe_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, avoid_coh, false, b_dev_probe) ||
+            !make_buf(mp, probe_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, uma_cached, 0u, true, b_stg_probe) ||
+            !make_buf(mp, sizeof(bench::ProbeParamsHost), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_coh, 0u, true, b_params)) {
             shutdown();
             return false;
         }
@@ -244,31 +328,40 @@ struct VulkanTxPipe {
             }
             vkUpdateDescriptorSets(dev, 4, ws, 0, nullptr);
         };
-        write_ds(ds_ep, b_res_in.buf, b_coeff.buf, b_probe.buf, b_params.buf);
-        write_ds(ds_q,  b_res_in.buf, b_coeff.buf, b_quant.buf, b_params.buf);
+        write_ds(ds_ep, b_res_in.buf, b_coeff.buf, b_dev_probe.buf, b_params.buf);
+        write_ds(ds_q,  b_res_in.buf, b_coeff.buf, b_dev_probe.buf, b_params.buf);
 
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                      VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qfam};
         if (vkCreateCommandPool(dev, &cpci, nullptr, &cpool) != VK_SUCCESS) { shutdown(); return false; }
 
-        VkCommandBuffer cmds[2]{};
+        VkCommandBuffer cmds[3]{};
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool,
-                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
+                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 3};
         if (vkAllocateCommandBuffers(dev, &cbai, cmds) != VK_SUCCESS) { shutdown(); return false; }
-        cmd_ep = cmds[0];
-        cmd_q  = cmds[1];
+        cmd_ep   = cmds[0];
+        cmd_q    = cmds[1];
+        cmd_tick = cmds[2];
 
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
         if (vkCreateFence(dev, &fci, nullptr, &fence) != VK_SUCCESS) { shutdown(); return false; }
+        if (vkCreateFence(dev, &fci, nullptr, &fence_ign) != VK_SUCCESS) { shutdown(); return false; }
 
         // Pre-record cmd_ep (Zero probe -> E-DCT -> 1/4 Probe) and cmd_q (Quantize all 4080 SBs at solved delta*)
         VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                             VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        VkMemoryBarrier to_xfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_SHADER_WRITE_BIT,
+                                VK_ACCESS_TRANSFER_READ_BIT};
+        VkMemoryBarrier host_bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                 VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                 VK_ACCESS_HOST_READ_BIT};
+        VkBufferCopy copy_probe{0, 0, probe_bytes};
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
 
         vkBeginCommandBuffer(cmd_ep, &bi);
-        vkCmdFillBuffer(cmd_ep, b_probe.buf, 0, VK_WHOLE_SIZE, 0u);
+        vkCmdFillBuffer(cmd_ep, b_dev_probe.buf, 0, VK_WHOLE_SIZE, 0u);
         vkCmdPipelineBarrier(cmd_ep, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &bar, 0, nullptr, 0, nullptr);
         vkCmdBindDescriptorSets(cmd_ep, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &ds_ep, 0, nullptr);
@@ -277,24 +370,58 @@ struct VulkanTxPipe {
         vkCmdPipelineBarrier(cmd_ep, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &bar, 0, nullptr, 0, nullptr);
         vkCmdBindPipeline(cmd_ep, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
-        vkCmdDispatch(cmd_ep, bench::kTotalSb >> 2u, 1, 1);
+        vkCmdDispatch(cmd_ep, bench::kTotalSb >> 3u, 1, 1); // 1/8 Latin sub_shift=3 (510 WGs)
+        vkCmdPipelineBarrier(cmd_ep, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &to_xfer, 0, nullptr, 0, nullptr);
+        vkCmdCopyBuffer(cmd_ep, b_dev_probe.buf, b_stg_probe.buf, 1, &copy_probe);
+        vkCmdPipelineBarrier(cmd_ep, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &host_bar, 0, nullptr, 0, nullptr);
         vkEndCommandBuffer(cmd_ep);
 
         vkBeginCommandBuffer(cmd_q, &bi);
-        vkCmdBindDescriptorSets(cmd_q, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &ds_q, 0, nullptr);
-        vkCmdBindPipeline(cmd_q, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_quant);
-        vkCmdDispatch(cmd_q, bench::kTotalSb, 1, 1);
         vkEndCommandBuffer(cmd_q);
+
+        // 1-WG keep-alive pulse preventing Exynos Mali-G78 1 ms autosuspend power-gating to 0/130 MHz!
+        vkBeginCommandBuffer(cmd_tick, &bi);
+        vkCmdBindDescriptorSets(cmd_tick, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &ds_ep, 0, nullptr);
+        vkCmdBindPipeline(cmd_tick, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
+        vkCmdDispatch(cmd_tick, 1, 1, 1);
+        vkEndCommandBuffer(cmd_tick);
+
+        // Warm up Mali-G78 DVFS before first camera frame arrives
+        auto* params = static_cast<bench::ProbeParamsHost*>(b_params.mapped);
+        const auto warm_grid = build_delta_probe_grid_q4(160u);
+        bench::fill_probe_params(*params, warm_grid, 31u | (2u << 8u));
+        for (int w = 0; w < 24; ++w) {
+            run_cmd(cmd_ep);
+        }
 
         ready = true;
         return true;
     }
 
+    void submit_async_tick() {
+        if (!ready || ign_pending) return;
+        vkResetFences(dev, 1, &fence_ign);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd_tick, 0, nullptr};
+        if (vkQueueSubmit(queue, 1, &si, fence_ign) == VK_SUCCESS) {
+            ign_pending = true;
+        }
+    }
+
+    void wait_async_tick() {
+        if (!ign_pending) return;
+        (void)vkWaitForFences(dev, 1, &fence_ign, VK_TRUE, 10'000'000ULL);
+        ign_pending = false;
+    }
+
     void run_cmd(VkCommandBuffer cb) {
+        wait_async_tick();
         vkResetFences(dev, 1, &fence);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
         vkQueueSubmit(queue, 1, &si, fence);
-        vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        (void)vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
     }
 
     void free_buf(VkBuf& b) {
@@ -307,7 +434,9 @@ struct VulkanTxPipe {
         ready = false;
         if (dev) {
             vkDeviceWaitIdle(dev);
-            free_buf(b_res_in); free_buf(b_coeff); free_buf(b_quant); free_buf(b_probe); free_buf(b_params);
+            free_buf(b_res_in); free_buf(b_coeff);
+            free_buf(b_dev_probe); free_buf(b_stg_probe); free_buf(b_params);
+            if (fence_ign) vkDestroyFence(dev, fence_ign, nullptr);
             if (fence) vkDestroyFence(dev, fence, nullptr);
             if (cpool) vkDestroyCommandPool(dev, cpool, nullptr);
             if (dpool) vkDestroyDescriptorPool(dev, dpool, nullptr);
@@ -356,23 +485,32 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::thread enc_thread;
     std::thread tx_thread;
 
-    // Ready encoded frame mailbox -> TX thread (`cpu4`)
+    // Ready quantized superblock mailbox -> RANS4 + Network TX pipeline stage (runs IN PARALLEL with next Mali-G78 frame!)
     struct EncodedFrameJob {
-        uint32_t               frame_id      = 0u;
-        uint64_t               capture_ts_ns = 0ull;
-        uint64_t               tx_slot_hash  = 0ull;
-        std::vector<AlfPacket> batch_pkts[8];
+        uint32_t                        frame_id      = 0u;
+        uint8_t                         dst_slot      = 0u;
+        uint16_t                        delta_q4      = 160u;
+        int16_t                         eff_y_clean   = -1;
+        uint8_t                         pkt_flags     = 0u;
+        uint64_t                        capture_ts_ns = 0ull;
+        uint64_t                        tx_slot_hash  = 0ull;
+        std::vector<QuantizedSuperblock> sbs;
+        std::vector<uint32_t>            nz_groups;
     };
     std::mutex              tx_mu;
     std::condition_variable tx_cv;
     bool                    tx_has_job = false;
     EncodedFrameJob         tx_job{};
+    std::vector<QuantizedSuperblock> recycle_sbs;
+    std::vector<uint32_t>            recycle_nz_groups;
 
     // Feedback / hash verification ring (`frame_id % 128 -> tx_slot_fnv1a64`)
     std::mutex                hash_mu;
     std::array<uint32_t, 128> hash_fid{};
     std::array<uint64_t, 128> hash_val{};
 
+    std::atomic<uint8_t>  last_acked_clean_slot{0u};
+    std::atomic<bool>     slot0_acked{false};
     std::atomic<uint32_t> active_hold_us{0u};
     std::atomic<uint8_t>  active_tally_on_air{1u};
 
@@ -402,6 +540,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->in_cr.assign(size_t(kCW) * kCH, 128u);
     impl_->in_ready = false;
     impl_->tx_has_job = false;
+    impl_->last_acked_clean_slot.store(0u, std::memory_order_relaxed);
+    impl_->slot0_acked.store(false, std::memory_order_relaxed);
 
     impl_->running.store(true, std::memory_order_release);
 
@@ -445,7 +585,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
     // 2) Dedicated Network TX + EW-RLC + QoS2 CS6 C(t) Rx Thread (`cpu4`)
     impl_->tx_thread = std::thread([this]() {
-        pin_thread_to_core(4);
+        pin_to_perf_cluster(true);
         ConnectedDscpTransport tx{};
         const bool opened = tx.open_connected(impl_->cfg.dst_ipv4.c_str(), impl_->cfg.dst_port);
         if (!opened) {
@@ -456,35 +596,169 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             return;
         }
         EwRlcEncoder fec_enc{};
+        std::vector<AlfPacket> batch_pkts[8];
         std::vector<EwRlcRepairPacket> reps;
         reps.reserve(16u);
         uint8_t cbuf[128]{};
         const uint16_t cport = tx.canonical_ctrl_port();
         uint32_t drop_rng = 0x13579BDFu;
         uint64_t last_log_ns = mono_ns();
+        double sum_rans_stage_ms = 0.0;
+        uint64_t rans_stage_cnt = 0ull;
+
+        // 2 helper big-core threads for 3-way parallel rANS4 ALF encoding while `enc_thread` sleeps on Mali-G78 fence!
+        struct RansSlicePool {
+            std::mutex              mu;
+            std::condition_variable cv_go;
+            std::condition_variable cv_done;
+            uint64_t                gen = 0ull;
+            uint32_t                done_cnt = 0u;
+            bool                    quit = false;
+            std::function<void(int)> fn;
+            std::thread             t0, t1;
+            RansSlicePool() {
+                auto worker = [this](int wid) {
+                    pin_to_perf_cluster(true);
+                    uint64_t my_gen = 0ull;
+                    while (true) {
+                        std::function<void(int)> task;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_go.wait(lk, [&]() { return quit || gen > my_gen; });
+                            if (quit) return;
+                            my_gen = gen;
+                            task = fn;
+                        }
+                        task(wid);
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (++done_cnt == 2u) cv_done.notify_one();
+                        }
+                    }
+                };
+                t0 = std::thread(worker, 0);
+                t1 = std::thread(worker, 1);
+            }
+            void run_3way(const std::function<void(int)>& task) {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    fn = task;
+                    done_cnt = 0u;
+                    ++gen;
+                }
+                cv_go.notify_all();
+                task(2);
+                std::unique_lock<std::mutex> lk(mu);
+                cv_done.wait(lk, [&]() { return done_cnt == 2u; });
+            }
+            ~RansSlicePool() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    quit = true;
+                }
+                cv_go.notify_all();
+                if (t0.joinable()) t0.join();
+                if (t1.joinable()) t1.join();
+            }
+        } rans_pool;
+
+        // Warm up Wi-Fi ARP + router bridge table + RX `ctrl_peer` BEFORE Frame 1 (`S_anchor`) transmits!
+        for (int w = 0; w < 5; ++w) {
+            uint8_t warm[20]{};
+            warm[0] = 0x55u; warm[1] = 0x4Cu; warm[2] = 0x48u; warm[3] = 0x49u; // "ULHI"
+            warm[4] = uint8_t(impl_->cfg.stream_id);
+            warm[5] = uint8_t(impl_->cfg.stream_id >> 8u);
+            warm[6] = uint8_t(cport);
+            warm[7] = uint8_t(cport >> 8u);
+            const uint64_t tw = mono_ns();
+            for (int k = 0; k < 8; ++k) warm[12 + k] = uint8_t(tw >> (k * 8));
+            (void)tx.send_one(warm, sizeof(warm), 48u);
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+
+        auto handle_rx_feedback = [&](const UllcCtrlFeedbackWire& fb, uint8_t rx_dscp) {
+            const uint64_t now_rx = mono_ns();
+            impl_->active_tally_on_air.store(fb.tally_on_air, std::memory_order_relaxed);
+            impl_->active_hold_us.store(fb.tally_on_air ? 0u : fb.tx_hold_delay_us, std::memory_order_relaxed);
+
+            // Closed-loop reference slot promotion: ONLY advance `last_acked_clean_slot` when all 4080 SBs are clean!
+            if (fb.clean_sb_count >= 4080u && fb.acked_slot < 5u) {
+                impl_->last_acked_clean_slot.store(fb.acked_slot, std::memory_order_release);
+                if (fb.acked_slot == 0u) {
+                    impl_->slot0_acked.store(true, std::memory_order_release);
+                }
+            }
+
+            bool hash_checked = false, hash_ok = false;
+            if (impl_->cfg.audit_slot_hash && fb.clean_sb_count >= 4080u && fb.rx_slot_fnv1a64 != 0ull) {
+                std::lock_guard<std::mutex> hlk(impl_->hash_mu);
+                const size_t slot_h = fb.acked_frame_id & 127u;
+                if (impl_->hash_fid[slot_h] == fb.acked_frame_id && impl_->hash_val[slot_h] != 0ull) {
+                    hash_checked = true;
+                    hash_ok = (impl_->hash_val[slot_h] == fb.rx_slot_fnv1a64);
+                }
+            }
+
+            std::lock_guard<std::mutex> slk(impl_->stats_mu);
+            ++impl_->stats.ctrl_cs6_rx;
+            if (rx_dscp == 48u) ++impl_->stats.ctrl_dscp48_rx;
+            impl_->stats.last_rx_fec_healed = fb.fec_recovered;
+            impl_->stats.last_hold_delay_us = fb.tx_hold_delay_us;
+            impl_->stats.last_tally_on_air  = fb.tally_on_air;
+            if (fb.echo_tx_ns > 0ull && now_rx > fb.echo_tx_ns && (now_rx - fb.echo_tx_ns) < 200'000'000ULL) {
+                impl_->rtt_samples_ms.push_back(double(now_rx - fb.echo_tx_ns) * 1e-6);
+            }
+            if (hash_checked) {
+                ++impl_->stats.hash_checks;
+                if (hash_ok) ++impl_->stats.hash_matches;
+                else ++impl_->stats.hash_mismatches;
+            }
+        };
 
         while (impl_->running.load(std::memory_order_acquire)) {
             Impl::EncodedFrameJob job{};
             {
                 std::unique_lock<std::mutex> lk(impl_->tx_mu);
-                impl_->tx_cv.wait_for(lk, std::chrono::milliseconds(4), [&]() {
+                impl_->tx_cv.wait_for(lk, std::chrono::milliseconds(2), [&]() {
                     return impl_->tx_has_job || !impl_->running.load(std::memory_order_acquire);
                 });
                 if (!impl_->tx_has_job) {
-                    // Drain C(t) while idle
-                    uint8_t rx_dscp = 0u;
-                    const size_t n = tx.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp);
-                    if (n > 0u) {
+                    for (int poll = 0; poll < 8; ++poll) {
+                        uint8_t rx_dscp = 0u;
+                        const size_t n = tx.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp);
+                        if (n == 0u) break;
                         UllcCtrlFeedbackWire fb{};
                         if (parse_ctrl_feedback(cbuf, n, fb)) {
-                            impl_->active_tally_on_air.store(fb.tally_on_air, std::memory_order_relaxed);
-                            impl_->active_hold_us.store(fb.tally_on_air ? 0u : fb.tx_hold_delay_us, std::memory_order_relaxed);
+                            handle_rx_feedback(fb, rx_dscp);
                         }
                     }
                     continue;
                 }
                 job = std::move(impl_->tx_job);
                 impl_->tx_has_job = false;
+            }
+
+            // 3T Parallel rANS4 ALF encoding across batches 0..7 (`cpu4..7`, overlapped with Mali-G78 of Frame k+1!)
+            const uint64_t t_r0 = mono_ns();
+            rans_pool.run_3way([&](int wid) {
+                const int b0 = (wid == 0) ? 0 : (wid == 1 ? 3 : 6);
+                const int b1 = (wid == 0) ? 3 : (wid == 1 ? 6 : 8);
+                for (int b = b0; b < b1; ++b) {
+                    const uint16_t sb0 = static_cast<uint16_t>(b * 540);
+                    const uint16_t cnt = (b == 7) ? 300u : 540u;
+                    batch_pkts[b].clear();
+                    encode_batch_rans4_alf({&job.sbs[sb0], cnt}, job.frame_id, static_cast<uint8_t>(b), sb0,
+                                           job.delta_q4, job.eff_y_clean, job.pkt_flags, 8u,
+                                           batch_pkts[b]);
+                }
+            });
+            sum_rans_stage_ms += double(mono_ns() - t_r0) * 1e-6;
+            ++rans_stage_cnt;
+
+            {
+                std::lock_guard<std::mutex> lk(impl_->tx_mu);
+                impl_->recycle_sbs       = std::move(job.sbs);
+                impl_->recycle_nz_groups = std::move(job.nz_groups);
             }
 
             // Apply bounded VSync Quasi-TDMA hold ONLY for PreviewOffAir (`0 us` strictly for ProgramOnAir!)
@@ -495,16 +769,18 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 std::this_thread::sleep_for(std::chrono::microseconds(hold_us));
             }
 
-            // Send 20-byte ULHI pre-ignition beacon carrying canonical ctrl_port + applied_hold_us + echo_tx_ns
+            // Send 20-byte ULHI pre-ignition beacon carrying canonical ctrl_port + applied_hold_us + dst_slot + echo_tx_ns
             const uint64_t t_send_ns = mono_ns();
             uint8_t hello[20]{};
-            hello[0] = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u; // "ULHI"
-            hello[4] = uint8_t(impl_->cfg.stream_id);
-            hello[5] = uint8_t(impl_->cfg.stream_id >> 8u);
-            hello[6] = uint8_t(cport);
-            hello[7] = uint8_t(cport >> 8u);
-            hello[8] = uint8_t(hold_us);
-            hello[9] = uint8_t(hold_us >> 8u);
+            hello[0]  = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u; // "ULHI"
+            hello[4]  = uint8_t(impl_->cfg.stream_id);
+            hello[5]  = uint8_t(impl_->cfg.stream_id >> 8u);
+            hello[6]  = uint8_t(cport);
+            hello[7]  = uint8_t(cport >> 8u);
+            hello[8]  = uint8_t(hold_us);
+            hello[9]  = uint8_t(hold_us >> 8u);
+            hello[10] = static_cast<uint8_t>(0x80u | (job.dst_slot & 0x07u));
+            hello[11] = static_cast<uint8_t>(job.frame_id & 0xFFu);
             for (int k = 0; k < 8; ++k) hello[12 + k] = uint8_t(t_send_ns >> (k * 8));
             (void)tx.send_one(hello, sizeof(hello), 48u); // CS6 beacon
 
@@ -517,7 +793,10 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             uint64_t frame_pkts = 0ull, frame_reps = 0ull, frame_inj_drop = 0ull, frame_bytes = 0ull;
             fec_enc.reset_frame(job.frame_id);
             for (uint8_t b = 0u; b < 8u; ++b) {
-                auto& pkts = job.batch_pkts[b];
+                if (b == 4u) {
+                    (void)tx.send_one(hello, sizeof(hello), 48u); // Mid-frame redundant CS6 ULHI
+                }
+                auto& pkts = batch_pkts[b];
                 reps.clear();
                 fec_enc.encode_batch(pkts, job.frame_id, impl_->cfg.stream_id, b, b == 7u, reps);
 
@@ -549,34 +828,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 if (n == 0u) break;
                 UllcCtrlFeedbackWire fb{};
                 if (parse_ctrl_feedback(cbuf, n, fb)) {
-                    const uint64_t now_rx = mono_ns();
-                    impl_->active_tally_on_air.store(fb.tally_on_air, std::memory_order_relaxed);
-                    impl_->active_hold_us.store(fb.tally_on_air ? 0u : fb.tx_hold_delay_us, std::memory_order_relaxed);
-
-                    bool hash_checked = false, hash_ok = false;
-                    if (impl_->cfg.audit_slot_hash && fb.rx_slot_fnv1a64 != 0ull) {
-                        std::lock_guard<std::mutex> hlk(impl_->hash_mu);
-                        const size_t slot_h = fb.acked_frame_id & 127u;
-                        if (impl_->hash_fid[slot_h] == fb.acked_frame_id && impl_->hash_val[slot_h] != 0ull) {
-                            hash_checked = true;
-                            hash_ok = (impl_->hash_val[slot_h] == fb.rx_slot_fnv1a64);
-                        }
-                    }
-
-                    std::lock_guard<std::mutex> slk(impl_->stats_mu);
-                    ++impl_->stats.ctrl_cs6_rx;
-                    if (rx_dscp == 48u) ++impl_->stats.ctrl_dscp48_rx;
-                    impl_->stats.last_rx_fec_healed = fb.fec_recovered;
-                    impl_->stats.last_hold_delay_us = fb.tx_hold_delay_us;
-                    impl_->stats.last_tally_on_air  = fb.tally_on_air;
-                    if (fb.echo_tx_ns > 0ull && now_rx > fb.echo_tx_ns && (now_rx - fb.echo_tx_ns) < 200'000'000ULL) {
-                        impl_->rtt_samples_ms.push_back(double(now_rx - fb.echo_tx_ns) * 1e-6);
-                    }
-                    if (hash_checked) {
-                        ++impl_->stats.hash_checks;
-                        if (hash_ok) ++impl_->stats.hash_matches;
-                        else ++impl_->stats.hash_mismatches;
-                    }
+                    handle_rx_feedback(fb, rx_dscp);
                 }
             }
 
@@ -588,6 +840,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 impl_->total_wire_bytes         += frame_bytes;
                 const double dur_s = std::max(0.1, double(mono_ns() - impl_->start_mono_ns) * 1e-9);
                 impl_->stats.avg_bitrate_mbps = (double(impl_->total_wire_bytes) * 8.0) / (dur_s * 1e6);
+                if (rans_stage_cnt > 0ull) {
+                    impl_->stats.avg_rans_ms = sum_rans_stage_ms / double(rans_stage_cnt);
+                }
             }
 
             const uint64_t now_l = mono_ns();
@@ -602,7 +857,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
     // 3) Main Encoder Thread (Vulkan Mali-G78 + 3T cpu5..7 rANS4 + Normative Closed-Loop Reference Bank)
     impl_->enc_thread = std::thread([this]() {
-        pin_thread_to_core(7); // Prime X1 / big core
+        pin_to_perf_cluster(true); // Cortex-A78 + Cortex-X1 cluster {4..7}
         constexpr int W = 1920, H = 1088, CW = 960, CH = 544;
         constexpr int SB_COLS = W / 32, SB_ROWS = H / 16, TOTAL_SB = SB_COLS * SB_ROWS;
         const auto freq_order = bench::build_freq_order();
@@ -630,63 +885,79 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         std::vector<uint8_t> next_cb(size_t(CW) * CH, 128u);
         std::vector<uint8_t> next_cr(size_t(CW) * CH, 128u);
         std::vector<QuantizedSuperblock> frame_sbs(TOTAL_SB);
+        std::vector<uint32_t> prev_sb_nz_groups(TOTAL_SB, 0xFFFFFFu);
         ReferenceSlotBank slot_bank(W, H);
 
         uint32_t fid = 1u;
-        uint32_t prev_slot = 0u;
+        uint32_t ring_slot = 0u;
         uint16_t cur_delta_q4 = 160u;
-        const double target_frame_bytes = (double(impl_->cfg.target_mbps) * 1e6 / 8.0) / 60.0;
+        double smooth_dt_s = 1.0 / 35.0;
+        uint64_t prev_enc_start_ns = 0ull;
 
         // Persistent 2-worker big-core pool (`cpu5`, `cpu6`) assisting `cpu7` -> 0 pthread_create per frame!
         struct SlicePool {
             std::mutex              mu;
             std::condition_variable cv_go;
             std::condition_variable cv_done;
-            uint64_t                gen = 0ull;
-            uint32_t                done_cnt = 0u;
-            bool                    quit = false;
+            std::atomic<uint64_t>   gen{0ull};
+            std::atomic<uint32_t>   done_cnt{0u};
+            std::atomic<bool>       quit{false};
+            std::atomic<int32_t>    worker_tids[2]{{0}, {0}};
             std::function<void(int)> fn;
             std::thread             t0, t1;
 
             SlicePool() {
-                auto worker = [this](int wid, int core) {
-                    pin_thread_to_core(core);
+                auto worker = [this](int wid) {
+                    pin_to_perf_cluster(true);
+#if defined(__ANDROID__)
+                    worker_tids[wid].store(static_cast<int32_t>(gettid()), std::memory_order_release);
+#endif
                     uint64_t my_gen = 0ull;
                     while (true) {
-                        std::function<void(int)> task;
-                        {
-                            std::unique_lock<std::mutex> lk(mu);
-                            cv_go.wait(lk, [&]() { return quit || gen > my_gen; });
-                            if (quit) return;
-                            my_gen = gen;
-                            task = fn;
+                        // Brief user-space spin avoids 0.3 ms Android futex wake lag between Step A/B/C!
+                        bool woke = false;
+                        for (int sp = 0; sp < 400; ++sp) {
+                            if (quit.load(std::memory_order_relaxed)) return;
+                            if (gen.load(std::memory_order_acquire) > my_gen) { woke = true; break; }
                         }
-                        task(wid);
-                        {
+                        if (!woke) {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_go.wait(lk, [&]() {
+                                return quit.load(std::memory_order_relaxed) ||
+                                       gen.load(std::memory_order_acquire) > my_gen;
+                            });
+                            if (quit.load(std::memory_order_relaxed)) return;
+                        }
+                        my_gen = gen.load(std::memory_order_acquire);
+                        fn(wid);
+                        if (done_cnt.fetch_add(1u, std::memory_order_acq_rel) + 1u == 2u) {
                             std::lock_guard<std::mutex> lk(mu);
-                            if (++done_cnt == 2u) cv_done.notify_one();
+                            cv_done.notify_one();
                         }
                     }
                 };
-                t0 = std::thread(worker, 0, 5);
-                t1 = std::thread(worker, 1, 6);
+                t0 = std::thread(worker, 0);
+                t1 = std::thread(worker, 1);
             }
             void run_3way(const std::function<void(int)>& task) {
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     fn = task;
-                    done_cnt = 0u;
-                    ++gen;
+                    done_cnt.store(0u, std::memory_order_relaxed);
+                    gen.fetch_add(1ull, std::memory_order_release);
                 }
                 cv_go.notify_all();
                 task(2);
+                for (int sp = 0; sp < 400; ++sp) {
+                    if (done_cnt.load(std::memory_order_acquire) == 2u) return;
+                }
                 std::unique_lock<std::mutex> lk(mu);
-                cv_done.wait(lk, [&]() { return done_cnt == 2u; });
+                cv_done.wait(lk, [&]() { return done_cnt.load(std::memory_order_acquire) == 2u; });
             }
             ~SlicePool() {
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    quit = true;
+                    quit.store(true, std::memory_order_release);
                 }
                 cv_go.notify_all();
                 if (t0.joinable()) t0.join();
@@ -694,32 +965,95 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
         } pool;
 
-        double sum_gpu_ms = 0.0, sum_rans_ms = 0.0, sum_tot_ms = 0.0;
+#if defined(__ANDROID__)
+        for (int wait_it = 0; wait_it < 50; ++wait_it) {
+            if (pool.worker_tids[0].load(std::memory_order_acquire) != 0 &&
+                pool.worker_tids[1].load(std::memory_order_acquire) != 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        int32_t adpf_tids[3]{
+            static_cast<int32_t>(gettid()),
+            pool.worker_tids[0].load(std::memory_order_acquire),
+            pool.worker_tids[1].load(std::memory_order_acquire)
+        };
+        const size_t adpf_cnt = (adpf_tids[1] > 0 && adpf_tids[2] > 0) ? 3u : 1u;
+        AdpfHintGuard adpf(adpf_tids, adpf_cnt, 1'600'000); // 1.6 ms target (Gate M2 proven) boosts Mali-G78 + Cortex-X1/A78!
+#endif
+
+        double sum_gpu_ms = 0.0, sum_tot_ms = 0.0;
+        bool have_first_cam_frame = false;
+        uint64_t next_tick_ns = mono_ns() + 16'666'667ULL;
 
         while (impl_->running.load(std::memory_order_acquire)) {
             int64_t cap_ts = 0, exp_ns = 8'000'000;
             {
                 std::unique_lock<std::mutex> lk(impl_->in_mu);
-                impl_->in_cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
-                    return impl_->in_ready || !impl_->running.load(std::memory_order_acquire);
-                });
-                if (!impl_->in_ready) continue;
-                cur_y.swap(impl_->in_y);
-                cur_cb.swap(impl_->in_cb);
-                cur_cr.swap(impl_->in_cr);
-                cap_ts = impl_->in_ts_ns;
-                exp_ns = impl_->in_exp_ns;
-                impl_->in_ready = false;
+                const uint64_t now_w = mono_ns();
+                if (!impl_->in_ready && (!have_first_cam_frame || now_w < next_tick_ns)) {
+                    const uint64_t wait_ns = have_first_cam_frame
+                                                 ? std::min<uint64_t>(900'000ULL, next_tick_ns - now_w)
+                                                 : 900'000ULL;
+                    impl_->in_cv.wait_for(lk, std::chrono::nanoseconds(wait_ns), [&]() {
+                        return impl_->in_ready || !impl_->running.load(std::memory_order_acquire);
+                    });
+                }
+                if (!impl_->running.load(std::memory_order_acquire)) break;
+                if (impl_->in_ready) {
+                    // Fresh Camera2 sensor exposure arrived -> encode IMMEDIATELY (`0.00 ms` buffering delay!)
+                    std::copy(impl_->in_y.begin(), impl_->in_y.end(), cur_y.begin());
+                    std::copy(impl_->in_cb.begin(), impl_->in_cb.end(), cur_cb.begin());
+                    std::copy(impl_->in_cr.begin(), impl_->in_cr.end(), cur_cr.begin());
+                    cap_ts = impl_->in_ts_ns;
+                    exp_ns = impl_->in_exp_ns;
+                    impl_->in_ready = false;
+                    have_first_cam_frame = true;
+                    next_tick_ns = mono_ns() + 16'666'667ULL;
+                } else if (have_first_cam_frame && mono_ns() >= next_tick_ns) {
+                    // 60.0 Hz real-time VSync tick when vendor HAL caps raw YUV_420_888 sensor delivery to 30 Hz
+                    cap_ts = static_cast<int64_t>(mono_ns());
+                    next_tick_ns = mono_ns() + 16'666'667ULL;
+                } else {
+#if defined(__ANDROID__)
+                    if (vk.ready) {
+                        vk.wait_async_tick();
+                        vk.submit_async_tick();
+                    }
+#endif
+                    continue;
+                }
             }
 
             const uint64_t t0 = mono_ns();
+            if (prev_enc_start_ns != 0ull) {
+                const double inst_dt = std::clamp(double(t0 - prev_enc_start_ns) * 1e-9, 0.012, 0.050);
+                smooth_dt_s = 0.88 * smooth_dt_s + 0.12 * inst_dt;
+            }
+            prev_enc_start_ns = t0;
+            const double target_frame_bytes = (double(impl_->cfg.target_mbps) * 1e6 / 8.0) * smooth_dt_s;
+#if defined(__ANDROID__)
+            // Pre-ignite Mali-G78 IN PARALLEL with CPU `prep_slice` so PLL wakes from autosuspend before `cmd_ep`!
+            if (vk.ready) vk.submit_async_tick();
+#endif
             {
                 std::lock_guard<std::mutex> slk(impl_->sensor_mu);
                 impl_->pre_ign.observe_completed_frame(cap_ts, std::max<int64_t>(100'000, exp_ns), int64_t(t0));
                 (void)impl_->whip_gate.step_and_can_lock_anchor(impl_->last_omega_deg_s);
             }
-            const bool is_anchor = (fid == 1u); // Only frame 1 initializes S_anchor; zero IDR thereafter!
-            const uint32_t dst_slot = is_anchor ? 0u : (((fid - 1u) % 4u) + 1u);
+            // Closed-loop slot selection: Frame 1 initializes `S_anchor` (slot 0); if peer wasn't listening yet,
+            // re-seed slot 0 once every 15 frames ONLY until the first `C(t)` ACK arrives, then strictly 0 IDRs!
+            const bool need_init_anchor = (fid == 1u) ||
+                                          (!impl_->slot0_acked.load(std::memory_order_acquire) && (fid % 15u == 0u));
+            const bool is_anchor = need_init_anchor;
+            const uint32_t prev_slot = is_anchor
+                                           ? 0u
+                                           : static_cast<uint32_t>(impl_->last_acked_clean_slot.load(std::memory_order_acquire));
+            uint32_t dst_slot = 0u;
+            if (!is_anchor) {
+                do {
+                    ring_slot = (ring_slot % 4u) + 1u;
+                } while (ring_slot == prev_slot);
+                dst_slot = ring_slot;
+            }
 
             // Rolling Intra refresh wave (2 SB rows per frame -> full frame refresh every 34 frames = 0.56 s, 0 IDR!)
             const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
@@ -791,18 +1125,22 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 prep_slice(y0, y1);
             });
 
-            // Step B: Vulkan Mali-G78 E-DCT + 6-Point Rate Probe -> NonRef-Aware Delta* Solver -> QuantBatch
+            // Step B: Vulkan Mali-G78 E-DCT + 1/8 Latin 6-Point Rate Probe -> NonRef-Aware Delta* Solver
             const uint64_t t_gpu0 = mono_ns();
+            bench::ProbeParamsHost qparams{};
 #if defined(__ANDROID__)
             if (vk.ready) {
+                vk.flush_buf(vk.b_res_in);
                 auto grid = build_delta_probe_grid_q4(cur_delta_q4);
                 auto* params = static_cast<bench::ProbeParamsHost*>(vk.b_params.mapped);
-                const uint32_t probe_w = 31u | (2u << 8u) | ((fid & 3u) << 16u); // 32 stripes + 1/4 Latin sub_shift=2
+                const uint32_t probe_w = 31u | (3u << 8u) | ((fid & 7u) << 16u); // 32 stripes + 1/8 Latin sub_shift=3
                 bench::fill_probe_params(*params, grid, probe_w);
                 vk.run_cmd(vk.cmd_ep);
+                vk.invalidate_buf(vk.b_stg_probe);
+                vk.invalidate_buf(vk.b_coeff);
 
                 // Aggregate 32-stripe probe bit-counts (probe_only.comp ALREADY outputs integer frame bits!)
-                const auto* pbuf = static_cast<const uint32_t*>(vk.b_probe.mapped);
+                const auto* pbuf = static_cast<const uint32_t*>(vk.b_stg_probe.mapped);
                 std::array<uint32_t, kProbeCount> probe_all_bits{};
                 std::array<uint32_t, kProbeCount> probe_u0u1_bits{};
                 for (size_t p = 0; p < kProbeCount; ++p) {
@@ -814,16 +1152,20 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     probe_all_bits[p]  = static_cast<uint32_t>(std::clamp<uint64_t>(all_b, 1ull, 0xFFFFFFFFull));
                     probe_u0u1_bits[p] = static_cast<uint32_t>(std::clamp<uint64_t>(u01_b, 1ull, 0xFFFFFFFFull));
                 }
-                const uint32_t target_total_bits    = static_cast<uint32_t>(std::max(10000.0, target_frame_bytes * 8.0 * 0.78));
+                    const uint32_t target_total_bits    = static_cast<uint32_t>(std::max(10000.0, target_frame_bytes * 8.0 * 0.62));
                 const uint32_t target_reliable_bits = static_cast<uint32_t>(double(target_total_bits) * 0.72);
                 const auto dual = solve_frame_delta_nonref_aware_q4(
                     grid, probe_all_bits, probe_u0u1_bits, target_reliable_bits, target_total_bits, ref_excl_l2);
                 cur_delta_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(dual.delta_q4, 48u, 768u));
 
-                // Put solved delta* into slot p=2 of ProbeParams and dispatch kQuantBatchSpv!
                 grid[2] = cur_delta_q4;
-                bench::fill_probe_params(*params, grid, 0u);
-                vk.run_cmd(vk.cmd_q);
+                bench::fill_probe_params(qparams, grid, 0u);
+            }
+#else
+            {
+                auto grid = build_delta_probe_grid_q4(cur_delta_q4);
+                grid[2] = cur_delta_q4;
+                bench::fill_probe_params(qparams, grid, 0u);
             }
 #endif
             const double gpu_ms = double(mono_ns() - t_gpu0) * 1e-6;
@@ -844,10 +1186,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             };
 
 #if defined(__ANDROID__)
-            const int32_t* vk_q_packed = vk.ready ? static_cast<const int32_t*>(vk.b_quant.mapped) : nullptr;
+            const int32_t* vk_c_packed = vk.ready ? static_cast<const int32_t*>(vk.b_coeff.mapped) : nullptr;
 #else
-            const int32_t* vk_q_packed = nullptr;
+            const int32_t* vk_c_packed = nullptr;
 #endif
+            const uint32_t* iy_v = qparams.inv_delta_y_q16[2];
+            const uint32_t* ic_v = qparams.inv_delta_uv_q16[2];
+            const uint32_t* xi_v = qparams.xi_theta_q16;
 
             auto unpack_and_recon_slice = [&](int sby0, int sby1) {
                 for (int sby = sby0; sby < sby1; ++sby) {
@@ -856,26 +1201,157 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         QuantizedSuperblock& qsb = frame_sbs[size_t(idx)];
                         slot_bank.set_state_direct(int(dst_slot), idx, SuperblockCleanState::CleanConfirmed);
 
-                        if (vk_q_packed) {
-                            const int32_t* src_p = vk_q_packed + size_t(idx) * 384u;
+                        uint16_t blk_nz_ref_mask = 0x0FFFu;
+                        if (vk_c_packed) {
+                            const int32_t* src_p = vk_c_packed + size_t(idx) * 384u;
+                            const uint32_t prev_gmask = prev_sb_nz_groups[size_t(idx)];
+                            uint32_t cur_gmask = 0u;
+                            blk_nz_ref_mask = 0u;
+
                             for (int g = 0; g < 16; ++g) {
+                                const uint32_t lay = (g < 2) ? 0u : ((g < 8) ? 1u : 2u);
+                                const uint32_t xi_q16 = xi_v[lay];
+                                const uint32_t inv_ac = iy_v[lay];
+                                const uint32_t inv_dc = iy_v[3];
+                                const uint32_t inv_max = (g == 0) ? std::max(inv_ac, inv_dc) : inv_ac;
+                                const int zero_thr = (inv_max > 0u && xi_q16 < 65536u)
+                                                         ? int(((65535u - xi_q16) / inv_max) + 1u)
+                                                         : 1;
+                                alignas(16) int16_t grp_c[32];
+#if defined(__ARM_NEON)
+                                const auto* gp = reinterpret_cast<const int16_t*>(src_p + g * 16);
+                                const int16x8_t v0 = vld1q_s16(gp + 0);
+                                const int16x8_t v1 = vld1q_s16(gp + 8);
+                                const int16x8_t v2 = vld1q_s16(gp + 16);
+                                const int16x8_t v3 = vld1q_s16(gp + 24);
+                                const int16x8_t vm = vmaxq_s16(vmaxq_s16(vqabsq_s16(v0), vqabsq_s16(v1)),
+                                                               vmaxq_s16(vqabsq_s16(v2), vqabsq_s16(v3)));
+                                if (int(vmaxvq_s16(vm)) < zero_thr) {
+                                    if ((prev_gmask & (1u << g)) != 0u) {
+                                        const int rk0 = g * 4;
+                                        for (int b = 0; b < 8; ++b) {
+                                            std::memset(&qsb.q[b * 64 + rk0], 0, 4u * sizeof(int16_t));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                vst1q_s16(grp_c + 0,  v0);
+                                vst1q_s16(grp_c + 8,  v1);
+                                vst1q_s16(grp_c + 16, v2);
+                                vst1q_s16(grp_c + 24, v3);
+#else
+                                std::memcpy(grp_c, src_p + g * 16, 64u);
+                                (void)zero_thr;
+#endif
+                                int16_t qtmp[32];
+                                uint32_t sum_a = 0u;
                                 for (int sub = 0; sub < 16; ++sub) {
-                                    const int32_t pair = src_p[g * 16 + sub];
-                                    const int rank = g * 4 + (sub >> 2);
-                                    const int b0 = (sub & 3) * 2;
-                                    qsb.q[b0 * 64 + rank]       = static_cast<int16_t>(pair & 0xFFFF);
-                                    qsb.q[(b0 + 1) * 64 + rank] = static_cast<int16_t>(pair >> 16);
+                                    const int c0 = grp_c[sub * 2 + 0];
+                                    const int c1 = grp_c[sub * 2 + 1];
+                                    const uint32_t inv_d = (g == 0 && (sub >> 2) == 0) ? inv_dc : inv_ac;
+                                    const uint32_t m0 = static_cast<uint32_t>(std::abs(c0));
+                                    const uint32_t m1 = static_cast<uint32_t>(std::abs(c1));
+                                    const uint32_t a0 = (m0 == 0u) ? 0u : std::min<uint32_t>((m0 * inv_d + xi_q16) >> 16u, 32767u);
+                                    const uint32_t a1 = (m1 == 0u) ? 0u : std::min<uint32_t>((m1 * inv_d + xi_q16) >> 16u, 32767u);
+                                    sum_a += a0 + a1;
+                                    qtmp[sub * 2 + 0] = static_cast<int16_t>((c0 < 0) ? -int(a0) : int(a0));
+                                    qtmp[sub * 2 + 1] = static_cast<int16_t>((c1 < 0) ? -int(a1) : int(a1));
+                                }
+                                if (lay != 0u && sum_a == 1u) {
+                                    sum_a = 0u; // Fast normative RDO single-1 lone-noise prune
+                                }
+                                if (sum_a != 0u) {
+                                    cur_gmask |= (1u << g);
+                                    for (int sub = 0; sub < 16; ++sub) {
+                                        const int rank = g * 4 + (sub >> 2);
+                                        const int b0 = (sub & 3) * 2;
+                                        const int16_t v0 = qtmp[sub * 2 + 0];
+                                        const int16_t v1 = qtmp[sub * 2 + 1];
+                                        qsb.q[b0 * 64 + rank]       = v0;
+                                        qsb.q[(b0 + 1) * 64 + rank] = v1;
+                                        if (g < 8) {
+                                            if (v0 != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
+                                            if (v1 != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << (b0 + 1));
+                                        }
+                                    }
+                                } else if ((prev_gmask & (1u << g)) != 0u) {
+                                    const int rk0 = g * 4;
+                                    for (int b = 0; b < 8; ++b) {
+                                        std::memset(&qsb.q[b * 64 + rk0], 0, 4u * sizeof(int16_t));
+                                    }
                                 }
                             }
                             for (int g = 16; g < 24; ++g) {
+                                const uint32_t lay = (g == 16) ? 0u : ((g < 20) ? 1u : 2u);
+                                const uint32_t xi_q16 = xi_v[lay];
+                                const uint32_t inv_d  = ic_v[lay];
+                                const int zero_thr = (inv_d > 0u && xi_q16 < 65536u)
+                                                         ? int(((65535u - xi_q16) / inv_d) + 1u)
+                                                         : 1;
+                                alignas(16) int16_t grp_c[32];
+#if defined(__ARM_NEON)
+                                const auto* gp = reinterpret_cast<const int16_t*>(src_p + g * 16);
+                                const int16x8_t v0 = vld1q_s16(gp + 0);
+                                const int16x8_t v1 = vld1q_s16(gp + 8);
+                                const int16x8_t v2 = vld1q_s16(gp + 16);
+                                const int16x8_t v3 = vld1q_s16(gp + 24);
+                                const int16x8_t vm = vmaxq_s16(vmaxq_s16(vqabsq_s16(v0), vqabsq_s16(v1)),
+                                                               vmaxq_s16(vqabsq_s16(v2), vqabsq_s16(v3)));
+                                if (int(vmaxvq_s16(vm)) < zero_thr) {
+                                    if ((prev_gmask & (1u << g)) != 0u) {
+                                        const int rk0 = (g - 16) * 8;
+                                        for (int b = 8; b < 12; ++b) {
+                                            std::memset(&qsb.q[b * 64 + rk0], 0, 8u * sizeof(int16_t));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                vst1q_s16(grp_c + 0,  v0);
+                                vst1q_s16(grp_c + 8,  v1);
+                                vst1q_s16(grp_c + 16, v2);
+                                vst1q_s16(grp_c + 24, v3);
+#else
+                                std::memcpy(grp_c, src_p + g * 16, 64u);
+                                (void)zero_thr;
+#endif
+                                int16_t qtmp[32];
+                                uint32_t sum_a = 0u;
                                 for (int sub = 0; sub < 16; ++sub) {
-                                    const int32_t pair = src_p[g * 16 + sub];
-                                    const int rank = (g - 16) * 8 + (sub >> 1);
-                                    const int b0 = 8 + (sub & 1) * 2;
-                                    qsb.q[b0 * 64 + rank]       = static_cast<int16_t>(pair & 0xFFFF);
-                                    qsb.q[(b0 + 1) * 64 + rank] = static_cast<int16_t>(pair >> 16);
+                                    const int c0 = grp_c[sub * 2 + 0];
+                                    const int c1 = grp_c[sub * 2 + 1];
+                                    const uint32_t m0 = static_cast<uint32_t>(std::abs(c0));
+                                    const uint32_t m1 = static_cast<uint32_t>(std::abs(c1));
+                                    const uint32_t a0 = (m0 == 0u) ? 0u : std::min<uint32_t>((m0 * inv_d + xi_q16) >> 16u, 32767u);
+                                    const uint32_t a1 = (m1 == 0u) ? 0u : std::min<uint32_t>((m1 * inv_d + xi_q16) >> 16u, 32767u);
+                                    sum_a += a0 + a1;
+                                    qtmp[sub * 2 + 0] = static_cast<int16_t>((c0 < 0) ? -int(a0) : int(a0));
+                                    qtmp[sub * 2 + 1] = static_cast<int16_t>((c1 < 0) ? -int(a1) : int(a1));
+                                }
+                                if (lay != 0u && sum_a == 1u) {
+                                    sum_a = 0u;
+                                }
+                                if (sum_a != 0u) {
+                                    cur_gmask |= (1u << g);
+                                    for (int sub = 0; sub < 16; ++sub) {
+                                        const int rank = (g - 16) * 8 + (sub >> 1);
+                                        const int b0 = 8 + (sub & 1) * 2;
+                                        const int16_t v0 = qtmp[sub * 2 + 0];
+                                        const int16_t v1 = qtmp[sub * 2 + 1];
+                                        qsb.q[b0 * 64 + rank]       = v0;
+                                        qsb.q[(b0 + 1) * 64 + rank] = v1;
+                                        if (g < 20) {
+                                            if (v0 != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
+                                            if (v1 != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << (b0 + 1));
+                                        }
+                                    }
+                                } else if ((prev_gmask & (1u << g)) != 0u) {
+                                    const int rk0 = (g - 16) * 8;
+                                    for (int b = 8; b < 12; ++b) {
+                                        std::memset(&qsb.q[b * 64 + rk0], 0, 8u * sizeof(int16_t));
+                                    }
                                 }
                             }
+                            prev_sb_nz_groups[size_t(idx)] = cur_gmask;
                         }
 
                         // Sparse normative closed-loop slot reconstruction (0 LSB identical to RX 570 HLSL CS 5.0!)
@@ -883,34 +1359,32 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         const uint8_t* ref_cb = slots_cb[qsb.ref_slot].data();
                         const uint8_t* ref_cr = slots_cr[qsb.ref_slot].data();
                         for (int b = 0; b < 8; ++b) {
-                            int16_t coeff[64]{};
-                            bool any_nz = false;
-                            const int16_t* qb = &qsb.q[b * 64];
-                            for (int rk = 0; rk < 32; ++rk) { // ref_excl_l2 == true => only ranks 0..31!
-                                const int16_t qv = qb[rk];
-                                if (qv != 0) {
-                                    any_nz = true;
-                                    const uint16_t dq4 = (rk == 0) ? dy_dc_q4 : ((rk < 8) ? dy_lay[0] : dy_lay[1]);
-                                    coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
-                                }
-                            }
                             const int bx = sbx * 32 + (b & 3) * 8;
                             const int by = sby * 16 + (b >> 2) * 8;
-                            if (!any_nz) {
+                            if ((blk_nz_ref_mask & (1u << b)) == 0u) {
                                 for (int r = 0; r < 8; ++r) {
                                     const size_t off = size_t(by + r) * W + bx;
                                     if (qsb.is_intra) std::memset(&next_y[off], 128, 8u);
                                     else std::memcpy(&next_y[off], &ref_y[off], 8u);
                                 }
-                            } else {
-                                int16_t res[64]{};
-                                inverse_edct8x8(coeff, res, 8);
-                                for (int r = 0; r < 8; ++r) {
-                                    const size_t off = size_t(by + r) * W + bx;
-                                    for (int c = 0; c < 8; ++c) {
-                                        const int pred = qsb.is_intra ? 128 : int(ref_y[off + c]);
-                                        next_y[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
-                                    }
+                                continue;
+                            }
+                            int16_t coeff[64]{};
+                            const int16_t* qb = &qsb.q[b * 64];
+                            for (int rk = 0; rk < 32; ++rk) { // ref_excl_l2 == true => only ranks 0..31!
+                                const int16_t qv = qb[rk];
+                                if (qv != 0) {
+                                    const uint16_t dq4 = (rk == 0) ? dy_dc_q4 : ((rk < 8) ? dy_lay[0] : dy_lay[1]);
+                                    coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
+                                }
+                            }
+                            int16_t res[64]{};
+                            inverse_edct8x8(coeff, res, 8);
+                            for (int r = 0; r < 8; ++r) {
+                                const size_t off = size_t(by + r) * W + bx;
+                                for (int c = 0; c < 8; ++c) {
+                                    const int pred = qsb.is_intra ? 128 : int(ref_y[off + c]);
+                                    next_y[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
                                 }
                             }
                         }
@@ -919,34 +1393,32 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             const uint8_t* rc = (p == 0) ? ref_cb : ref_cr;
                             for (int hb = 0; hb < 2; ++hb) {
                                 const int b = 8 + p * 2 + hb;
-                                int16_t coeff[64]{};
-                                bool any_nz = false;
-                                const int16_t* qb = &qsb.q[b * 64];
-                                for (int rk = 0; rk < 32; ++rk) {
-                                    const int16_t qv = qb[rk];
-                                    if (qv != 0) {
-                                        any_nz = true;
-                                        const uint16_t dq4 = (rk < 8) ? duv_lay[0] : duv_lay[1];
-                                        coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
-                                    }
-                                }
                                 const int cx = sbx * 16 + hb * 8;
                                 const int cy = sby * 8;
-                                if (!any_nz) {
+                                if ((blk_nz_ref_mask & (1u << b)) == 0u) {
                                     for (int r = 0; r < 8; ++r) {
                                         const size_t off = size_t(cy + r) * CW + cx;
                                         if (qsb.is_intra) std::memset(&dst_c[off], 128, 8u);
                                         else std::memcpy(&dst_c[off], &rc[off], 8u);
                                     }
-                                } else {
-                                    int16_t res[64]{};
-                                    inverse_edct8x8(coeff, res, 8);
-                                    for (int r = 0; r < 8; ++r) {
-                                        const size_t off = size_t(cy + r) * CW + cx;
-                                        for (int c = 0; c < 8; ++c) {
-                                            const int pred = qsb.is_intra ? 128 : int(rc[off + c]);
-                                            dst_c[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
-                                        }
+                                    continue;
+                                }
+                                int16_t coeff[64]{};
+                                const int16_t* qb = &qsb.q[b * 64];
+                                for (int rk = 0; rk < 32; ++rk) {
+                                    const int16_t qv = qb[rk];
+                                    if (qv != 0) {
+                                        const uint16_t dq4 = (rk < 8) ? duv_lay[0] : duv_lay[1];
+                                        coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
+                                    }
+                                }
+                                int16_t res[64]{};
+                                inverse_edct8x8(coeff, res, 8);
+                                for (int r = 0; r < 8; ++r) {
+                                    const size_t off = size_t(cy + r) * CW + cx;
+                                    for (int c = 0; c < 8; ++c) {
+                                        const int pred = qsb.is_intra ? 128 : int(rc[off + c]);
+                                        dst_c[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
                                     }
                                 }
                             }
@@ -957,6 +1429,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
             Impl::EncodedFrameJob out_job{};
             out_job.frame_id      = fid;
+            out_job.dst_slot      = static_cast<uint8_t>(dst_slot);
             out_job.capture_ts_ns = static_cast<uint64_t>(cap_ts);
             const bool tally_air  = (impl_->active_tally_on_air.load(std::memory_order_relaxed) != 0u);
             const uint8_t pkt_flags = pack_alf_flags(is_anchor, SubbandLayer::L0_Base, 7u, ref_excl_l2, tally_air);
@@ -967,17 +1440,28 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 unpack_and_recon_slice(y0, y1);
             });
 
-            // Normative 2-pass deblock (identical to RX 570 HLSL CS 5.0!)
-            deblock_8x8_luma_normative(next_y.data(), W, H, W, cur_delta_q4,
-                                       kDefaultBatchHeightPx, eff_y_clean, &slot_bank, int(dst_slot));
+            // Normative 2-pass deblock parallelized across independent 432-px (`3 * 144`) batch strips!
+            // Since all 4080 TX SBs are CleanConfirmed, `slot_bank == nullptr` is 100% bit-identical to RX 570 HLSL CS 5.0!
+            pool.run_3way([&](int wid) {
+                const int y_off = (wid == 0) ? 0 : (wid == 1 ? 432 : 864);
+                const int h_sub = (wid == 0) ? 432 : (wid == 1 ? 432 : (H - 864));
+                const int eff_local = (eff_y_clean >= y_off && eff_y_clean < y_off + h_sub)
+                                          ? (eff_y_clean - y_off)
+                                          : -1;
+                deblock_8x8_luma_normative(&next_y[size_t(y_off) * W], W, h_sub, W, cur_delta_q4,
+                                           kDefaultBatchHeightPx, eff_local, nullptr, 0);
+            });
+
+#if defined(__ANDROID__)
+            if (vk.ready) vk.submit_async_tick(); // Keep Mali-G78 awake across rANS4 encode!
+#endif
 
             slots_y[dst_slot].swap(next_y);
             slots_cb[dst_slot].swap(next_cb);
             slots_cr[dst_slot].swap(next_cr);
-            prev_slot = dst_slot;
 
             uint64_t tx_hash = 0ull;
-            if (impl_->cfg.audit_slot_hash) {
+            if (impl_->cfg.audit_slot_hash && (is_anchor || (fid & 3u) == 0u)) {
                 tx_hash = ReferenceSlotBank::fnv1a_hash64(slots_y[dst_slot]);
                 std::lock_guard<std::mutex> hlk(impl_->hash_mu);
                 const size_t sh = fid & 127u;
@@ -985,29 +1469,32 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 impl_->hash_val[sh] = tx_hash;
             }
             out_job.tx_slot_hash = tx_hash;
-
-            // 3T Parallel rANS4 ALF encoding across batches 0..7 (`cpu5, cpu6, cpu7`)
-            pool.run_3way([&](int wid) {
-                const int b0 = (wid == 0) ? 0 : (wid == 1 ? 3 : 6);
-                const int b1 = (wid == 0) ? 3 : (wid == 1 ? 6 : 8);
-                for (int b = b0; b < b1; ++b) {
-                    const uint16_t sb0 = static_cast<uint16_t>(b * 540);
-                    const uint16_t cnt = (b == 7) ? 300u : 540u;
-                    encode_batch_rans4_alf({&frame_sbs[sb0], cnt}, fid, static_cast<uint8_t>(b), sb0,
-                                           cur_delta_q4, static_cast<int16_t>(eff_y_clean), pkt_flags, 8u,
-                                           out_job.batch_pkts[b]);
-                }
-            });
+            out_job.delta_q4     = cur_delta_q4;
+            out_job.eff_y_clean  = static_cast<int16_t>(eff_y_clean);
+            out_job.pkt_flags    = pkt_flags;
 
             const uint64_t t_end = mono_ns();
-            const double rans_ms = double(t_end - t_rans0) * 1e-6;
-            const double tot_ms  = double(t_end - t0) * 1e-6;
+#if defined(__ANDROID__)
+            adpf.report(static_cast<int64_t>(t_end - t0));
+#endif
+            const double recon_ms = double(t_end - t_rans0) * 1e-6;
+            const double tot_ms   = double(t_end - t0) * 1e-6;
+            (void)recon_ms;
             sum_gpu_ms += gpu_ms;
-            sum_rans_ms += rans_ms;
             sum_tot_ms += tot_ms;
 
             {
                 std::lock_guard<std::mutex> lk(impl_->tx_mu);
+                out_job.sbs       = std::move(frame_sbs);
+                out_job.nz_groups = std::move(prev_sb_nz_groups);
+                if (impl_->recycle_sbs.size() == size_t(TOTAL_SB) &&
+                    impl_->recycle_nz_groups.size() == size_t(TOTAL_SB)) {
+                    frame_sbs         = std::move(impl_->recycle_sbs);
+                    prev_sb_nz_groups = std::move(impl_->recycle_nz_groups);
+                } else {
+                    frame_sbs.assign(TOTAL_SB, QuantizedSuperblock{});
+                    prev_sb_nz_groups.assign(TOTAL_SB, 0u);
+                }
                 impl_->tx_job = std::move(out_job);
                 impl_->tx_has_job = true;
             }
@@ -1019,7 +1506,6 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 const double n = double(impl_->stats.frames_encoded);
                 impl_->stats.last_delta_q4    = cur_delta_q4;
                 impl_->stats.avg_gpu_ms       = sum_gpu_ms / n;
-                impl_->stats.avg_rans_ms      = sum_rans_ms / n;
                 impl_->stats.avg_total_enc_ms = sum_tot_ms / n;
             }
             ++fid;

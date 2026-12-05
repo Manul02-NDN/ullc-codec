@@ -370,6 +370,89 @@ int run_coexist_monitor_mode(const char* monitor_exe_path) {
     return 0;
 }
 
+int run_obs_live_consumer_mode(uint16_t port, uint16_t sid, int run_seconds) {
+    constexpr int W = 1920, VH = 1080;
+    UllcD3d11ReceiverEngine probe_gpu{};
+    if (!probe_gpu.init_gpu_only(W, VH, 0ull)) {
+        std::fprintf(stderr, "[FAIL] obs_live_consumer init_gpu_only failed\n");
+        return 1;
+    }
+    const uint64_t discrete_luid = probe_gpu.adapter_luid();
+
+    ComPtr<IDXGIFactory1> fac1;
+    (void)::CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(fac1.GetAddressOf()));
+    ComPtr<IDXGIAdapter1> match_adp;
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter1> cand;
+        if (fac1->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 d{};
+        cand->GetDesc1(&d);
+        const uint64_t cluid = (uint64_t(uint32_t(d.AdapterLuid.HighPart)) << 32u) | uint64_t(d.AdapterLuid.LowPart);
+        if (cluid == discrete_luid) { match_adp = cand; break; }
+    }
+    ComPtr<ID3D11Device> obs_dev;
+    ComPtr<ID3D11DeviceContext> obs_ctx;
+    const D3D_FEATURE_LEVEL fl11 = D3D_FEATURE_LEVEL_11_0;
+    D3D_FEATURE_LEVEL got_fl{};
+    (void)::D3D11CreateDevice(match_adp.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                              D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl11, 1u, D3D11_SDK_VERSION,
+                              &obs_dev, &got_fl, &obs_ctx);
+
+    UllcD3d11ReceiverEngine obs_host{};
+    UllcD3d11ReceiverConfig ocfg{};
+    ocfg.listen_port       = port;
+    ocfg.stream_id         = sid;
+    ocfg.width             = W;
+    ocfg.visible_height    = VH;
+    ocfg.obs_required_luid = discrete_luid;
+    ocfg.is_obs_host       = true;
+    if (!obs_host.start(ocfg)) {
+        std::fprintf(stderr, "[FAIL] obs_live_consumer start() failed\n");
+        return 1;
+    }
+
+    // Start in Preview (1) for first 6 seconds, then cut live to Program ON AIR (2 -> 0 us TDMA hold)!
+    obs_host.set_obs_tally_state(1u);
+    uint64_t last_seq = 0ull, acquired_frames = 0ull, opened_kmt_ok = 0ull, last_kmt = 0ull;
+    const auto t0 = std::chrono::steady_clock::now();
+    bool switched_on_air = false;
+    while (true) {
+        const double el_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (el_s >= double(run_seconds)) break;
+        if (!switched_on_air && el_s >= 6.0) {
+            obs_host.set_obs_tally_state(2u);
+            switched_on_air = true;
+        }
+        UllcSharedGpuSlot sl{};
+        if (obs_host.acquire_latest_shared_frame(last_seq, sl) && sl.dxgi_shared_handle != 0ull) {
+            last_seq = sl.frame_seq;
+            ++acquired_frames;
+            if (obs_dev && sl.dxgi_shared_handle != last_kmt) {
+                ComPtr<ID3D11Texture2D> shared_tex;
+                if (SUCCEEDED(obs_dev->OpenSharedResource(
+                        reinterpret_cast<HANDLE>(static_cast<uintptr_t>(sl.dxgi_shared_handle)),
+                        __uuidof(ID3D11Texture2D),
+                        reinterpret_cast<void**>(shared_tex.GetAddressOf()))) && shared_tex) {
+                    ++opened_kmt_ok;
+                    last_kmt = sl.dxgi_shared_handle;
+                }
+            }
+        }
+        ::Sleep(4);
+    }
+    const auto st = obs_host.stats();
+    obs_host.stop();
+    std::printf("OBS_LIVE_CONSUMER role=%s luid=0x%llX acquired_frames=%llu last_seq=%llu kmt_opens=%llu last_kmt=0x%llX rx_pkts=%llu\n",
+                st.is_primary ? "PRIMARY" : "SECONDARY-SHM",
+                static_cast<unsigned long long>(discrete_luid),
+                static_cast<unsigned long long>(acquired_frames),
+                static_cast<unsigned long long>(last_seq),
+                static_cast<unsigned long long>(opened_kmt_ok),
+                static_cast<unsigned long long>(last_kmt),
+                static_cast<unsigned long long>(st.rx_packets));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -381,6 +464,12 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[i], "--coexist-monitor") == 0 && i + 1 < argc) {
             return run_coexist_monitor_mode(argv[i + 1]);
+        }
+        if (std::strcmp(argv[i], "--obs-live-consumer") == 0 && i + 3 < argc) {
+            const auto port = static_cast<uint16_t>(std::atoi(argv[i + 1]));
+            const auto sid  = static_cast<uint16_t>(std::atoi(argv[i + 2]));
+            const int  secs = std::atoi(argv[i + 3]);
+            return run_obs_live_consumer_mode(port, sid, secs);
         }
     }
 

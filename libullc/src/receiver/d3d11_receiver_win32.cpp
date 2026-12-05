@@ -692,12 +692,23 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         std::vector<AlfPacket> recovered_pkts;
         recovered_pkts.reserve(16u);
 
+        struct HelloMeta {
+            bool     valid        = false;
+            uint8_t  fid_lsb      = 0u;
+            uint8_t  dst_slot     = 0u;
+            uint16_t applied_hold = 0u;
+            uint64_t echo_tx_ns   = 0ull;
+        };
+        std::array<HelloMeta, 4> hello_ring{};
+
         bool     has_cur_frame      = false;
         uint32_t cur_frame_id       = 0u;
+        uint32_t last_finalized_fid = 0u;
         uint16_t cur_delta_q4       = 160u;
         int16_t  cur_eff_y_clean    = -1;
         bool     cur_is_anchor      = false;
         bool     cur_ref_excl_l2    = false;
+        uint8_t  cur_active_layers  = 7u;
         uint64_t cur_b0_rx_ns       = 0ull;
         uint64_t cur_first_rx_ns    = 0ull;
         uint64_t cur_echo_tx_ns     = 0ull;
@@ -708,10 +719,27 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         bool     have_peer          = false;
         sockaddr_in ctrl_peer{};
 
+        auto all_sbs_complete = [&]() noexcept -> bool {
+            const uint8_t req = (cur_active_layers != 0u) ? cur_active_layers : 7u;
+            for (uint32_t sb = 0u; sb < total_sb; ++sb) {
+                if ((rx_trk.sb_layer_rx_mask[sb] & req) != req) return false;
+            }
+            return true;
+        };
+
         auto finalize_current_frame = [&](uint64_t now_ns) {
             if (!has_cur_frame) return;
-            const uint32_t dst_slot = cur_is_anchor ? 0u : (((cur_frame_id - 1u) % 4u) + 1u);
+            uint32_t dst_slot = cur_is_anchor ? 0u : (((cur_frame_id - 1u) % 4u) + 1u);
+            uint16_t eff_hold = cur_applied_hold;
+            uint64_t eff_echo = cur_echo_tx_ns;
+            const auto& hm = hello_ring[cur_frame_id & 3u];
+            if (hm.valid && hm.fid_lsb == static_cast<uint8_t>(cur_frame_id & 0xFFu)) {
+                dst_slot = cur_is_anchor ? 0u : static_cast<uint32_t>(hm.dst_slot % 5u);
+                eff_hold = hm.applied_hold;
+                eff_echo = hm.echo_tx_ns;
+            }
             (void)rolling_inter_slot;
+            last_finalized_fid = std::max(last_finalized_fid, cur_frame_id);
 
             // Update slot_bank states from `rx_trk` (`Pending/CleanConfirmed` vs `Dirty`)
             uint16_t clean_cnt = 0u;
@@ -745,7 +773,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 
                 UllcSharedGpuSlot pub{};
                 pub.dxgi_shared_handle = shared_h;
-                pub.capture_ts_ns      = cur_echo_tx_ns;
+                pub.capture_ts_ns      = eff_echo;
                 pub.width              = impl_->width_;
                 pub.height             = impl_->visible_height_;
                 pub.dxgi_format        = 87u; // DXGI_FORMAT_B8G8R8A8_UNORM
@@ -756,7 +784,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 impl_->shm_ring_.publish_gpu_frame(pub, now_ns);
 
                 uint64_t slot_hash = 0ull;
-                if (impl_->cfg_.compute_slot_hash) {
+                if (impl_->cfg_.compute_slot_hash && clean_cnt == total_sb) {
                     std::vector<uint8_t> ry, rcb, rcr;
                     if (readback_slot_yuv(dst_slot, ry, rcb, rcr)) {
                         slot_hash = ReferenceSlotBank::fnv1a_hash64(ry);
@@ -766,7 +794,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 // Update SHM Quasi-TDMA & OBS Tally and send duplex `QoS2 CS6 C(t)` feedback!
                 impl_->tdma_reg_.heartbeat_stream_owner(impl_->cfg_.stream_id, now_ns);
                 if (cur_b0_rx_ns != 0ull) {
-                    impl_->tdma_reg_.observe_batch0_arrival(impl_->cfg_.stream_id, cur_b0_rx_ns, cur_applied_hold, now_ns);
+                    impl_->tdma_reg_.observe_batch0_arrival(impl_->cfg_.stream_id, cur_b0_rx_ns, eff_hold, now_ns);
                 }
                 const auto assign = impl_->tdma_reg_.compute_assignment(impl_->cfg_.stream_id, now_ns);
 
@@ -780,7 +808,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     fb.clean_sb_count   = clean_cnt;
                     fb.lost_l2_pkts     = (cur_l2_rx_cnt == 0u && !cur_ref_excl_l2) ? 1u : 0u;
                     fb.tx_hold_delay_us = assign.tx_hold_delay_us;
-                    fb.echo_tx_ns       = cur_echo_tx_ns;
+                    fb.echo_tx_ns       = eff_echo;
                     fb.rx_slot_fnv1a64  = slot_hash;
                     {
                         std::lock_guard<std::mutex> lk(impl_->stats_mu_);
@@ -821,20 +849,29 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         auto ingest_alf = [&](std::span<const uint8_t> dgram, uint64_t rx_ns) {
             if (dgram.size() < kAlfHeaderBytes) return;
             const uint32_t fid = read_u32_le(dgram.data() + 4u);
+            const uint8_t flg  = dgram[19];
+            const bool is_anc  = (flg & 1u) != 0u;
+            if (fid == 1u && is_anc && last_finalized_fid > 1u) {
+                last_finalized_fid = 0u; // Sender restarted cleanly at frame 1
+                prev_clean_slot    = 0u;
+            }
+            if (fid <= last_finalized_fid) {
+                return; // stale late packet from already-finalized frame
+            }
             if (!has_cur_frame) {
                 begin_new_frame(fid, rx_ns);
             } else if (fid > cur_frame_id) {
                 finalize_current_frame(rx_ns);
                 begin_new_frame(fid, rx_ns);
             } else if (fid < cur_frame_id) {
-                return; // stale late packet from already-rendered frame
+                return;
             }
 
-            cur_delta_q4    = read_u16_le(dgram.data() + 12u);
-            cur_eff_y_clean = static_cast<int16_t>(read_u16_le(dgram.data() + 14u));
-            const uint8_t flg = dgram[19];
-            cur_is_anchor   = (flg & 1u) != 0u;
-            cur_ref_excl_l2 = unpack_alf_ref_excludes_l2(flg);
+            cur_delta_q4      = read_u16_le(dgram.data() + 12u);
+            cur_eff_y_clean   = static_cast<int16_t>(read_u16_le(dgram.data() + 14u));
+            cur_is_anchor     = is_anc;
+            cur_ref_excl_l2   = unpack_alf_ref_excludes_l2(flg);
+            cur_active_layers = unpack_alf_active_layers(flg);
             if ((dgram[16] & 0x0Fu) == 0u && cur_b0_rx_ns == 0ull) {
                 cur_b0_rx_ns = rx_ns;
             }
@@ -941,6 +978,14 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         cur_applied_hold     = read_u16_le(ptr + 8u);
                         cur_echo_tx_ns       = static_cast<uint64_t>(read_u32_le(ptr + 12u)) |
                                                (static_cast<uint64_t>(read_u32_le(ptr + 16u)) << 32u);
+                        if ((ptr[10] & 0x80u) != 0u) {
+                            auto& hm        = hello_ring[ptr[11] & 3u];
+                            hm.valid        = true;
+                            hm.fid_lsb      = ptr[11];
+                            hm.dst_slot     = static_cast<uint8_t>(ptr[10] & 0x07u);
+                            hm.applied_hold = cur_applied_hold;
+                            hm.echo_tx_ns   = cur_echo_tx_ns;
+                        }
                         ctrl_peer = batch[i].peer;
                         if (cport != 0u) ctrl_peer.sin_port = htons(cport);
                         have_peer = true;
@@ -968,6 +1013,10 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                             std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                             impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
                         }
+                        // Zero-wait immediate completion: reconstruct & publish the instant all 4080 SBs arrive!
+                        if (has_cur_frame && (ptr[16] & 0x0Fu) == 7u && all_sbs_complete()) {
+                            finalize_current_frame(mono_qpc_ns());
+                        }
                     } else if (magic == kEwRlcMagicVer && len <= kEwRlcMaxWireBytes) {
                         if (!have_peer) {
                             ctrl_peer = batch[i].peer;
@@ -978,21 +1027,26 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                             ++impl_->stats_.rx_packets;
                         }
                         const uint32_t rfid = read_u32_le(ptr + 4u);
-                        if (has_cur_frame && rfid > cur_frame_id) {
-                            finalize_current_frame(rx_ns);
-                            begin_new_frame(rfid, rx_ns);
-                        } else if (!has_cur_frame) {
-                            begin_new_frame(rfid, rx_ns);
-                        }
-                        if (rfid == cur_frame_id) {
-                            recovered_pkts.clear();
-                            if (fec_dec.ingest_repair_packet({ptr, len}, recovered_pkts)) {
-                                for (const auto& rp : recovered_pkts) {
-                                    ingest_alf({rp.bytes.data(), rp.size}, rx_ns);
-                                }
-                                if (!recovered_pkts.empty()) {
-                                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
-                                    impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
+                        if (rfid > last_finalized_fid) {
+                            if (has_cur_frame && rfid > cur_frame_id) {
+                                finalize_current_frame(rx_ns);
+                                begin_new_frame(rfid, rx_ns);
+                            } else if (!has_cur_frame) {
+                                begin_new_frame(rfid, rx_ns);
+                            }
+                            if (rfid == cur_frame_id) {
+                                recovered_pkts.clear();
+                                if (fec_dec.ingest_repair_packet({ptr, len}, recovered_pkts)) {
+                                    for (const auto& rp : recovered_pkts) {
+                                        ingest_alf({rp.bytes.data(), rp.size}, rx_ns);
+                                    }
+                                    if (!recovered_pkts.empty()) {
+                                        std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                                        impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
+                                    }
+                                    if (has_cur_frame && all_sbs_complete()) {
+                                        finalize_current_frame(mono_qpc_ns());
+                                    }
                                 }
                             }
                         }
