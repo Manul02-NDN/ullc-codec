@@ -215,20 +215,25 @@ struct UllcTdmaSlotEntry {
     std::atomic<uint32_t> owner_pid{0u};            // Process holding UDP socket & sending C(t)
     std::atomic<uint64_t> owner_heartbeat_ns{0ull}; // Evicted if stale > 500 ms
     std::atomic<uint64_t> tally_heartbeat_ns{0ull}; // OBS scene bridge heartbeat
+    std::atomic<uint32_t> natural_b0_phase_us{0xFFFFFFFFu}; // Observed un-delayed camera VSync phase `\psi_i` in `[0..T_frame_us)`
+    std::atomic<uint16_t> assigned_hold_us{0u};     // Last assigned pacer hold `[0..5000 us]` (0 strictly for ProgramOnAir!)
     std::atomic<uint8_t>  obs_tally_state{0u};      // 0 = Standby/PreviewOffAir, 1 = Preview, 2 = ProgramOnAir
     std::atomic<uint8_t>  monitor_active{0u};       // 1 = Viewed in LanVid Monitor
-    uint8_t               reserved[6]{};
 };
 
 struct alignas(64) UllcTdmaTableLayout {
     static constexpr uint32_t kMagic      = 0x414D4454u; // "TDMA"
-    static constexpr uint32_t kVersion    = 1u;
+    static constexpr uint32_t kVersion    = 2u;
     static constexpr size_t   kMaxStreams = 16u;
 
     std::atomic<uint32_t> magic{0u};
-    uint32_t              version = 1u;
+    uint32_t              version = kVersion;
     std::atomic<uint64_t> generation{0ull};
-    uint8_t               reserved_hdr[48]{};
+    // Dual-GPU `AdapterLuid` coordination (`Audit §1`): if `obs64.exe` runs on discrete GPU (`RX 570`),
+    // it publishes its `ID3D11Device` LUID here so any earlier Primary on iGPU seamlessly yields Primary!
+    std::atomic<uint64_t> obs_required_luid{0ull};
+    std::atomic<uint64_t> obs_luid_heartbeat_ns{0ull};
+    uint8_t               reserved_hdr[32]{};
 
     std::array<UllcTdmaSlotEntry, kMaxStreams> entries{};
 };
@@ -396,26 +401,61 @@ private:
 
 class UllcSharedTdmaRegistry {
 public:
-    static constexpr uint64_t kStaleTimeoutNs = 500'000'000ULL; // 500 ms heartbeat expiry
+    static constexpr uint64_t kStaleTimeoutNs        = 500'000'000ULL; // 500 ms heartbeat expiry
+    static constexpr uint32_t kOnAirActiveWindowUs   = 4500u;          // 4.5 ms active TX burst window of ProgramOnAir camera
+    static constexpr uint32_t kMaxPreviewHoldDelayUs = 5000u;          // Maximum bounded pacer hold for colliding PreviewOffAir
 
     struct StreamAssignment {
-        uint16_t   stream_id       = 0u;
-        uint32_t   active_count    = 1u;
-        uint32_t   rank_index      = 0u;
-        uint32_t   phase_offset_us = 0u; // `\phi_k = floor(k * T_frame_us / N_active)`
-        TallyState effective_tally = TallyState::PreviewOffAir;
+        uint16_t   stream_id        = 0u;
+        uint32_t   active_count     = 1u;
+        uint32_t   rank_index       = 0u;
+        uint32_t   phase_offset_us  = 0u; // Legacy synthetic grid `floor(k * T / N)` (kept for diagnostics)
+        uint32_t   tx_hold_delay_us = 0u; // Normative Gate M5.2 VSync-aware pacer hold: `0` ALWAYS for `ProgramOnAir`!
+        TallyState effective_tally  = TallyState::PreviewOffAir;
     };
 
     bool open(const char* table_name = "LanVidTdmaTable") noexcept {
         bool created = false;
         if (!map_.open_or_create(table_name, 1024u, created)) return false;
         tbl_ = static_cast<UllcTdmaTableLayout*>(map_.data());
-        if (created || tbl_->magic.load(std::memory_order_acquire) != UllcTdmaTableLayout::kMagic) {
+        if (created || tbl_->magic.load(std::memory_order_acquire) != UllcTdmaTableLayout::kMagic ||
+            tbl_->version != UllcTdmaTableLayout::kVersion) {
             std::memset(tbl_, 0, sizeof(UllcTdmaTableLayout));
             tbl_->version = UllcTdmaTableLayout::kVersion;
             tbl_->magic.store(UllcTdmaTableLayout::kMagic, std::memory_order_release);
         }
         return true;
+    }
+
+    // Published by `obs-lanvid` inside `obs_enter_graphics()` so `LanVid Monitor` yields Primary if on a different GPU!
+    void publish_obs_required_luid(uint64_t packed_luid, uint64_t now_ns) noexcept {
+        if (!tbl_ || packed_luid == 0ull) return;
+        tbl_->obs_required_luid.store(packed_luid, std::memory_order_relaxed);
+        tbl_->obs_luid_heartbeat_ns.store(now_ns, std::memory_order_release);
+    }
+
+    uint64_t query_obs_required_luid(uint64_t now_ns) const noexcept {
+        if (!tbl_) return 0ull;
+        const uint64_t hb = tbl_->obs_luid_heartbeat_ns.load(std::memory_order_acquire);
+        if (hb == 0ull || (now_ns > hb && (now_ns - hb) > 2'000'000'000ULL)) return 0ull;
+        return tbl_->obs_required_luid.load(std::memory_order_acquire);
+    }
+
+    // Records observed arrival timestamp of `batch 0` (`t_rx_b0_ns`) and strips any previously applied hold delay
+    // (`applied_hold_us`) to recover the camera's free-running quartz VSync phase `\psi_{i,nat} = t_nat mod T_frame_us`.
+    void observe_batch0_arrival(uint16_t stream_id,
+                                uint64_t t_rx_b0_ns,
+                                uint16_t applied_hold_us,
+                                uint64_t now_ns,
+                                uint32_t frame_period_us = 16667u) noexcept {
+        if (!tbl_ || stream_id == 0u || frame_period_us == 0u) return;
+        UllcTdmaSlotEntry* slot = find_or_claim(stream_id);
+        if (!slot) return;
+        const uint64_t rx_us  = t_rx_b0_ns / 1000ULL;
+        const uint64_t nat_us = (rx_us >= applied_hold_us) ? (rx_us - applied_hold_us) : 0ULL;
+        const uint32_t psi_us = static_cast<uint32_t>(nat_us % uint64_t(frame_period_us));
+        slot->natural_b0_phase_us.store(psi_us, std::memory_order_release);
+        (void)now_ns;
     }
 
     // Called by the Primary UDP socket owner (`obs64.exe` or `lanvid-monitor.exe`) every frame / heartbeat
@@ -464,20 +504,29 @@ public:
         std::array<uint16_t, UllcTdmaTableLayout::kMaxStreams> active_ids{};
         size_t n_active = 0u;
         TallyState eff_tally = TallyState::PreviewOffAir;
+        uint32_t psi_prog_us = 0xFFFFFFFFu;
+        uint32_t psi_self_us = 0xFFFFFFFFu;
+        UllcTdmaSlotEntry* self_entry = nullptr;
 
-        for (const auto& e : tbl_->entries) {
+        for (auto& e : tbl_->entries) {
             const uint32_t sid = e.stream_id.load(std::memory_order_acquire);
             if (sid == 0u) continue;
             const uint64_t hb = e.owner_heartbeat_ns.load(std::memory_order_acquire);
             if (hb == 0ull || (now_ns > hb && (now_ns - hb) > kStaleTimeoutNs)) continue;
             active_ids[n_active++] = static_cast<uint16_t>(sid);
 
+            const uint64_t thb = e.tally_heartbeat_ns.load(std::memory_order_acquire);
+            const bool tally_fresh = (thb != 0ull) && (now_ns <= thb || (now_ns - thb) <= kStaleTimeoutNs);
+            const bool is_on_air = tally_fresh && (e.obs_tally_state.load(std::memory_order_relaxed) >= 2u);
+            const uint32_t psi_e = e.natural_b0_phase_us.load(std::memory_order_acquire);
+
+            if (is_on_air && psi_e != 0xFFFFFFFFu && psi_prog_us == 0xFFFFFFFFu) {
+                psi_prog_us = psi_e;
+            }
             if (sid == stream_id) {
-                const uint64_t thb = e.tally_heartbeat_ns.load(std::memory_order_acquire);
-                const bool tally_fresh = (thb != 0ull) && (now_ns <= thb || (now_ns - thb) <= kStaleTimeoutNs);
-                if (tally_fresh && e.obs_tally_state.load(std::memory_order_relaxed) >= 2u) {
-                    eff_tally = TallyState::ProgramOnAir;
-                }
+                self_entry  = &e;
+                psi_self_us = psi_e;
+                if (is_on_air) eff_tally = TallyState::ProgramOnAir;
             }
         }
 
@@ -496,14 +545,41 @@ public:
         out.rank_index      = rank;
         out.phase_offset_us = static_cast<uint32_t>((uint64_t(rank) * uint64_t(frame_period_us)) / uint64_t(n_active));
         out.effective_tally = eff_tally;
+
+        // Gate M5 §4.2 Free-Running Camera VSync Quasi-TDMA Law:
+        //   1) `ProgramOnAir` ALWAYS gets `tx_hold_delay_us = 0` (0 us Glass-to-Glass buffer penalty!).
+        //   2) `PreviewOffAir` gets non-zero `tx_hold_delay_us in [0..5000 us]` EXCLUSIVELY when its natural
+        //      first-batch arrival phase `\psi_i` collides with `ProgramOnAir`'s 4.5 ms window (`|\psi_i - \psi_prog| <= 4500 us`)!
+        uint32_t hold_us = 0u;
+        if (eff_tally == TallyState::PreviewOffAir &&
+            psi_prog_us != 0xFFFFFFFFu && psi_self_us != 0xFFFFFFFFu && frame_period_us > 0u) {
+            const int32_t T = static_cast<int32_t>(frame_period_us);
+            int32_t delta = static_cast<int32_t>(psi_self_us) - static_cast<int32_t>(psi_prog_us);
+            while (delta >  T / 2) delta -= T;
+            while (delta <= -T / 2) delta += T;
+
+            if (std::abs(delta) <= static_cast<int32_t>(kOnAirActiveWindowUs)) {
+                // Push colliding PreviewOffAir burst right past `[psi_prog, psi_prog + 4500 us]`, bounded to `<= 5000 us`
+                const int32_t needed = static_cast<int32_t>(kOnAirActiveWindowUs) + 250 - delta;
+                hold_us = static_cast<uint32_t>(std::clamp<int32_t>(needed, 500, static_cast<int32_t>(kMaxPreviewHoldDelayUs)));
+            }
+        }
+        out.tx_hold_delay_us = hold_us;
+        if (self_entry) {
+            self_entry->assigned_hold_us.store(static_cast<uint16_t>(hold_us), std::memory_order_release);
+        }
         return out;
     }
 
     void reset_for_test() noexcept {
         if (!tbl_) return;
+        tbl_->obs_required_luid.store(0ull, std::memory_order_relaxed);
+        tbl_->obs_luid_heartbeat_ns.store(0ull, std::memory_order_relaxed);
         for (auto& e : tbl_->entries) {
             e.owner_heartbeat_ns.store(0ull, std::memory_order_relaxed);
             e.tally_heartbeat_ns.store(0ull, std::memory_order_relaxed);
+            e.natural_b0_phase_us.store(0xFFFFFFFFu, std::memory_order_relaxed);
+            e.assigned_hold_us.store(0u, std::memory_order_relaxed);
             e.obs_tally_state.store(0u, std::memory_order_relaxed);
             e.stream_id.store(0u, std::memory_order_release);
         }
@@ -530,6 +606,8 @@ private:
             if (e.stream_id.compare_exchange_strong(expected, stream_id, std::memory_order_acq_rel)) {
                 e.owner_heartbeat_ns.store(0ull, std::memory_order_relaxed);
                 e.tally_heartbeat_ns.store(0ull, std::memory_order_relaxed);
+                e.natural_b0_phase_us.store(0xFFFFFFFFu, std::memory_order_relaxed);
+                e.assigned_hold_us.store(0u, std::memory_order_relaxed);
                 e.obs_tally_state.store(0u, std::memory_order_relaxed);
                 return &e;
             }

@@ -1,0 +1,192 @@
+#pragma once
+
+// ==============================================================================
+// Gate M5 `ullc_d3d11_receiver` — Direct3D 11 HLSL CS 5.0 Zero-Copy Receiver Engine
+//   - Optional WIN32 target in `ullc-codec` linked directly by `obs-lanvid` and
+//     `LanVid Monitor` (keeps `lanvid_core` 100% free of D3D11/DXGI/qWave deps!).
+//   - Selects discrete GPU via `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` (or explicit
+//     OBS `AdapterLuid`), runs 3 UAV-barriered integer HLSL CS 5.0 dispatches on a
+//     private `ID3D11Device`, synchronizes via `D3D11_QUERY_EVENT`, and publishes a
+//     lock-free 3-slot `D3D11_RESOURCE_MISC_SHARED` (`BGRA8`) KMT handle ring in SHM.
+// ==============================================================================
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "ullc/gf256_ew_rlc.hpp"
+#include "ullc/rans4.hpp"
+#include "ullc/shm_coordinator.hpp"
+#include "ullc/types.hpp"
+
+namespace ullc {
+
+// Canonical 48-byte Gate M5 Duplex `C(t)` Feedback Datagram (`PC -> Phone`, `QoS2 CS6 / AC_VO`)
+struct UllcCtrlFeedbackWire {
+    static constexpr uint32_t kMagic = 0x35434C55u; // "ULC5"
+    static constexpr size_t   kBytes = 48u;
+
+    uint32_t magic            = kMagic;
+    uint32_t acked_frame_id   = 0u;
+    uint16_t stream_id        = 0u;
+    uint8_t  acked_slot       = 0u;
+    uint8_t  tally_on_air     = 1u; // 1 = ProgramOnAir (`tx_hold_delay_us == 0` strictly!), 0 = PreviewOffAir
+    uint16_t clean_sb_count   = 0u; // [0..4080]
+    uint16_t lost_l2_pkts     = 0u; // Triggers `RefExcludesL2Hysteresis` on transmitter if > 0
+    uint32_t tx_hold_delay_us = 0u; // 0 for ProgramOnAir; [0..5000] for colliding PreviewOffAir
+    uint64_t echo_tx_ns       = 0ull;
+    uint64_t rx_slot_fnv1a64  = 0ull; // Optional live closed-loop slot hash audit
+    uint32_t rx_frames_total  = 0u;
+    uint32_t fec_recovered    = 0u;
+    uint32_t reserved         = 0u;
+};
+
+inline void serialize_ctrl_feedback(const UllcCtrlFeedbackWire& fb, uint8_t out[48]) noexcept {
+    auto w16 = [](uint8_t* p, uint16_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8u); };
+    auto w32 = [](uint8_t* p, uint32_t v) {
+        p[0] = uint8_t(v); p[1] = uint8_t(v >> 8u); p[2] = uint8_t(v >> 16u); p[3] = uint8_t(v >> 24u);
+    };
+    auto w64 = [&](uint8_t* p, uint64_t v) { w32(p, uint32_t(v)); w32(p + 4u, uint32_t(v >> 32u)); };
+
+    w32(out +  0u, fb.magic);
+    w32(out +  4u, fb.acked_frame_id);
+    w16(out +  8u, fb.stream_id);
+    out[10] = fb.acked_slot;
+    out[11] = fb.tally_on_air;
+    w16(out + 12u, fb.clean_sb_count);
+    w16(out + 14u, fb.lost_l2_pkts);
+    w32(out + 16u, fb.tx_hold_delay_us);
+    w64(out + 20u, fb.echo_tx_ns);
+    w64(out + 28u, fb.rx_slot_fnv1a64);
+    w32(out + 36u, fb.rx_frames_total);
+    w32(out + 40u, fb.fec_recovered);
+    w32(out + 44u, fb.reserved);
+}
+
+inline bool parse_ctrl_feedback(const uint8_t* b, size_t len, UllcCtrlFeedbackWire& out) noexcept {
+    if (!b || len < UllcCtrlFeedbackWire::kBytes) return false;
+    auto r16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0]) | (uint16_t(p[1]) << 8u); };
+    auto r32 = [](const uint8_t* p) -> uint32_t {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
+    };
+    auto r64 = [&](const uint8_t* p) -> uint64_t { return uint64_t(r32(p)) | (uint64_t(r32(p + 4u)) << 32u); };
+
+    const uint32_t mg = r32(b + 0u);
+    if (mg != UllcCtrlFeedbackWire::kMagic) return false;
+    out.magic            = mg;
+    out.acked_frame_id   = r32(b +  4u);
+    out.stream_id        = r16(b +  8u);
+    out.acked_slot       = b[10];
+    out.tally_on_air     = b[11];
+    out.clean_sb_count   = r16(b + 12u);
+    out.lost_l2_pkts     = r16(b + 14u);
+    out.tx_hold_delay_us = r32(b + 16u);
+    out.echo_tx_ns       = r64(b + 20u);
+    out.rx_slot_fnv1a64  = r64(b + 28u);
+    out.rx_frames_total  = r32(b + 36u);
+    out.fec_recovered    = r32(b + 40u);
+    out.reserved         = r32(b + 44u);
+    return true;
+}
+
+#if defined(_WIN32)
+
+struct UllcD3d11ReceiverConfig {
+    uint16_t    listen_port          = 51230u;
+    uint16_t    stream_id            = 1u;
+    uint32_t    width                = 1920u;
+    uint32_t    visible_height       = 1080u;
+    uint64_t    obs_required_luid    = 0ull;  // Set by `obs-lanvid` from `gs_get_device_obj()` AdapterLuid!
+    bool        is_obs_host          = false; // True when running inside `obs64.exe`
+    uint32_t    rans_worker_threads  = 4u;
+    bool        compute_slot_hash    = false; // Readback 64-bit FNV-1a for live audit mode
+    std::string shm_tag_suffix{};
+};
+
+struct UllcD3d11ReceiverStats {
+    bool     is_primary           = false;
+    uint32_t takeover_events      = 0u;
+    double   last_takeover_ms     = 0.0;
+    uint64_t adapter_luid         = 0ull;
+    uint64_t rx_packets           = 0ull;
+    uint64_t fec_recovered_pkts   = 0ull;
+    uint64_t frames_reconstructed = 0ull;
+    uint64_t ctrl_cs6_sent        = 0ull;
+    bool     qos2_cs6_active      = false;
+    double   last_gpu_recon_us    = 0.0;
+    double   last_rans_dec_us     = 0.0;
+    uint32_t last_clean_sbs       = 0u;
+    uint32_t active_tdma_hold_us  = 0u;
+    uint8_t  effective_tally      = 0u; // 0=PreviewOffAir, 1=ProgramOnAir
+    uint64_t last_slot_fnv1a64    = 0ull;
+};
+
+class UllcD3d11ReceiverEngine {
+public:
+    UllcD3d11ReceiverEngine();
+    ~UllcD3d11ReceiverEngine();
+
+    UllcD3d11ReceiverEngine(const UllcD3d11ReceiverEngine&) = delete;
+    UllcD3d11ReceiverEngine& operator=(const UllcD3d11ReceiverEngine&) = delete;
+
+    // Standalone GPU init for deterministic `T25` silicon tests or manual reconstruction
+    bool init_gpu_only(uint32_t width = 1920u,
+                       uint32_t visible_height = 1080u,
+                       uint64_t required_luid = 0ull);
+
+    // Uploads an iniciales/seed YUV420 planar frame into VRAM `slot` (for closed-loop tests)
+    bool upload_seed_slot_yuv(uint32_t slot,
+                              const uint8_t* y_plane,
+                              const uint8_t* cb_plane,
+                              const uint8_t* cr_plane);
+
+    // Executes the 3 UAV-barriered HLSL CS 5.0 dispatches on GPU, waits on `D3D11_QUERY_EVENT`,
+    // and outputs exact hardware timestamp duration (`out_gpu_us`) & shared KMT handle (`out_shared_handle`).
+    bool reconstruct_frame_gpu(std::span<const QuantizedSuperblock> frame_sbs,
+                               const ReferenceSlotBank* slot_bank,
+                               uint32_t cur_slot,
+                               uint32_t fallback_slot,
+                               uint16_t frame_delta_q4,
+                               int32_t  batch_height_px,
+                               int32_t  eff_y_clean,
+                               bool     ref_excludes_l2,
+                               bool     gmc_identity,
+                               bool     use_single_step,
+                               double&  out_gpu_us,
+                               uint64_t& out_shared_handle);
+
+    // Reads back VRAM reference `slot` to CPU memory (used strictly by `T25` silicon bit-exact test!)
+    bool readback_slot_yuv(uint32_t slot,
+                           std::vector<uint8_t>& out_y,
+                           std::vector<uint8_t>& out_cb,
+                           std::vector<uint8_t>& out_cr);
+
+    // Starts live coordinated Primary/Secondary UDP + EW-RLC + 4T rANS + D3D11 + SHM session
+    bool start(const UllcD3d11ReceiverConfig& cfg);
+    void stop();
+
+    // Updates OBS Program/Preview Tally state in shared `Local\LanVidTdmaTable` (`obs_level`: 0=Standby, 1=Preview, 2=Program)
+    void set_obs_tally_state(uint8_t obs_level) noexcept;
+
+    // Zero-copy consumer query (works identically whether this instance is Primary OR Secondary!):
+    // Returns true if a newer frame (`frame_seq > min_seq_exclusive`) is ready in the 3-slot DXGI shared ring.
+    bool acquire_latest_shared_frame(uint64_t min_seq_exclusive, UllcSharedGpuSlot& out_slot) const noexcept;
+
+    uint64_t adapter_luid() const noexcept;
+    std::string adapter_description() const;
+    UllcD3d11ReceiverStats stats() const noexcept;
+
+    // Helper: extracts packed 64-bit `AdapterLuid` from any existing `ID3D11Device*` (e.g. OBS `gs_get_device_obj()`)
+    static uint64_t query_device_luid(void* id3d11_device_ptr) noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+#endif // defined(_WIN32)
+
+} // namespace ullc

@@ -48,6 +48,24 @@ public:
 
     uint64_t estimated_capacity_bps() const noexcept { return c_hat_bps_; }
 
+    // Gate M5 §4.2 Free-Running Camera VSync Quasi-TDMA Hold Law:
+    //   - `TallyState::ProgramOnAir` UNCONDITIONALLY forces `hold_delay_ns_ = 0` (`0 us` Glass-to-Glass penalty!).
+    //   - `TallyState::PreviewOffAir` applies bounded `tx_hold_delay_us in [0..5000 us]` relative to `frame_birth_ns`
+    //     only when colliding with the `ProgramOnAir` camera's 4.5 ms burst window!
+    void set_quasi_tdma_hold(uint32_t tx_hold_delay_us, TallyState tally, int64_t frame_birth_ns) noexcept {
+        if (tally == TallyState::ProgramOnAir || tx_hold_delay_us == 0u) {
+            hold_delay_ns_   = 0LL;
+            hold_release_ns_ = 0LL;
+        } else {
+            const uint32_t clamped_us = std::min<uint32_t>(tx_hold_delay_us, 5000u);
+            hold_delay_ns_   = static_cast<int64_t>(clamped_us) * 1000LL;
+            hold_release_ns_ = frame_birth_ns + hold_delay_ns_;
+        }
+    }
+
+    uint32_t active_hold_delay_us() const noexcept { return static_cast<uint32_t>(hold_delay_ns_ / 1000LL); }
+    bool is_holding_for_tdma(int64_t now_ns) const noexcept { return hold_release_ns_ > now_ns; }
+
     // Called at start of a new video frame: immediately sheds any stale L2 tail still sitting in user space
     // from previous frame(s) so fresh U0/U1 packets NEVER queue behind stale high-frequency grain!
     size_t on_new_frame_shed_stale_l2() noexcept {
@@ -93,6 +111,10 @@ public:
     // `send_fn(const uint8_t* data, size_t len, uint8_t dscp) -> SendResult`
     template <typename SendFn>
     size_t pump_quantum(int64_t now_ns, SendFn&& send_fn) {
+        if (now_ns < hold_release_ns_) {
+            last_pump_ns_ = now_ns - quantum_ns_;
+            return 0u;
+        }
         // 1) Shed expired L2 packets before touching the socket
         while (!q_[2].empty() && (now_ns - q_[2].front().enqueue_ts_ns) > l2_deadline_ns_) {
             q_[2].pop_front();
@@ -149,6 +171,10 @@ public:
     // once per homogeneous DSCP run (`SafeAmpdu` merges U0 + U1 into a single CS4 `sendmmsg` call!).
     template <typename SendBatchFn>
     size_t pump_quantum_mmsg(int64_t now_ns, SendBatchFn&& send_batch_fn) {
+        if (now_ns < hold_release_ns_) {
+            last_pump_ns_ = now_ns - quantum_ns_;
+            return 0u;
+        }
         while (!q_[2].empty() && (now_ns - q_[2].front().enqueue_ts_ns) > l2_deadline_ns_) {
             q_[2].pop_front();
             ++shed_l2_pkts_;
@@ -224,6 +250,10 @@ public:
     // entire `0.5 ms` quantum on ONE connected socket in a SINGLE `sendmmsg` kernel transition (`1` single `src_port`!).
     template <typename SendMixedBatchFn>
     size_t pump_quantum_unified_mmsg(int64_t now_ns, SendMixedBatchFn&& send_mixed_fn) {
+        if (now_ns < hold_release_ns_) {
+            last_pump_ns_ = now_ns - quantum_ns_;
+            return 0u;
+        }
         while (!q_[2].empty() && (now_ns - q_[2].front().enqueue_ts_ns) > l2_deadline_ns_) {
             q_[2].pop_front();
             ++shed_l2_pkts_;
@@ -302,6 +332,8 @@ private:
     uint64_t c_hat_bps_             = 220'000'000ULL;
     int64_t  quantum_ns_            = kDefaultQuantumNs;
     int64_t  l2_deadline_ns_        = kDefaultL2DeadlineNs;
+    int64_t  hold_delay_ns_         = 0LL;
+    int64_t  hold_release_ns_       = 0LL;
     int64_t  last_pump_ns_          = 0;
     uint64_t credit_bytes_          = 0u;
     size_t   sent_pkts_             = 0u;

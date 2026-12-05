@@ -1,148 +1,645 @@
 // ==============================================================================
-// ULLC v12.2 Normative Integer-Only Decoder Reconstruction — Direct3D 11 HLSL CS 5.0
-//   Executes directly on OBS Studio's native `ID3D11Device*` (`gs_device_get_obj()`),
-//   reconstructing 5-slot YUV420 reference planes in bounded fixed-point integer math
-//   (bit-exact `0 LSB` match with ARM64 NEON / Vulkan / Metal) and writing display-ready
-//   `DXGI_FORMAT_B8G8R8A8_UNORM` directly into a shared `ID3D11Texture2D` (`DXGI Shared Handle`)
-//   for zero-PCIe-copy display in `obs-lanvid` and `LanVid Monitor`!
+// ULLC v12.2 Normative Integer-Only 3-Pass Decoder Reconstruction — HLSL CS 5.0
+//   Strictly bit-exact (`max_abs_diff == 0 LSB` & identical 64-bit FNV-1a slot hash)
+//   with `ullc_normative` (`edct8x8`, `dequant`, `interp_obmc`, `deblock8x8`) on AMD GCN/RDNA
+//   & NVIDIA/Intel D3D11 GPUs.
+//
+//   Mandatory HLSL CS 5.0 Determinism Rules (`Gate M5 Audit §3`):
+//     1) Every signed right shift explicitly casts its dividend `((int)(expr)) >> k`
+//        so `fxc` never promotes mixed expressions to logical `ushr`.
+//     2) Exact 32-bit decomposition of 64-bit MMSE centroid dequantization (`0` overflow).
+//     3) Three separate `Dispatch()` calls separated by global D3D11 UAV barriers:
+//          Pass 1: `cs_recon_idct_obmc`       (Dequant + Col->Row E-IDCT + 14-bit ExactOBMC)
+//          Pass 2: `cs_deblock_pass_v`        (Vertical 8x8 edges x = 8, 16, ..., W - 8)
+//          Pass 3: `cs_deblock_pass_h_to_bgra`(Horizontal 8x8 edges y = 8, 16, ... + BT.709 BGRA8)
 // ==============================================================================
 
 cbuffer UllcReconParams : register(b0) {
-    uint g_width;             // 1920
-    uint g_height;            // 1088 (aligned) / 1080 (visible crop)
-    uint g_visible_height;    // 1080
-    uint g_sb_cols;           // 60
-    uint g_cur_slot;          // [0..4]
-    uint g_prev_slot;         // [0..4]
-    uint g_anchor_slot;       // [0..4]
-    uint g_delta_y_q4;        // Frame-wide Luma quantizer step (Q4)
-    uint g_eff_y_clean;       // Rolling wave boundary (deblock isolation T08)
-    uint g_batch_height_px;   // 144 (deblock batch-boundary isolation)
-    uint g_ref_excludes_l2;   // Gate M4 non-ref L2 flag (`T14`)
-    uint g_theta_q16;         // `2621` (~0.04 Laplacian MMSE centroid)
+    uint g_width;             // Aligned width (e.g. 1920)
+    uint g_height;            // Aligned height multiple of 16 (e.g. 1088)
+    uint g_visible_height;    // Display height (e.g. 1080)
+    uint g_sb_cols;           // width / 32 (e.g. 60)
+
+    uint g_sb_rows;           // height / 16 (e.g. 68)
+    uint g_cur_slot;          // Destination slot index [0..4]
+    uint g_fallback_slot;     // Concealment slot index [0..4] for Dirty SBs
+    uint g_theta_q16;         // 2621u (0.04 Laplacian MMSE centroid)
+
+    uint g_dy_dc_q4;          // scale_step_q4(delta_q4 * 32, 192)
+    uint g_dy_l0_q4;          // scale_step_q4(delta_q4 * 32, 218)
+    uint g_dy_l1_q4;          // scale_step_q4(delta_q4 * 32, 256)
+    uint g_dy_l2_q4;          // scale_step_q4(delta_q4 * 32, 307)
+
+    uint g_duv_l0_q4;         // scale_step_q4(delta_q4 * 32, 346)
+    uint g_duv_l1_q4;         // scale_step_q4(delta_q4 * 32, 397)
+    uint g_duv_l2_q4;         // scale_step_q4(delta_q4 * 32, 461)
+    uint g_frame_delta_q4;    // Raw pixel step Q4 for deblocking beta/tc
+
+    int  g_batch_height_px;   // Batch height in px (e.g. 144) — horizontal deblock isolation
+    int  g_eff_y_clean;       // Rolling Intra wave boundary — horizontal deblock isolation (T08)
+    uint g_ref_excludes_l2;   // 1 => Reference slot omits L2 (`T14`), Display keeps surviving L2
+    uint g_use_single_step;   // 1 => Uniform `g_dy_l1_q4` across all 64 coeffs (for flat-step T09/T14 modes)
+
+    uint4 g_pos_of_rank[4];   // 64 packed uint8 raster positions [0..63] indexed by radial rank [0..63]
 };
 
-// Uploaded per-frame decoded superblock buffer (`Upload` / Resizable BAR structured buffer)
-StructuredBuffer<int>  g_qcoeff_sbs : register(t0); // Quantized 8x8 blocks (Y + Cb + Cr)
-StructuredBuffer<int2> g_mv_qpel    : register(t1); // 1/16-pel motion vectors + ref_is_anchor bit
-StructuredBuffer<uint> g_sb_flags   : register(t2); // bit0=intra, bit1=dirty, bit2=has_display_l2
+StructuredBuffer<int>  g_q_packed : register(t0); // 384 packed int16 pairs (768 coeffs) per superblock
+StructuredBuffer<int4> g_sb_meta  : register(t1); // .x=mv0_packed, .y=mv1_packed, .z=flags|(ref_slot<<8), .w=0
 
-// 5-slot persistent integer YUV420 reference bank in VRAM (`R8_UINT` / packed `uint` buffer)
-RWByteAddressBuffer    g_slot_luma   : register(u0);
-RWByteAddressBuffer    g_slot_cb     : register(u1);
-RWByteAddressBuffer    g_slot_cr     : register(u2);
+// 5-slot persistent reference planes in VRAM (1 pixel per uint32 => zero byte-packing races in Pass V/H!)
+RWStructuredBuffer<uint>    u_slot_luma : register(u0); // 5 * width * height
+RWStructuredBuffer<uint>    u_slot_cb   : register(u1); // 5 * (width/2) * (height/2)
+RWStructuredBuffer<uint>    u_slot_cr   : register(u2); // 5 * (width/2) * (height/2)
+RWStructuredBuffer<uint>    u_disp_luma : register(u3); // width * height display Luma (includes L2 even when ref_excludes_l2=1)
+RWTexture2D<unorm float4>   u_out_bgra  : register(u4); // Output BGRA8 texture
 
-// Zero-PCIe-copy output `ID3D11Texture2D` (`DXGI_FORMAT_B8G8R8A8_UNORM`, `D3D11_RESOURCE_MISC_SHARED`)
-RWTexture2D<unorm float4> g_out_bgra : register(u3);
-
-// Normative 4-tap Catmull-Rom Wiener-contractive `1/16`-pel integer kernel (`Q6`, sum = 64)
-static const int kWiener4TapQ6[16][4] = {
-    {  0, 64,  0,  0 }, { -1, 63,  2,  0 }, { -2, 62,  4,  0 }, { -3, 60,  8, -1 },
-    { -3, 57, 12, -2 }, { -4, 54, 16, -2 }, { -4, 50, 21, -3 }, { -4, 45, 26, -3 },
-    { -4, 36, 36, -4 }, { -3, 26, 45, -4 }, { -3, 21, 50, -4 }, { -2, 16, 54, -4 },
-    { -2, 12, 57, -3 }, { -1,  8, 60, -3 }, {  0,  4, 62, -2 }, {  0,  2, 63, -1 }
+static const int kCatmull4TapQ6[16][4] = {
+    {  0, 64,  0,  0 },
+    { -3, 63,  5, -1 },
+    { -4, 62,  8, -2 },
+    { -5, 59, 12, -2 },
+    { -5, 56, 15, -2 },
+    { -5, 52, 20, -3 },
+    { -5, 47, 25, -3 },
+    { -5, 42, 31, -4 },
+    { -4, 36, 36, -4 },
+    { -4, 31, 42, -5 },
+    { -3, 25, 47, -5 },
+    { -3, 20, 52, -5 },
+    { -2, 15, 56, -5 },
+    { -2, 12, 59, -5 },
+    { -2,  8, 62, -4 },
+    { -1,  5, 63, -3 }
 };
 
-// Normative E-DCT 8x8 integer basis butterfly (1D inverse stage)
-void idct8_1d_int(int c0, int c1, int c2, int c3, int c4, int c5, int c6, int c7,
-                  int shift, out int o[8])
-{
-    const int e0 = (c0 + c4) * 64;
-    const int e1 = (c0 - c4) * 64;
-    const int e2 = c2 * 83 + c6 * 36;
-    const int e3 = c6 * 83 - c2 * 36;
-    const int f0 = e0 + e2;
-    const int f1 = e1 + e3;
-    const int f2 = e1 - e3;
-    const int f3 = e0 - e2;
+static const int kWlLumaQ8[16] = {
+    72, 46, 23, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
 
-    const int g0 = c1 * 89 + c3 * 75 + c5 * 50 + c7 * 18;
-    const int g1 = c1 * 75 - c3 * 18 - c5 * 89 - c7 * 50;
-    const int g2 = c1 * 50 - c3 * 89 + c5 * 18 + c7 * 75;
-    const int g3 = c1 * 18 - c3 * 50 + c5 * 75 - c7 * 89;
+int unpack_lo_i16(int p) { return ((int)(p << 16)) >> 16; }
+int unpack_hi_i16(int p) { return ((int)p) >> 16; }
 
-    const int rnd = 1 << (shift - 1);
-    o[0] = (f0 + g0 + rnd) >> shift;
-    o[1] = (f1 + g1 + rnd) >> shift;
-    o[2] = (f2 + g2 + rnd) >> shift;
-    o[3] = (f3 + g3 + rnd) >> shift;
-    o[4] = (f3 - g3 + rnd) >> shift;
-    o[5] = (f2 - g2 + rnd) >> shift;
-    o[6] = (f1 - g1 + rnd) >> shift;
-    o[7] = (f0 - g0 + rnd) >> shift;
+int clamp_i32(int v, int lo, int hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
-uint load_u8_plane(RWByteAddressBuffer buf, uint byte_idx) {
-    const uint word = buf.Load(byte_idx & ~3u);
-    return (word >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+uint clamp_u8_i32(int v) {
+    if (v < 0) return 0u;
+    if (v > 255) return 255u;
+    return (uint)v;
 }
 
-groupshared int gs_blk[64];
+uint unpack_rank_pos(uint rk) {
+    uint vec_idx  = rk >> 4u;
+    uint comp_idx = (rk >> 2u) & 3u;
+    uint byte_sh  = (rk & 3u) * 8u;
+    uint word     = g_pos_of_rank[vec_idx][comp_idx];
+    return (word >> byte_sh) & 0xFFu;
+}
 
-// Pass 1: Per-8x8 Block Integer Dequant + 2D Inverse E-DCT + Reference Add (`64` threads = `8x8` block)
-[numthreads(8, 8, 1)]
-void cs_ullc_slot_recon_bgra(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+// Exact 32-bit identity for 64-bit `dequantize_centroid_q4` (zero 32-bit overflow!)
+int dequant_exact_cs50(int q, uint dq4, uint theta_q16) {
+    if (q == 0 || dq4 == 0u) return 0;
+    int  sgn   = (q < 0) ? -1 : 1;
+    uint mag   = (uint)((q < 0) ? -q : q);
+    uint p     = mag * dq4;
+    uint lo20  = ((p & 15u) << 16u) + theta_q16 * dq4 + (1u << 19u);
+    uint r_abs = (p >> 4u) + (lo20 >> 20u);
+    int  clmp  = (r_abs > 32767u) ? 32767 : (int)r_abs;
+    return sgn * clmp;
+}
+
+void idct8_1d_exact(int i0, int i1, int i2, int i3, int i4, int i5, int i6, int i7,
+                    out int o0, out int o1, out int o2, out int o3,
+                    out int o4, out int o5, out int o6, out int o7)
 {
-    const uint bx = gid.x;
-    const uint by = gid.y;
-    const uint px = bx * 8u + tid.x;
-    const uint py = by * 8u + tid.y;
-    if (px >= g_width || py >= g_height) return;
+    const int kW1 = 11363, kW3 = 9633, kW5 = 6436, kW6 = 4433, kS6 = 10703, kW7 = 2260;
+    int p0 = i0 + i4;
+    int p1 = i0 - i4;
+    int p2 = ((int)(i2 * kW6 - i6 * kS6 + 4096)) >> 13;
+    int p3 = ((int)(i2 * kS6 + i6 * kW6 + 4096)) >> 13;
 
-    const uint sbx    = px >> 5u;
-    const uint sby    = py >> 4u;
-    const uint sb_idx = sby * g_sb_cols + sbx;
-    const uint flags  = g_sb_flags[sb_idx];
+    int s07 = p0 + p3;
+    int s34 = p0 - p3;
+    int s16 = p1 + p2;
+    int s25 = p1 - p2;
 
-    const uint blk_idx = by * (g_width >> 3u) + bx;
-    const uint k       = tid.y * 8u + tid.x;
-    const int  q       = g_qcoeff_sbs[blk_idx * 64u + k];
+    int d07 = ((int)(i1 * kW1 + i3 * kW3 + i5 * kW5 + i7 * kW7 + 4096)) >> 13;
+    int d16 = ((int)(i1 * kW3 - i3 * kW7 - i5 * kW1 - i7 * kW5 + 4096)) >> 13;
+    int d25 = ((int)(i1 * kW5 - i3 * kW1 + i5 * kW7 + i7 * kW3 + 4096)) >> 13;
+    int d34 = ((int)(i1 * kW7 - i3 * kW5 + i5 * kW3 - i7 * kW1 + 4096)) >> 13;
 
-    // Matched Laplacian MMSE dequantizer (`theta_q16 = 2621`)
-    int dq = 0;
-    if (q != 0) {
-        const uint aq       = (q < 0) ? uint(-q) : uint(q);
-        const uint step_q4  = (k == 0u) ? ((g_delta_y_q4 * 192u + 128u) >> 8u) : g_delta_y_q4;
-        const uint mag      = ((aq << 16u) + g_theta_q16) * step_q4;
-        const int  val      = int((mag + (1u << 19u)) >> 20u);
-        dq = (q < 0) ? -val : val;
+    o0 = ((int)(s07 + d07 + 4)) >> 3;
+    o7 = ((int)(s07 - d07 + 4)) >> 3;
+    o1 = ((int)(s16 + d16 + 4)) >> 3;
+    o6 = ((int)(s16 - d16 + 4)) >> 3;
+    o2 = ((int)(s25 + d25 + 4)) >> 3;
+    o5 = ((int)(s25 - d25 + 4)) >> 3;
+    o3 = ((int)(s34 + d34 + 4)) >> 3;
+    o4 = ((int)(s34 - d34 + 4)) >> 3;
+}
+
+int sample_4tap_luma_q4_s6(uint ref_base, int w, int h, int x_q4, int y_q4) {
+    x_q4 = clamp_i32(x_q4, 0, (w - 1) << 4);
+    y_q4 = clamp_i32(y_q4, 0, (h - 1) << 4);
+
+    int ix = ((int)x_q4) >> 4;
+    int iy = ((int)y_q4) >> 4;
+    int fx = x_q4 & 15;
+    int fy = y_q4 & 15;
+
+    if (fx == 0 && fy == 0) {
+        return ((int)u_slot_luma[ref_base + (uint)(iy * w + ix)]) << 6;
     }
-    gs_blk[k] = dq;
+
+    int x0 = clamp_i32(ix - 1, 0, w - 1);
+    int x1 = ix;
+    int x2 = clamp_i32(ix + 1, 0, w - 1);
+    int x3 = clamp_i32(ix + 2, 0, w - 1);
+    int wx0 = kCatmull4TapQ6[fx][0];
+    int wx1 = kCatmull4TapQ6[fx][1];
+    int wx2 = kCatmull4TapQ6[fx][2];
+    int wx3 = kCatmull4TapQ6[fx][3];
+
+    if (fy == 0) {
+        uint row_off = ref_base + (uint)(iy * w);
+        return wx0 * (int)u_slot_luma[row_off + (uint)x0] +
+               wx1 * (int)u_slot_luma[row_off + (uint)x1] +
+               wx2 * (int)u_slot_luma[row_off + (uint)x2] +
+               wx3 * (int)u_slot_luma[row_off + (uint)x3];
+    }
+
+    int rv[4];
+    [unroll]
+    for (int r = 0; r < 4; ++r) {
+        int ry = clamp_i32(iy - 1 + r, 0, h - 1);
+        uint row_off = ref_base + (uint)(ry * w);
+        if (fx == 0) {
+            rv[r] = ((int)u_slot_luma[row_off + (uint)x1]) << 6;
+        } else {
+            rv[r] = wx0 * (int)u_slot_luma[row_off + (uint)x0] +
+                    wx1 * (int)u_slot_luma[row_off + (uint)x1] +
+                    wx2 * (int)u_slot_luma[row_off + (uint)x2] +
+                    wx3 * (int)u_slot_luma[row_off + (uint)x3];
+        }
+    }
+    int sum = kCatmull4TapQ6[fy][0] * rv[0] +
+              kCatmull4TapQ6[fy][1] * rv[1] +
+              kCatmull4TapQ6[fy][2] * rv[2] +
+              kCatmull4TapQ6[fy][3] * rv[3];
+    return ((int)(sum + 32)) >> 6;
+}
+
+int sample_4tap_chroma_q4_u8(RWStructuredBuffer<uint> plane, uint ref_base, int cw, int ch, int x_q4, int y_q4) {
+    x_q4 = clamp_i32(x_q4, 0, (cw - 1) << 4);
+    y_q4 = clamp_i32(y_q4, 0, (ch - 1) << 4);
+
+    int ix = ((int)x_q4) >> 4;
+    int iy = ((int)y_q4) >> 4;
+    int fx = x_q4 & 15;
+    int fy = y_q4 & 15;
+
+    if (fx == 0 && fy == 0) {
+        return (int)plane[ref_base + (uint)(iy * cw + ix)];
+    }
+
+    int x0 = clamp_i32(ix - 1, 0, cw - 1);
+    int x1 = ix;
+    int x2 = clamp_i32(ix + 1, 0, cw - 1);
+    int x3 = clamp_i32(ix + 2, 0, cw - 1);
+    int wx0 = kCatmull4TapQ6[fx][0];
+    int wx1 = kCatmull4TapQ6[fx][1];
+    int wx2 = kCatmull4TapQ6[fx][2];
+    int wx3 = kCatmull4TapQ6[fx][3];
+
+    int s6 = 0;
+    if (fy == 0) {
+        uint row_off = ref_base + (uint)(iy * cw);
+        s6 = wx0 * (int)plane[row_off + (uint)x0] +
+             wx1 * (int)plane[row_off + (uint)x1] +
+             wx2 * (int)plane[row_off + (uint)x2] +
+             wx3 * (int)plane[row_off + (uint)x3];
+    } else {
+        int rv[4];
+        [unroll]
+        for (int r = 0; r < 4; ++r) {
+            int ry = clamp_i32(iy - 1 + r, 0, ch - 1);
+            uint row_off = ref_base + (uint)(ry * cw);
+            if (fx == 0) {
+                rv[r] = ((int)plane[row_off + (uint)x1]) << 6;
+            } else {
+                rv[r] = wx0 * (int)plane[row_off + (uint)x0] +
+                        wx1 * (int)plane[row_off + (uint)x1] +
+                        wx2 * (int)plane[row_off + (uint)x2] +
+                        wx3 * (int)plane[row_off + (uint)x3];
+            }
+        }
+        int sum = kCatmull4TapQ6[fy][0] * rv[0] +
+                  kCatmull4TapQ6[fy][1] * rv[1] +
+                  kCatmull4TapQ6[fy][2] * rv[2] +
+                  kCatmull4TapQ6[fy][3] * rv[3];
+        s6 = ((int)(sum + 32)) >> 6;
+    }
+    return clamp_i32(((int)(s6 + 32)) >> 6, 0, 255);
+}
+
+int2 load_mv16_qpel(int bx16, int by16) {
+    int cx = clamp_i32(bx16, 0, (int)(g_sb_cols * 2u) - 1);
+    int cy = clamp_i32(by16, 0, (int)g_sb_rows - 1);
+    uint sb_idx = (uint)cy * g_sb_cols + (uint)(cx >> 1);
+    int4 meta   = g_sb_meta[sb_idx];
+    int packed  = ((cx & 1) == 0) ? meta.x : meta.y;
+    return int2(unpack_lo_i16(packed), unpack_hi_i16(packed));
+}
+
+groupshared int gs_ref_blk[12][64];
+groupshared int gs_dsp_blk[8][64];
+
+// ==============================================================================
+// Pass 1: `cs_recon_idct_obmc` — Dispatch(sb_cols, sb_rows, 1) with [numthreads(64, 1, 1)]
+// ==============================================================================
+[numthreads(64, 1, 1)]
+void cs_recon_idct_obmc(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
+{
+    uint sbx = gid.x;
+    uint sby = gid.y;
+    if (sbx >= g_sb_cols || sby >= g_sb_rows) return;
+
+    uint tid    = tid3.x; // [0..63] = frequency rank `rk`!
+    uint sb_idx = sby * g_sb_cols + sbx;
+    int4 meta   = g_sb_meta[sb_idx];
+    uint flags  = (uint)meta.z;
+
+    bool is_intra     = (flags & 1u) != 0u;
+    bool is_dirty     = (flags & 2u) != 0u;
+    bool gmc_identity = (flags & 4u) != 0u;
+    uint ref_slot     = (flags >> 8u) & 7u;
+    if (ref_slot >= 5u) ref_slot = 0u;
+
+    uint luma_plane_sz = g_width * g_height;
+    uint uv_w          = g_width >> 1u;
+    uint uv_h          = g_height >> 1u;
+    uint uv_plane_sz   = uv_w * uv_h;
+
+    if (is_dirty) {
+        // Genuinely lost superblock (`state == Dirty`): copy fallback clean slot (0 residual)
+        uint src_y  = g_fallback_slot * luma_plane_sz;
+        uint dst_y  = g_cur_slot * luma_plane_sz;
+        for (uint p = tid; p < 512u; p += 64u) {
+            uint lx = sbx * 32u + (p & 31u);
+            uint ly = sby * 16u + (p >> 5u);
+            uint v  = u_slot_luma[src_y + ly * g_width + lx];
+            u_slot_luma[dst_y + ly * g_width + lx] = v;
+            u_disp_luma[ly * g_width + lx]         = v;
+        }
+        uint src_uv = g_fallback_slot * uv_plane_sz;
+        uint dst_uv = g_cur_slot * uv_plane_sz;
+        for (uint p = tid; p < 128u; p += 64u) {
+            uint ux = sbx * 16u + (p & 15u);
+            uint uy = sby * 8u  + (p >> 4u);
+            u_slot_cb[dst_uv + uy * uv_w + ux] = u_slot_cb[src_uv + uy * uv_w + ux];
+            u_slot_cr[dst_uv + uy * uv_w + ux] = u_slot_cr[src_uv + uy * uv_w + ux];
+        }
+        return;
+    }
+
+    // 1) Unpack & dequantize all 12 8x8 blocks (thread `tid` handles radial rank `rk = tid` across blocks!)
+    uint pos   = unpack_rank_pos(tid);
+    uint qbase = sb_idx * 384u;
+
+    // Luma blocks `b = 0..7`: `q_idx = (rk >> 2) * 32 + (rk & 3) * 8 + b`
+    uint g_y   = tid >> 2u;
+    uint lay_y = (g_y < 2u) ? 0u : ((g_y < 8u) ? 1u : 2u);
+    uint dy_q4 = (g_use_single_step != 0u)
+                     ? g_dy_l1_q4
+                     : ((tid == 0u) ? g_dy_dc_q4 : ((lay_y == 0u) ? g_dy_l0_q4 : ((lay_y == 1u) ? g_dy_l1_q4 : g_dy_l2_q4)));
+    uint y_pair_base = qbase + ((g_y * 32u + (tid & 3u) * 8u) >> 1u);
+
+    [unroll]
+    for (uint bp = 0u; bp < 4u; ++bp) {
+        int pair = g_q_packed[y_pair_base + bp];
+        int q0   = unpack_lo_i16(pair);
+        int q1   = unpack_hi_i16(pair);
+        int dq0  = dequant_exact_cs50(q0, dy_q4, g_theta_q16);
+        int dq1  = dequant_exact_cs50(q1, dy_q4, g_theta_q16);
+        gs_dsp_blk[bp * 2u + 0u][pos] = dq0;
+        gs_dsp_blk[bp * 2u + 1u][pos] = dq1;
+        bool drop_ref = (g_ref_excludes_l2 != 0u) && (lay_y == 2u);
+        gs_ref_blk[bp * 2u + 0u][pos] = drop_ref ? 0 : dq0;
+        gs_ref_blk[bp * 2u + 1u][pos] = drop_ref ? 0 : dq1;
+    }
+
+    // Chroma blocks `b_uv = 0..3` (`8..11`): `q_idx = (16 + (rk >> 3)) * 32 + (rk & 7) * 4 + b_uv`
+    uint g_uv   = 16u + (tid >> 3u);
+    uint lay_uv = (g_uv == 16u) ? 0u : ((g_uv < 20u) ? 1u : 2u);
+    uint duv_q4 = (g_use_single_step != 0u)
+                      ? g_dy_l1_q4
+                      : ((lay_uv == 0u) ? g_duv_l0_q4 : ((lay_uv == 1u) ? g_duv_l1_q4 : g_duv_l2_q4));
+    uint uv_pair_base = qbase + ((g_uv * 32u + (tid & 7u) * 4u) >> 1u);
+    bool drop_uv_ref  = (g_ref_excludes_l2 != 0u) && (lay_uv == 2u);
+
+    [unroll]
+    for (uint up = 0u; up < 2u; ++up) {
+        int pair = g_q_packed[uv_pair_base + up];
+        int q0   = drop_uv_ref ? 0 : unpack_lo_i16(pair);
+        int q1   = drop_uv_ref ? 0 : unpack_hi_i16(pair);
+        gs_ref_blk[8u + up * 2u + 0u][pos] = dequant_exact_cs50(q0, duv_q4, g_theta_q16);
+        gs_ref_blk[8u + up * 2u + 1u][pos] = dequant_exact_cs50(q1, duv_q4, g_theta_q16);
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    // Row 1D IDCT (`tid.x == 0` processes row `tid.y`)
-    if (tid.x == 0u) {
-        const uint r = tid.y * 8u;
-        int ro[8];
-        idct8_1d_int(gs_blk[r + 0u], gs_blk[r + 1u], gs_blk[r + 2u], gs_blk[r + 3u],
-                     gs_blk[r + 4u], gs_blk[r + 5u], gs_blk[r + 6u], gs_blk[r + 7u], 7, ro);
-        [unroll] for (uint c = 0u; c < 8u; ++c) gs_blk[r + c] = ro[c];
+    // 2) Column 1D Inverse E-DCT (`edct8x8.cpp` strictly executes Columns FIRST!)
+    //    `tid < 64`: map `b = tid >> 3` (`0..7`), `c = tid & 7` (`0..7`)
+    {
+        uint b = tid >> 3u;
+        uint c = tid & 7u;
+        int o0, o1, o2, o3, o4, o5, o6, o7;
+        idct8_1d_exact(gs_ref_blk[b][0u + c], gs_ref_blk[b][8u + c], gs_ref_blk[b][16u + c], gs_ref_blk[b][24u + c],
+                       gs_ref_blk[b][32u + c], gs_ref_blk[b][40u + c], gs_ref_blk[b][48u + c], gs_ref_blk[b][56u + c],
+                       o0, o1, o2, o3, o4, o5, o6, o7);
+        gs_ref_blk[b][0u + c] = o0; gs_ref_blk[b][8u + c]  = o1; gs_ref_blk[b][16u + c] = o2; gs_ref_blk[b][24u + c] = o3;
+        gs_ref_blk[b][32u + c]= o4; gs_ref_blk[b][40u + c] = o5; gs_ref_blk[b][48u + c] = o6; gs_ref_blk[b][56u + c] = o7;
+
+        idct8_1d_exact(gs_dsp_blk[b][0u + c], gs_dsp_blk[b][8u + c], gs_dsp_blk[b][16u + c], gs_dsp_blk[b][24u + c],
+                       gs_dsp_blk[b][32u + c], gs_dsp_blk[b][40u + c], gs_dsp_blk[b][48u + c], gs_dsp_blk[b][56u + c],
+                       o0, o1, o2, o3, o4, o5, o6, o7);
+        gs_dsp_blk[b][0u + c] = o0; gs_dsp_blk[b][8u + c]  = o1; gs_dsp_blk[b][16u + c] = o2; gs_dsp_blk[b][24u + c] = o3;
+        gs_dsp_blk[b][32u + c]= o4; gs_dsp_blk[b][40u + c] = o5; gs_dsp_blk[b][48u + c] = o6; gs_dsp_blk[b][56u + c] = o7;
+
+        if (tid < 32u) {
+            uint buv = 8u + (tid >> 3u);
+            idct8_1d_exact(gs_ref_blk[buv][0u + c], gs_ref_blk[buv][8u + c], gs_ref_blk[buv][16u + c], gs_ref_blk[buv][24u + c],
+                           gs_ref_blk[buv][32u + c], gs_ref_blk[buv][40u + c], gs_ref_blk[buv][48u + c], gs_ref_blk[buv][56u + c],
+                           o0, o1, o2, o3, o4, o5, o6, o7);
+            gs_ref_blk[buv][0u + c] = o0; gs_ref_blk[buv][8u + c]  = o1; gs_ref_blk[buv][16u + c] = o2; gs_ref_blk[buv][24u + c] = o3;
+            gs_ref_blk[buv][32u + c]= o4; gs_ref_blk[buv][40u + c] = o5; gs_ref_blk[buv][48u + c] = o6; gs_ref_blk[buv][56u + c] = o7;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Column 1D IDCT (`tid.y == 0` processes col `tid.x`)
-    if (tid.y == 0u) {
-        const uint c = tid.x;
-        int co[8];
-        idct8_1d_int(gs_blk[0u + c], gs_blk[8u + c], gs_blk[16u + c], gs_blk[24u + c],
-                     gs_blk[32u + c], gs_blk[40u + c], gs_blk[48u + c], gs_blk[56u + c], 12, co);
-        [unroll] for (uint r = 0u; r < 8u; ++r) gs_blk[r * 8u + c] = co[r];
+    // 3) Row 1D Inverse E-DCT (`prec = 2` -> `((int)(val + 2)) >> 2`, clamped to `[-32767, 32767]`)
+    {
+        uint b = tid >> 3u;
+        uint r = (tid & 7u) * 8u;
+        int o0, o1, o2, o3, o4, o5, o6, o7;
+        idct8_1d_exact(gs_ref_blk[b][r + 0u], gs_ref_blk[b][r + 1u], gs_ref_blk[b][r + 2u], gs_ref_blk[b][r + 3u],
+                       gs_ref_blk[b][r + 4u], gs_ref_blk[b][r + 5u], gs_ref_blk[b][r + 6u], gs_ref_blk[b][r + 7u],
+                       o0, o1, o2, o3, o4, o5, o6, o7);
+        gs_ref_blk[b][r + 0u] = clamp_i32(((int)(o0 + 2)) >> 2, -32767, 32767);
+        gs_ref_blk[b][r + 1u] = clamp_i32(((int)(o1 + 2)) >> 2, -32767, 32767);
+        gs_ref_blk[b][r + 2u] = clamp_i32(((int)(o2 + 2)) >> 2, -32767, 32767);
+        gs_ref_blk[b][r + 3u] = clamp_i32(((int)(o3 + 2)) >> 2, -32767, 32767);
+        gs_ref_blk[b][r + 4u] = clamp_i32(((int)(o4 + 2)) >> 2, -32767, 32767);
+        gs_ref_blk[b][r + 5u] = clamp_i32(((int)(o5 + 2)) >> 2, -32767, 32767);
+        gs_ref_blk[b][r + 6u] = clamp_i32(((int)(o6 + 2)) >> 2, -32767, 32767);
+        gs_ref_blk[b][r + 7u] = clamp_i32(((int)(o7 + 2)) >> 2, -32767, 32767);
+
+        idct8_1d_exact(gs_dsp_blk[b][r + 0u], gs_dsp_blk[b][r + 1u], gs_dsp_blk[b][r + 2u], gs_dsp_blk[b][r + 3u],
+                       gs_dsp_blk[b][r + 4u], gs_dsp_blk[b][r + 5u], gs_dsp_blk[b][r + 6u], gs_dsp_blk[b][r + 7u],
+                       o0, o1, o2, o3, o4, o5, o6, o7);
+        gs_dsp_blk[b][r + 0u] = clamp_i32(((int)(o0 + 2)) >> 2, -32767, 32767);
+        gs_dsp_blk[b][r + 1u] = clamp_i32(((int)(o1 + 2)) >> 2, -32767, 32767);
+        gs_dsp_blk[b][r + 2u] = clamp_i32(((int)(o2 + 2)) >> 2, -32767, 32767);
+        gs_dsp_blk[b][r + 3u] = clamp_i32(((int)(o3 + 2)) >> 2, -32767, 32767);
+        gs_dsp_blk[b][r + 4u] = clamp_i32(((int)(o4 + 2)) >> 2, -32767, 32767);
+        gs_dsp_blk[b][r + 5u] = clamp_i32(((int)(o5 + 2)) >> 2, -32767, 32767);
+        gs_dsp_blk[b][r + 6u] = clamp_i32(((int)(o6 + 2)) >> 2, -32767, 32767);
+        gs_dsp_blk[b][r + 7u] = clamp_i32(((int)(o7 + 2)) >> 2, -32767, 32767);
+
+        if (tid < 32u) {
+            uint buv = 8u + (tid >> 3u);
+            idct8_1d_exact(gs_ref_blk[buv][r + 0u], gs_ref_blk[buv][r + 1u], gs_ref_blk[buv][r + 2u], gs_ref_blk[buv][r + 3u],
+                           gs_ref_blk[buv][r + 4u], gs_ref_blk[buv][r + 5u], gs_ref_blk[buv][r + 6u], gs_ref_blk[buv][r + 7u],
+                           o0, o1, o2, o3, o4, o5, o6, o7);
+            gs_ref_blk[buv][r + 0u] = clamp_i32(((int)(o0 + 2)) >> 2, -32767, 32767);
+            gs_ref_blk[buv][r + 1u] = clamp_i32(((int)(o1 + 2)) >> 2, -32767, 32767);
+            gs_ref_blk[buv][r + 2u] = clamp_i32(((int)(o2 + 2)) >> 2, -32767, 32767);
+            gs_ref_blk[buv][r + 3u] = clamp_i32(((int)(o3 + 2)) >> 2, -32767, 32767);
+            gs_ref_blk[buv][r + 4u] = clamp_i32(((int)(o4 + 2)) >> 2, -32767, 32767);
+            gs_ref_blk[buv][r + 5u] = clamp_i32(((int)(o5 + 2)) >> 2, -32767, 32767);
+            gs_ref_blk[buv][r + 6u] = clamp_i32(((int)(o6 + 2)) >> 2, -32767, 32767);
+            gs_ref_blk[buv][r + 7u] = clamp_i32(((int)(o7 + 2)) >> 2, -32767, 32767);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    const bool is_intra = (flags & 1u) != 0u;
-    const uint ref_base = g_prev_slot * g_width * g_height;
-    const int  pred_y   = is_intra ? 128 : int(load_u8_plane(g_slot_luma, ref_base + py * g_width + px));
-    const int  rec_y    = clamp(pred_y + gs_blk[k], 0, 255);
+    // 4) 14-Bit `obmc_luma_block_16x16_14b` + Residual Add across all 512 Luma pixels (8 px/thread)
+    uint ref_y_base = ref_slot * luma_plane_sz;
+    uint cur_y_base = g_cur_slot * luma_plane_sz;
+    int  W          = (int)g_width;
+    int  H          = (int)g_height;
 
-    if (py < g_visible_height) {
-        const uint uv_idx  = g_cur_slot * (g_width >> 1u) * (g_height >> 1u) + (py >> 1u) * (g_width >> 1u) + (px >> 1u);
-        const int  cb      = int(load_u8_plane(g_slot_cb, uv_idx)) - 128;
-        const int  cr      = int(load_u8_plane(g_slot_cr, uv_idx)) - 128;
-        // Full-range BT.709 integer matrix (`>> 8`) directly to `DXGI_FORMAT_B8G8R8A8_UNORM` (`RWTexture2D` swizzles RGBA->BGRA)
-        const int  r8      = clamp(rec_y + ((403 * cr + 128) >> 8), 0, 255);
-        const int  g8      = clamp(rec_y - ((48 * cb + 120 * cr + 128) >> 8), 0, 255);
-        const int  b8      = clamp(rec_y + ((475 * cb + 128) >> 8), 0, 255);
-        g_out_bgra[uint2(px, py)] = float4(r8 / 255.0f, g8 / 255.0f, b8 / 255.0f, 1.0f);
+    for (uint p = tid; p < 512u; p += 64u) {
+        uint lx   = p & 31u;
+        uint ly   = p >> 5u;
+        uint sub  = lx >> 4u; // 0 = left 16x16, 1 = right 16x16
+        int  x    = (int)(sbx * 32u + lx);
+        int  y    = (int)(sby * 16u + ly);
+        int  pred = 128;
+
+        if (!is_intra) {
+            int  bx16 = (int)(sbx * 2u + sub);
+            int  by16 = (int)sby;
+            int2 mc   = load_mv16_qpel(bx16,     by16);
+            int2 ml   = load_mv16_qpel(bx16 - 1, by16);
+            int2 mr   = load_mv16_qpel(bx16 + 1, by16);
+            int2 mt   = load_mv16_qpel(bx16,     by16 - 1);
+            int2 mb   = load_mv16_qpel(bx16,     by16 + 1);
+
+            bool all_z = (mc.x == 0 && mc.y == 0) && (ml.x == 0 && ml.y == 0) &&
+                         (mr.x == 0 && mr.y == 0) && (mt.x == 0 && mt.y == 0) &&
+                         (mb.x == 0 && mb.y == 0);
+            if (gmc_identity && all_z) {
+                pred = (int)u_slot_luma[ref_y_base + (uint)(y * W + x)];
+            } else {
+                uint c16 = lx & 15u;
+                uint r16 = ly;
+                int  wl  = kWlLumaQ8[c16];
+                int  wr  = kWlLumaQ8[15u - c16];
+                int  wt  = kWlLumaQ8[r16];
+                int  wb  = kWlLumaQ8[15u - r16];
+                int  wc  = 256 - (wl + wr + wt + wb);
+
+                int gx_q4 = x << 4;
+                int gy_q4 = y << 4;
+                int acc   = wc * sample_4tap_luma_q4_s6(ref_y_base, W, H, gx_q4 + (mc.x << 2), gy_q4 + (mc.y << 2));
+                if (wl != 0) acc += wl * sample_4tap_luma_q4_s6(ref_y_base, W, H, gx_q4 + (ml.x << 2), gy_q4 + (ml.y << 2));
+                if (wr != 0) acc += wr * sample_4tap_luma_q4_s6(ref_y_base, W, H, gx_q4 + (mr.x << 2), gy_q4 + (mr.y << 2));
+                if (wt != 0) acc += wt * sample_4tap_luma_q4_s6(ref_y_base, W, H, gx_q4 + (mt.x << 2), gy_q4 + (mt.y << 2));
+                if (wb != 0) acc += wb * sample_4tap_luma_q4_s6(ref_y_base, W, H, gx_q4 + (mb.x << 2), gy_q4 + (mb.y << 2));
+                pred = (int)clamp_u8_i32(((int)(acc + 8192)) >> 14);
+            }
+        }
+
+        uint blk_id  = (ly >> 3u) * 4u + (lx >> 3u);
+        uint in_blk  = (ly & 7u) * 8u + (lx & 7u);
+        uint rec_ref = clamp_u8_i32(pred + gs_ref_blk[blk_id][in_blk]);
+        uint rec_dsp = clamp_u8_i32(pred + gs_dsp_blk[blk_id][in_blk]);
+        uint idx_px  = (uint)(y * W + x);
+        u_slot_luma[cur_y_base + idx_px] = rec_ref;
+        u_disp_luma[idx_px]              = rec_dsp;
+    }
+
+    // 5) Chroma Cb & Cr (`16x8` each = 128 px, 2 px/thread)
+    uint ref_uv_base = ref_slot * uv_plane_sz;
+    uint cur_uv_base = g_cur_slot * uv_plane_sz;
+    int  CW          = (int)uv_w;
+    int  CH          = (int)uv_h;
+    for (uint p = tid; p < 128u; p += 64u) {
+        uint ux  = p & 15u;
+        uint uy  = p >> 4u;
+        uint sub = ux >> 3u;
+        int  cx  = (int)(sbx * 16u + ux);
+        int  cy  = (int)(sby * 8u  + uy);
+
+        int pred_cb = 128, pred_cr = 128;
+        if (!is_intra) {
+            int2 mv   = load_mv16_qpel((int)(sbx * 2u + sub), (int)sby);
+            int  xq4  = (cx << 4) + (mv.x << 1); // Luma 1/4-pel == Chroma 1/8-pel == 2/16-pel
+            int  yq4  = (cy << 4) + (mv.y << 1);
+            pred_cb   = sample_4tap_chroma_q4_u8(u_slot_cb, ref_uv_base, CW, CH, xq4, yq4);
+            pred_cr   = sample_4tap_chroma_q4_u8(u_slot_cr, ref_uv_base, CW, CH, xq4, yq4);
+        }
+
+        uint in_blk = uy * 8u + (ux & 7u);
+        uint uv_idx = cur_uv_base + (uint)(cy * CW + cx);
+        u_slot_cb[uv_idx] = clamp_u8_i32(pred_cb + gs_ref_blk[8u + sub][in_blk]);
+        u_slot_cr[uv_idx] = clamp_u8_i32(pred_cr + gs_ref_blk[10u + sub][in_blk]);
+    }
+}
+
+bool is_sb_deblockable_at(uint px, uint py) {
+    uint sb_idx = (py >> 4u) * g_sb_cols + (px >> 5u);
+    uint flags  = (uint)g_sb_meta[sb_idx].z;
+    return (flags & 2u) == 0u; // Dirty == bit 1 (`Pending == CleanConfirmed` are both deblockable per T09!)
+}
+
+void filter_edge_4px(inout uint up0, inout uint uq0, uint up1, uint uq1, int beta, int half_beta, int tc) {
+    int p1 = (int)up1, p0 = (int)up0, q0 = (int)uq0, q1 = (int)uq1;
+    if (abs(p0 - q0) < beta && abs(p1 - p0) < half_beta && abs(q1 - q0) < half_beta) {
+        int raw_d = ((int)(9 * (q0 - p0) - 3 * (q1 - p1) + 8)) >> 4;
+        int d     = clamp_i32(raw_d, -tc, tc);
+        up0 = clamp_u8_i32(p0 + d);
+        uq0 = clamp_u8_i32(q0 - d);
+    }
+}
+
+// ==============================================================================
+// Pass 2 (Strictly FIRST deblock pass): Vertical 8x8 edges `x = 8, 16, ..., W - 8`
+//   Dispatch((height + 63) / 64, (width / 8) - 1, 1) with [numthreads(64, 1, 1)]
+//   Different `gid.y` edges are 8 pixels apart ({6,7,8,9} vs {14,15,16,17}) => 100% disjoint!
+// ==============================================================================
+[numthreads(64, 1, 1)]
+void cs_deblock_pass_v(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
+{
+    uint y = gid.x * 64u + tid3.x;
+    uint x = (gid.y + 1u) * 8u;
+    if (y >= g_height || (x + 2u) > g_width) return;
+
+    if (!is_sb_deblockable_at(x - 1u, y) || !is_sb_deblockable_at(x, y)) return;
+
+    int beta      = max(4, (int)((g_frame_delta_q4 * 22u + 128u) >> 8u));
+    int tc        = max(1, (int)((g_frame_delta_q4 * 5u  + 128u) >> 8u));
+    int half_beta = beta >> 1;
+
+    uint row_ref = g_cur_slot * g_width * g_height + y * g_width;
+    {
+        uint p1 = u_slot_luma[row_ref + x - 2u];
+        uint p0 = u_slot_luma[row_ref + x - 1u];
+        uint q0 = u_slot_luma[row_ref + x];
+        uint q1 = u_slot_luma[row_ref + x + 1u];
+        filter_edge_4px(p0, q0, p1, q1, beta, half_beta, tc);
+        u_slot_luma[row_ref + x - 1u] = p0;
+        u_slot_luma[row_ref + x]      = q0;
+    }
+
+    if (g_ref_excludes_l2 != 0u) {
+        uint row_dsp = y * g_width;
+        uint p1 = u_disp_luma[row_dsp + x - 2u];
+        uint p0 = u_disp_luma[row_dsp + x - 1u];
+        uint q0 = u_disp_luma[row_dsp + x];
+        uint q1 = u_disp_luma[row_dsp + x + 1u];
+        filter_edge_4px(p0, q0, p1, q1, beta, half_beta, tc);
+        u_disp_luma[row_dsp + x - 1u] = p0;
+        u_disp_luma[row_dsp + x]      = q0;
+    } else {
+        uint row_dsp = y * g_width;
+        u_disp_luma[row_dsp + x - 1u] = u_slot_luma[row_ref + x - 1u];
+        u_disp_luma[row_dsp + x]      = u_slot_luma[row_ref + x];
+    }
+}
+
+// ==============================================================================
+// Pass 3 (Strictly SECOND deblock pass + Zero-Copy BT.709 BGRA8 Output):
+//   Horizontal 8x8 edges `y = 8, 16, ..., H - 8` + disjoint row-strip BGRA8 write!
+//   Dispatch((width + 63) / 64, (height / 8) - 1, 1) with [numthreads(64, 1, 1)]
+// ==============================================================================
+[numthreads(64, 1, 1)]
+void cs_deblock_pass_h_to_bgra(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
+{
+    uint x      = gid.x * 64u + tid3.x;
+    uint strip  = gid.y;
+    uint y_edge = (strip + 1u) * 8u;
+    if (x >= g_width || (y_edge + 2u) > g_height) return;
+
+    bool skip_edge = false;
+    if (g_batch_height_px > 0 && ((int)y_edge % g_batch_height_px) == 0) skip_edge = true;
+    if (g_eff_y_clean >= 0 && (int)y_edge == g_eff_y_clean) skip_edge = true;
+    if (!is_sb_deblockable_at(x, y_edge - 1u) || !is_sb_deblockable_at(x, y_edge)) skip_edge = true;
+
+    uint slot_base = g_cur_slot * g_width * g_height;
+    if (!skip_edge) {
+        int beta      = max(4, (int)((g_frame_delta_q4 * 22u + 128u) >> 8u));
+        int tc        = max(1, (int)((g_frame_delta_q4 * 5u  + 128u) >> 8u));
+        int half_beta = beta >> 1;
+
+        uint im2 = (y_edge - 2u) * g_width + x;
+        uint im1 = (y_edge - 1u) * g_width + x;
+        uint i0  =  y_edge       * g_width + x;
+        uint ip1 = (y_edge + 1u) * g_width + x;
+
+        uint p1 = u_slot_luma[slot_base + im2];
+        uint p0 = u_slot_luma[slot_base + im1];
+        uint q0 = u_slot_luma[slot_base + i0];
+        uint q1 = u_slot_luma[slot_base + ip1];
+        filter_edge_4px(p0, q0, p1, q1, beta, half_beta, tc);
+        u_slot_luma[slot_base + im1] = p0;
+        u_slot_luma[slot_base + i0]  = q0;
+
+        if (g_ref_excludes_l2 != 0u) {
+            uint dp1 = u_disp_luma[im2];
+            uint dp0 = u_disp_luma[im1];
+            uint dq0 = u_disp_luma[i0];
+            uint dq1 = u_disp_luma[ip1];
+            filter_edge_4px(dp0, dq0, dp1, dq1, beta, half_beta, tc);
+            u_disp_luma[im1] = dp0;
+            u_disp_luma[i0]  = dq0;
+        } else {
+            u_disp_luma[im1] = p0;
+            u_disp_luma[i0]  = q0;
+        }
+    }
+
+    // Emit Full-Range BT.709 BGRA8 over the disjoint strip owned by `strip`:
+    //   strip == 0              -> y in [0 .. 11]
+    //   0 < strip < num_strips-1-> y in [y_edge - 4 .. y_edge + 3]
+    //   strip == num_strips - 1 -> y in [y_edge - 4 .. g_height - 1]
+    uint num_strips = (g_height >> 3u) - 1u;
+    uint y_begin    = (strip == 0u) ? 0u : (y_edge - 4u);
+    uint y_end      = (strip + 1u == num_strips) ? g_height : (y_edge + 4u);
+    uint uv_w       = g_width >> 1u;
+    uint uv_base    = g_cur_slot * uv_w * (g_height >> 1u);
+
+    for (uint y = y_begin; y < y_end && y < g_visible_height; ++y) {
+        int yv = (int)((g_ref_excludes_l2 != 0u) ? u_disp_luma[y * g_width + x]
+                                                 : u_slot_luma[slot_base + y * g_width + x]);
+        uint uv_idx = uv_base + (y >> 1u) * uv_w + (x >> 1u);
+        int cb = (int)u_slot_cb[uv_idx] - 128;
+        int cr = (int)u_slot_cr[uv_idx] - 128;
+
+        int r8 = clamp_i32(yv + (((int)(403 * cr + 128)) >> 8), 0, 255);
+        int g8 = clamp_i32(yv - (((int)(48 * cb + 120 * cr + 128)) >> 8), 0, 255);
+        int b8 = clamp_i32(yv + (((int)(475 * cb + 128)) >> 8), 0, 255);
+        u_out_bgra[uint2(x, y)] = float4((float)r8 / 255.0f, (float)g8 / 255.0f, (float)b8 / 255.0f, 1.0f);
     }
 }

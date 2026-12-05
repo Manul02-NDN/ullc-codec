@@ -26,6 +26,7 @@ if(APPLE OR WIN32)
   set(_ULLC_DEFAULT_BENCH ON)
 endif()
 option(ULLC_BUILD_GPU_BENCH "Build standalone CPU/GPU microbenchmarks (Gate M2/M3/M5)" ${_ULLC_DEFAULT_BENCH})
+option(ULLC_BUILD_D3D11_RECEIVER "Build Gate M5 WIN32 D3D11 HLSL CS 5.0 zero-copy receiver engine" ${WIN32})
 
 find_package(Threads REQUIRED)
 
@@ -237,5 +238,40 @@ if(UNIX OR WIN32)
       NAME ullc_burst_probe_loopback_smoke
       COMMAND /bin/sh -c "$<TARGET_FILE:ullc_burst_probe_rx> --port 51299 --timeout-sec 5 & RX_PID=$!; sleep 0.2; $<TARGET_FILE:ullc_burst_probe_tx> --dst 127.0.0.1 --port 51299 --smoke; wait $RX_PID"
     )
+  endif()
+endif()
+
+# ==============================================================================
+# 7. Gate M5 Direct3D 11 HLSL CS 5.0 Zero-Copy Receiver Engine (`ullc_d3d11_receiver`)
+#    Kept strictly optional & WIN32-only so `lanvid_core` (iOS/Android) stays pure!
+# ==============================================================================
+if(WIN32 AND ULLC_BUILD_D3D11_RECEIVER)
+  add_library(ullc_d3d11_receiver STATIC
+    libullc/src/receiver/d3d11_receiver_win32.cpp
+  )
+  add_library(ULLC::d3d11_receiver ALIAS ullc_d3d11_receiver)
+  set_target_properties(ullc_d3d11_receiver PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(ullc_d3d11_receiver PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libullc/include>
+    $<INSTALL_INTERFACE:include>
+  )
+  if(MSVC)
+    target_compile_options(ullc_d3d11_receiver PRIVATE /W4 /WX /wd4324 /permissive-)
+  else()
+    target_compile_options(ullc_d3d11_receiver PRIVATE -Wall -Wextra -Werror)
+  endif()
+  target_link_libraries(ullc_d3d11_receiver PUBLIC ullc d3d11 dxgi d3dcompiler)
+
+  if(ULLC_BUILD_TESTS)
+    add_executable(ullc_test_d3d11_m5
+      bench_gpu/host/test_d3d11_receiver_m5.cpp
+    )
+    if(MSVC)
+      target_compile_options(ullc_test_d3d11_m5 PRIVATE /W4 /WX /wd4324 /permissive-)
+    else()
+      target_compile_options(ullc_test_d3d11_m5 PRIVATE -Wall -Wextra -Werror)
+    endif()
+    target_link_libraries(ullc_test_d3d11_m5 PRIVATE ullc_d3d11_receiver)
+    add_test(NAME ullc_test_d3d11_m5 COMMAND ullc_test_d3d11_m5)
   endif()
 endif()

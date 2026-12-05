@@ -1822,25 +1822,53 @@ void test_t26_shared_tdma_phase_grid_and_obs_tally_registry() {
     obs_reg.update_obs_tally(20u, 2u, t0);
     obs_reg.update_obs_tally(10u, 1u, t0); // Preview only -> stays `PreviewOffAir` on radio EDCA
 
+    // Subtask 4.2 Free-Running Camera VSync Observation:
+    //   - Camera 20 (`ProgramOnAir`): b0 arrives at `2000 us` -> `\psi_prog = 2000 us` -> MUST get `tx_hold_delay_us = 0`!
+    //   - Camera 10 (`PreviewOffAir`, colliding!): b0 arrives at `3500 us` (`|\psi_10 - \psi_prog| = 1500 <= 4500 us`) -> gets `tx_hold_delay_us in [500..5000 us]`!
+    //   - Camera 30 (`PreviewOffAir`, non-colliding!): b0 arrives at `10000 us` (`|\psi_30 - \psi_prog| = 8000 > 4500 us`) -> MUST get `tx_hold_delay_us = 0`!
+    mon_reg.observe_batch0_arrival(20u, 2'000'000ULL,  0u, t0, 16667u);
+    obs_reg.observe_batch0_arrival(10u, 3'500'000ULL,  0u, t0, 16667u);
+    obs_reg.observe_batch0_arrival(30u, 10'000'000ULL, 0u, t0, 16667u);
+
     const auto a10 = obs_reg.compute_assignment(10u, t0, 16667u);
     const auto a20 = mon_reg.compute_assignment(20u, t0, 16667u);
     const auto a30 = obs_reg.compute_assignment(30u, t0, 16667u);
 
     ULLC_CHECK(a10.active_count == 3u && a20.active_count == 3u && a30.active_count == 3u);
-    ULLC_CHECK(a10.phase_offset_us == 0u);
-    ULLC_CHECK(a20.phase_offset_us == 5555u);
-    ULLC_CHECK(a30.phase_offset_us == 11111u);
     ULLC_CHECK(a20.effective_tally == TallyState::ProgramOnAir);
     ULLC_CHECK(a10.effective_tally == TallyState::PreviewOffAir);
+    ULLC_CHECK(a30.effective_tally == TallyState::PreviewOffAir);
+    // Strict Gate M5.2 invariants:
+    ULLC_CHECK(a20.tx_hold_delay_us == 0u); // ProgramOnAir NEVER held!
+    ULLC_CHECK(a10.tx_hold_delay_us >= 500u && a10.tx_hold_delay_us <= 5000u); // Colliding PreviewOffAir shifted clear of [2000..6500 us]!
+    ULLC_CHECK(a30.tx_hold_delay_us == 0u); // Non-colliding PreviewOffAir untouched!
+
+    // Verify feedback-free stability: on next frame, Camera 10 arrives delayed by `a10.tx_hold_delay_us` (`3500 + hold`),
+    // and `observe_batch0_arrival` subtracts `applied_hold_us` so `tx_hold_delay_us` does NOT oscillate to 0!
+    obs_reg.observe_batch0_arrival(10u, (3500ULL + a10.tx_hold_delay_us) * 1000ULL,
+                                   static_cast<uint16_t>(a10.tx_hold_delay_us), t0 + 16'667'000ULL, 16667u);
+    const auto a10_f2 = obs_reg.compute_assignment(10u, t0 + 16'667'000ULL, 16667u);
+    ULLC_CHECK(a10_f2.tx_hold_delay_us == a10.tx_hold_delay_us);
+
+    // Verify `CapacityPacedTxQueue::set_quasi_tdma_hold` unconditionally zeros hold when `ProgramOnAir`!
+    CapacityPacedTxQueue pacer_test{};
+    pacer_test.set_quasi_tdma_hold(4000u, TallyState::ProgramOnAir, 1'000'000LL);
+    ULLC_CHECK(pacer_test.active_hold_delay_us() == 0u && !pacer_test.is_holding_for_tdma(1'100'000LL));
+    pacer_test.set_quasi_tdma_hold(a10.tx_hold_delay_us, TallyState::PreviewOffAir, 1'000'000LL);
+    ULLC_CHECK(pacer_test.active_hold_delay_us() == a10.tx_hold_delay_us && pacer_test.is_holding_for_tdma(1'100'000LL));
+
+    // Verify Dual-GPU `obs_required_luid` publication across SHM
+    obs_reg.publish_obs_required_luid(0x000000010000ABCDULL, t0);
+    ULLC_CHECK(mon_reg.query_obs_required_luid(t0) == 0x000000010000ABCDULL);
 
     // Simulate process 1001 (`obs64.exe`) crashing while Monitor (`2002`) keeps heartbeating at `t0 + 600 ms` (> 500 ms stale!)
     const uint64_t t_after_crash = t0 + 600'000'000ULL;
     mon_reg.heartbeat_stream_owner(20u, t_after_crash, 2002u);
     const auto a20_solo = mon_reg.compute_assignment(20u, t_after_crash, 16667u);
-    ULLC_CHECK(a20_solo.active_count == 1u && a20_solo.phase_offset_us == 0u);
+    ULLC_CHECK(a20_solo.active_count == 1u && a20_solo.tx_hold_delay_us == 0u);
 
-    std::printf("[PASS] T26: test_t26_shared_tdma_phase_grid_and_obs_tally_registry (3-cam phi=[%u, %u, %u] us, cross-app Tally=ON_AIR, stale eviction->1 cam)\n",
-                a10.phase_offset_us, a20.phase_offset_us, a30.phase_offset_us);
+    std::printf("[PASS] T26: test_t26_vsync_quasi_tdma_and_obs_luid_registry (ON_AIR hold=%u us, Colliding PVW hold=%u us, Clear PVW hold=%u us, LUID=OK)\n",
+                a20.tx_hold_delay_us, a10.tx_hold_delay_us, a30.tx_hold_delay_us);
 }
 
 } // namespace

@@ -1,0 +1,1037 @@
+#if defined(_WIN32)
+
+#include "ullc/d3d11_receiver.hpp"
+#include "ullc/detail/ullc_recon_cs50_hlsl.hpp"
+#include "ullc/udp_transport.hpp"
+
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace ullc {
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+inline uint64_t mono_qpc_ns() noexcept {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+inline uint64_t pack_luid(LUID l) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(l.HighPart)) << 32u) |
+           static_cast<uint64_t>(l.LowPart);
+}
+
+inline uint32_t read_u32_le(const uint8_t* p) noexcept {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
+}
+
+inline uint16_t read_u16_le(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(uint16_t(p[0]) | (uint16_t(p[1]) << 8u));
+}
+
+inline std::array<uint8_t, 64> build_pos_of_rank_lut() noexcept {
+    std::array<int, 64> order{};
+    for (int i = 0; i < 64; ++i) order[size_t(i)] = i;
+    std::sort(order.begin(), order.end(), [](int a, int b) {
+        const int ua = a / 8, va = a % 8, ub = b / 8, vb = b % 8;
+        const int da = ua * ua + va * va, db = ub * ub + vb * vb;
+        return (da != db) ? (da < db) : (a < b);
+    });
+    std::array<uint8_t, 64> out{};
+    for (size_t rk = 0; rk < 64u; ++rk) {
+        out[rk] = static_cast<uint8_t>(order[rk]);
+    }
+    return out;
+}
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+struct alignas(16) ReconCBufferCpu {
+    uint32_t width;
+    uint32_t height;
+    uint32_t visible_height;
+    uint32_t sb_cols;
+
+    uint32_t sb_rows;
+    uint32_t cur_slot;
+    uint32_t fallback_slot;
+    uint32_t theta_q16;
+
+    uint32_t dy_dc_q4;
+    uint32_t dy_l0_q4;
+    uint32_t dy_l1_q4;
+    uint32_t dy_l2_q4;
+
+    uint32_t duv_l0_q4;
+    uint32_t duv_l1_q4;
+    uint32_t duv_l2_q4;
+    uint32_t frame_delta_q4;
+
+    int32_t  batch_height_px;
+    int32_t  eff_y_clean;
+    uint32_t ref_excludes_l2;
+    uint32_t use_single_step;
+
+    uint32_t pos_of_rank_words[16];
+};
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+struct SbMetaGpu {
+    int32_t mv0_packed;
+    int32_t mv1_packed;
+    int32_t flags_and_slot;
+    int32_t reserved;
+};
+
+constexpr uint32_t kUllcHelloMagic = 0x49484C55u; // "ULHI" optional sender ctrl-port + applied_hold_us beacon
+
+} // namespace
+
+struct UllcD3d11ReceiverEngine::Impl {
+    uint32_t    width_          = 0u;
+    uint32_t    aligned_height_ = 0u;
+    uint32_t    visible_height_ = 0u;
+    uint32_t    sb_cols_        = 0u;
+    uint32_t    sb_rows_        = 0u;
+    uint64_t    adapter_luid_   = 0ull;
+    std::string adapter_desc_{};
+
+    ComPtr<ID3D11Device>              dev_;
+    ComPtr<ID3D11DeviceContext>       ctx_;
+    ComPtr<ID3D11ComputeShader>       cs_recon_;
+    ComPtr<ID3D11ComputeShader>       cs_deblock_v_;
+    ComPtr<ID3D11ComputeShader>       cs_deblock_h_;
+    ComPtr<ID3D11Buffer>              cb_params_;
+
+    ComPtr<ID3D11Buffer>              buf_q_packed_;
+    ComPtr<ID3D11ShaderResourceView>  srv_q_packed_;
+    ComPtr<ID3D11Buffer>              buf_sb_meta_;
+    ComPtr<ID3D11ShaderResourceView>  srv_sb_meta_;
+
+    ComPtr<ID3D11Buffer>              buf_slot_y_;
+    ComPtr<ID3D11UnorderedAccessView> uav_slot_y_;
+    ComPtr<ID3D11Buffer>              buf_slot_cb_;
+    ComPtr<ID3D11UnorderedAccessView> uav_slot_cb_;
+    ComPtr<ID3D11Buffer>              buf_slot_cr_;
+    ComPtr<ID3D11UnorderedAccessView> uav_slot_cr_;
+    ComPtr<ID3D11Buffer>              buf_disp_y_;
+    ComPtr<ID3D11UnorderedAccessView> uav_disp_y_;
+
+    // Staging readback buffers (created lazily for `T25` silicon test / hash audit)
+    ComPtr<ID3D11Buffer>              stg_y_;
+    ComPtr<ID3D11Buffer>              stg_uv_;
+
+    bool                                               direct_shared_uav_ = false;
+    ComPtr<ID3D11Texture2D>                            internal_uav_tex_;
+    ComPtr<ID3D11UnorderedAccessView>                  internal_uav_view_;
+    std::array<ComPtr<ID3D11Texture2D>, 3>             shared_tex_{};
+    std::array<ComPtr<ID3D11UnorderedAccessView>, 3>   shared_uav_{};
+    std::array<uint64_t, 3>                            shared_kmt_handles_{0ull, 0ull, 0ull};
+    uint32_t                                           ring_cursor_ = 0u;
+
+    ComPtr<ID3D11Query> query_event_;
+    ComPtr<ID3D11Query> query_disjoint_;
+    ComPtr<ID3D11Query> query_ts_start_;
+    ComPtr<ID3D11Query> query_ts_end_;
+
+    std::vector<int32_t>   cpu_q_upload_;
+    std::vector<SbMetaGpu> cpu_meta_upload_;
+    std::array<uint32_t, 16> packed_pos_lut_{};
+
+    // Live session coordination state
+    UllcD3d11ReceiverConfig  cfg_{};
+    UllcStreamOwnerMutex     owner_mutex_{};
+    UllcSharedFrameRing      shm_ring_{};
+    UllcSharedTdmaRegistry   tdma_reg_{};
+    std::atomic<bool>        running_{false};
+    std::atomic<uint8_t>     local_obs_tally_{0u};
+    std::thread              rx_thread_;
+
+    mutable std::mutex       stats_mu_;
+    UllcD3d11ReceiverStats   stats_{};
+
+    bool compile_cs(const char* entry, ComPtr<ID3D11ComputeShader>& out_cs) {
+        ComPtr<ID3DBlob> code, errs;
+        const HRESULT hr = ::D3DCompile(
+            detail::kUllcReconCs50Hlsl,
+            std::strlen(detail::kUllcReconCs50Hlsl),
+            "ullc_recon_cs50.hlsl",
+            nullptr,
+            nullptr,
+            entry,
+            "cs_5_0",
+            D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS,
+            0,
+            &code,
+            &errs);
+        if (FAILED(hr) || !code) {
+            if (errs) {
+                std::fprintf(stderr, "[ullc_d3d11] HLSL compile failed (%s): %s\n",
+                             entry, static_cast<const char*>(errs->GetBufferPointer()));
+            }
+            return false;
+        }
+        return SUCCEEDED(dev_->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &out_cs));
+    }
+
+    bool create_structured_srv(uint32_t elem_bytes, uint32_t elem_count,
+                               ComPtr<ID3D11Buffer>& out_buf,
+                               ComPtr<ID3D11ShaderResourceView>& out_srv) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth           = elem_bytes * elem_count;
+        bd.Usage               = D3D11_USAGE_DEFAULT;
+        bd.BindFlags           = D3D11_BIND_SHADER_RESOURCE;
+        bd.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        bd.StructureByteStride = elem_bytes;
+        if (FAILED(dev_->CreateBuffer(&bd, nullptr, &out_buf))) return false;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format              = DXGI_FORMAT_UNKNOWN;
+        sd.ViewDimension       = D3D11_SRV_DIMENSION_BUFFER;
+        sd.Buffer.FirstElement = 0;
+        sd.Buffer.NumElements  = elem_count;
+        return SUCCEEDED(dev_->CreateShaderResourceView(out_buf.Get(), &sd, &out_srv));
+    }
+
+    bool create_structured_uav(uint32_t elem_count,
+                               ComPtr<ID3D11Buffer>& out_buf,
+                               ComPtr<ID3D11UnorderedAccessView>& out_uav) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth           = 4u * elem_count;
+        bd.Usage               = D3D11_USAGE_DEFAULT;
+        bd.BindFlags           = D3D11_BIND_UNORDERED_ACCESS;
+        bd.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        bd.StructureByteStride = 4u;
+        std::vector<uint32_t> init_mid(elem_count, 128u);
+        D3D11_SUBRESOURCE_DATA init_data{init_mid.data(), 0, 0};
+        if (FAILED(dev_->CreateBuffer(&bd, &init_data, &out_buf))) return false;
+
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format              = DXGI_FORMAT_UNKNOWN;
+        ud.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.FirstElement = 0;
+        ud.Buffer.NumElements  = elem_count;
+        return SUCCEEDED(dev_->CreateUnorderedAccessView(out_buf.Get(), &ud, &out_uav));
+    }
+
+    bool init_d3d11_resources(uint32_t width, uint32_t visible_height, uint64_t required_luid) {
+        dev_.Reset();
+        ctx_.Reset();
+
+        width_          = (width + 31u) & ~31u;
+        visible_height_ = visible_height;
+        aligned_height_ = (visible_height + 15u) & ~15u;
+        sb_cols_        = width_ / 32u;
+        sb_rows_        = aligned_height_ / 16u;
+
+        const auto pos_lut = build_pos_of_rank_lut();
+        for (size_t w = 0; w < 16u; ++w) {
+            packed_pos_lut_[w] = uint32_t(pos_lut[w * 4u + 0u])
+                               | (uint32_t(pos_lut[w * 4u + 1u]) << 8u)
+                               | (uint32_t(pos_lut[w * 4u + 2u]) << 16u)
+                               | (uint32_t(pos_lut[w * 4u + 3u]) << 24u);
+        }
+
+        ComPtr<IDXGIFactory1> fac1;
+        if (FAILED(::CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(fac1.GetAddressOf())))) {
+            return false;
+        }
+
+        ComPtr<IDXGIAdapter1> chosen_adapter;
+        if (required_luid != 0ull) {
+            for (UINT i = 0;; ++i) {
+                ComPtr<IDXGIAdapter1> cand;
+                if (fac1->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(cand->GetDesc1(&desc)) && pack_luid(desc.AdapterLuid) == required_luid) {
+                    chosen_adapter = cand;
+                    break;
+                }
+            }
+        }
+
+        if (!chosen_adapter) {
+            ComPtr<IDXGIFactory6> fac6;
+            if (SUCCEEDED(fac1.As(&fac6))) {
+                (void)fac6->EnumAdapterByGpuPreference(
+                    0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                    __uuidof(IDXGIAdapter1),
+                    reinterpret_cast<void**>(chosen_adapter.GetAddressOf()));
+            }
+        }
+
+        if (!chosen_adapter) {
+            SIZE_T best_vram = 0;
+            for (UINT i = 0;; ++i) {
+                ComPtr<IDXGIAdapter1> cand;
+                if (fac1->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(cand->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                    if (!chosen_adapter || desc.DedicatedVideoMemory > best_vram) {
+                        best_vram      = desc.DedicatedVideoMemory;
+                        chosen_adapter = cand;
+                    }
+                }
+            }
+        }
+        if (!chosen_adapter) return false;
+
+        DXGI_ADAPTER_DESC1 adesc{};
+        (void)chosen_adapter->GetDesc1(&adesc);
+        adapter_luid_ = pack_luid(adesc.AdapterLuid);
+        char utf8_name[256]{};
+        ::WideCharToMultiByte(CP_UTF8, 0, adesc.Description, -1, utf8_name, sizeof(utf8_name), nullptr, nullptr);
+        adapter_desc_ = utf8_name;
+
+        const D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        D3D_FEATURE_LEVEL got_fl = D3D_FEATURE_LEVEL_11_0;
+        const HRESULT hr_dev = ::D3D11CreateDevice(
+            chosen_adapter.Get(),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            fls,
+            2u,
+            D3D11_SDK_VERSION,
+            &dev_,
+            &got_fl,
+            &ctx_);
+        if (FAILED(hr_dev) || !dev_ || !ctx_) return false;
+
+        if (!compile_cs("cs_recon_idct_obmc", cs_recon_) ||
+            !compile_cs("cs_deblock_pass_v", cs_deblock_v_) ||
+            !compile_cs("cs_deblock_pass_h_to_bgra", cs_deblock_h_)) {
+            return false;
+        }
+
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = sizeof(ReconCBufferCpu);
+        cbd.Usage     = D3D11_USAGE_DEFAULT;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(dev_->CreateBuffer(&cbd, nullptr, &cb_params_))) return false;
+
+        const uint32_t total_sb   = sb_cols_ * sb_rows_;
+        const uint32_t luma_px    = width_ * aligned_height_;
+        const uint32_t chroma_px  = (width_ / 2u) * (aligned_height_ / 2u);
+
+        if (!create_structured_srv(4u, total_sb * 384u, buf_q_packed_, srv_q_packed_)) return false;
+        if (!create_structured_srv(sizeof(SbMetaGpu), total_sb, buf_sb_meta_, srv_sb_meta_)) return false;
+
+        if (!create_structured_uav(kReferenceSlotCount * luma_px, buf_slot_y_, uav_slot_y_)) return false;
+        if (!create_structured_uav(kReferenceSlotCount * chroma_px, buf_slot_cb_, uav_slot_cb_)) return false;
+        if (!create_structured_uav(kReferenceSlotCount * chroma_px, buf_slot_cr_, uav_slot_cr_)) return false;
+        if (!create_structured_uav(luma_px, buf_disp_y_, uav_disp_y_)) return false;
+
+        cpu_q_upload_.resize(size_t(total_sb) * 384u, 0);
+        cpu_meta_upload_.resize(total_sb, SbMetaGpu{});
+
+        // Create 3-slot `D3D11_RESOURCE_MISC_SHARED` (`DXGI_FORMAT_B8G8R8A8_UNORM`) texture ring (32-bit KMT handles!)
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width            = width_;
+        td.Height           = visible_height_;
+        td.MipLevels        = 1u;
+        td.ArraySize        = 1u;
+        td.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1u;
+        td.Usage            = D3D11_USAGE_DEFAULT;
+        td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+        td.MiscFlags        = D3D11_RESOURCE_MISC_SHARED;
+
+        direct_shared_uav_ = true;
+        for (size_t i = 0; i < 3u; ++i) {
+            if (FAILED(dev_->CreateTexture2D(&td, nullptr, &shared_tex_[i])) ||
+                FAILED(dev_->CreateUnorderedAccessView(shared_tex_[i].Get(), nullptr, &shared_uav_[i]))) {
+                direct_shared_uav_ = false;
+                break;
+            }
+        }
+
+        if (!direct_shared_uav_) {
+            for (size_t i = 0; i < 3u; ++i) {
+                shared_uav_[i].Reset();
+                shared_tex_[i].Reset();
+            }
+            D3D11_TEXTURE2D_DESC utd = td;
+            utd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            utd.MiscFlags = 0u;
+            if (FAILED(dev_->CreateTexture2D(&utd, nullptr, &internal_uav_tex_)) ||
+                FAILED(dev_->CreateUnorderedAccessView(internal_uav_tex_.Get(), nullptr, &internal_uav_view_))) {
+                return false;
+            }
+
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            for (size_t i = 0; i < 3u; ++i) {
+                if (FAILED(dev_->CreateTexture2D(&td, nullptr, &shared_tex_[i]))) return false;
+            }
+        }
+
+        for (size_t i = 0; i < 3u; ++i) {
+            ComPtr<IDXGIResource> dxgi_res;
+            HANDLE h_shared = nullptr;
+            if (FAILED(shared_tex_[i].As(&dxgi_res)) || FAILED(dxgi_res->GetSharedHandle(&h_shared)) || !h_shared) {
+                return false;
+            }
+            shared_kmt_handles_[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h_shared));
+        }
+
+        D3D11_QUERY_DESC qev{D3D11_QUERY_EVENT, 0u};
+        D3D11_QUERY_DESC qdj{D3D11_QUERY_TIMESTAMP_DISJOINT, 0u};
+        D3D11_QUERY_DESC qts{D3D11_QUERY_TIMESTAMP, 0u};
+        if (FAILED(dev_->CreateQuery(&qev, &query_event_)) ||
+            FAILED(dev_->CreateQuery(&qdj, &query_disjoint_)) ||
+            FAILED(dev_->CreateQuery(&qts, &query_ts_start_)) ||
+            FAILED(dev_->CreateQuery(&qts, &query_ts_end_))) {
+            return false;
+        }
+        return true;
+    }
+};
+
+UllcD3d11ReceiverEngine::UllcD3d11ReceiverEngine() : impl_(std::make_unique<Impl>()) {}
+
+UllcD3d11ReceiverEngine::~UllcD3d11ReceiverEngine() {
+    stop();
+}
+
+uint64_t UllcD3d11ReceiverEngine::query_device_luid(void* id3d11_device_ptr) noexcept {
+    if (!id3d11_device_ptr) return 0ull;
+    auto* dev = static_cast<ID3D11Device*>(id3d11_device_ptr);
+    ComPtr<IDXGIDevice> dxgi_dev;
+    if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(dxgi_dev.GetAddressOf())))) {
+        return 0ull;
+    }
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgi_dev->GetAdapter(&adapter)) || !adapter) return 0ull;
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(adapter->GetDesc(&desc))) return 0ull;
+    return pack_luid(desc.AdapterLuid);
+}
+
+bool UllcD3d11ReceiverEngine::init_gpu_only(uint32_t width, uint32_t visible_height, uint64_t required_luid) {
+    return impl_->init_d3d11_resources(width, visible_height, required_luid);
+}
+
+bool UllcD3d11ReceiverEngine::upload_seed_slot_yuv(uint32_t slot,
+                                                   const uint8_t* y_plane,
+                                                   const uint8_t* cb_plane,
+                                                   const uint8_t* cr_plane) {
+    if (!impl_->dev_ || slot >= uint32_t(kReferenceSlotCount) || !y_plane) return false;
+    const uint32_t luma_px   = impl_->width_ * impl_->aligned_height_;
+    const uint32_t chroma_px = (impl_->width_ / 2u) * (impl_->aligned_height_ / 2u);
+
+    std::vector<uint32_t> tmp_y(luma_px, 128u);
+    for (uint32_t i = 0; i < luma_px; ++i) tmp_y[i] = y_plane[i];
+    D3D11_BOX box_y{slot * luma_px * 4u, 0u, 0u, (slot + 1u) * luma_px * 4u, 1u, 1u};
+    impl_->ctx_->UpdateSubresource(impl_->buf_slot_y_.Get(), 0u, &box_y, tmp_y.data(), 0u, 0u);
+
+    if (cb_plane && cr_plane) {
+        std::vector<uint32_t> tmp_cb(chroma_px, 128u), tmp_cr(chroma_px, 128u);
+        for (uint32_t i = 0; i < chroma_px; ++i) {
+            tmp_cb[i] = cb_plane[i];
+            tmp_cr[i] = cr_plane[i];
+        }
+        D3D11_BOX box_uv{slot * chroma_px * 4u, 0u, 0u, (slot + 1u) * chroma_px * 4u, 1u, 1u};
+        impl_->ctx_->UpdateSubresource(impl_->buf_slot_cb_.Get(), 0u, &box_uv, tmp_cb.data(), 0u, 0u);
+        impl_->ctx_->UpdateSubresource(impl_->buf_slot_cr_.Get(), 0u, &box_uv, tmp_cr.data(), 0u, 0u);
+    }
+    return true;
+}
+
+bool UllcD3d11ReceiverEngine::reconstruct_frame_gpu(
+    std::span<const QuantizedSuperblock> frame_sbs,
+    const ReferenceSlotBank* slot_bank,
+    uint32_t cur_slot,
+    uint32_t fallback_slot,
+    uint16_t frame_delta_q4,
+    int32_t  batch_height_px,
+    int32_t  eff_y_clean,
+    bool     ref_excludes_l2,
+    bool     gmc_identity,
+    bool     use_single_step,
+    double&  out_gpu_us,
+    uint64_t& out_shared_handle)
+{
+    const uint32_t total_sb = impl_->sb_cols_ * impl_->sb_rows_;
+    if (!impl_->dev_ || frame_sbs.size() < total_sb || cur_slot >= 5u || fallback_slot >= 5u) return false;
+
+    // 1) Pack quantized coefficients & superblock metadata into contiguous upload arrays
+    for (uint32_t sb = 0u; sb < total_sb; ++sb) {
+        const QuantizedSuperblock& qsb = frame_sbs[sb];
+        const bool is_dirty = slot_bank && (slot_bank->state(int(cur_slot), int(sb)) == SuperblockCleanState::Dirty);
+
+        int32_t* dst_q = &impl_->cpu_q_upload_[size_t(sb) * 384u];
+        if (!is_dirty) {
+            for (uint32_t p = 0u; p < 384u; ++p) {
+                const uint32_t lo = static_cast<uint16_t>(qsb.q[p * 2u + 0u]);
+                const uint32_t hi = static_cast<uint16_t>(qsb.q[p * 2u + 1u]);
+                dst_q[p] = static_cast<int32_t>(lo | (hi << 16u));
+            }
+        }
+
+        const uint32_t mv0 = uint32_t(uint16_t(qsb.mv_diff_qpel[0])) | (uint32_t(uint16_t(qsb.mv_diff_qpel[1])) << 16u);
+        const uint32_t mv1 = uint32_t(uint16_t(qsb.mv_diff_qpel[2])) | (uint32_t(uint16_t(qsb.mv_diff_qpel[3])) << 16u);
+        const uint32_t flg = (qsb.is_intra ? 1u : 0u)
+                           | (is_dirty ? 2u : 0u)
+                           | (gmc_identity ? 4u : 0u)
+                           | ((uint32_t(qsb.ref_slot) & 7u) << 8u);
+        impl_->cpu_meta_upload_[sb] = SbMetaGpu{int32_t(mv0), int32_t(mv1), int32_t(flg), 0};
+    }
+
+    impl_->ctx_->UpdateSubresource(impl_->buf_q_packed_.Get(), 0u, nullptr, impl_->cpu_q_upload_.data(), 0u, 0u);
+    impl_->ctx_->UpdateSubresource(impl_->buf_sb_meta_.Get(), 0u, nullptr, impl_->cpu_meta_upload_.data(), 0u, 0u);
+
+    const uint16_t base_freq_q4 = static_cast<uint16_t>(
+        std::clamp<uint32_t>(uint32_t(frame_delta_q4) * 32u, 1u, 65535u));
+
+    ReconCBufferCpu cb{};
+    cb.width           = impl_->width_;
+    cb.height          = impl_->aligned_height_;
+    cb.visible_height  = impl_->visible_height_;
+    cb.sb_cols         = impl_->sb_cols_;
+    cb.sb_rows         = impl_->sb_rows_;
+    cb.cur_slot        = cur_slot;
+    cb.fallback_slot   = fallback_slot;
+    cb.theta_q16       = kDefaultCentroidThetaQ16;
+    cb.dy_dc_q4        = scale_step_q4(base_freq_q4, kDcStepScaleQ8);
+    cb.dy_l0_q4        = scale_step_q4(base_freq_q4, kLumaLayerScaleQ8[0]);
+    cb.dy_l1_q4        = use_single_step ? base_freq_q4 : scale_step_q4(base_freq_q4, kLumaLayerScaleQ8[1]);
+    cb.dy_l2_q4        = scale_step_q4(base_freq_q4, kLumaLayerScaleQ8[2]);
+    cb.duv_l0_q4       = scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[0]);
+    cb.duv_l1_q4       = scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[1]);
+    cb.duv_l2_q4       = scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[2]);
+    cb.frame_delta_q4  = frame_delta_q4;
+    cb.batch_height_px = batch_height_px;
+    cb.eff_y_clean     = eff_y_clean;
+    cb.ref_excludes_l2 = ref_excludes_l2 ? 1u : 0u;
+    cb.use_single_step = use_single_step ? 1u : 0u;
+    for (size_t i = 0; i < 16u; ++i) cb.pos_of_rank_words[i] = impl_->packed_pos_lut_[i];
+
+    impl_->ctx_->UpdateSubresource(impl_->cb_params_.Get(), 0u, nullptr, &cb, 0u, 0u);
+
+    const uint32_t out_ring = impl_->ring_cursor_ % 3u;
+    impl_->ring_cursor_     = (impl_->ring_cursor_ + 1u) % 3u;
+
+    ID3D11Buffer* cbs[1] = {impl_->cb_params_.Get()};
+    ID3D11ShaderResourceView* srvs[2] = {impl_->srv_q_packed_.Get(), impl_->srv_sb_meta_.Get()};
+    ID3D11UnorderedAccessView* bgra_uav = impl_->direct_shared_uav_
+                                              ? impl_->shared_uav_[out_ring].Get()
+                                              : impl_->internal_uav_view_.Get();
+    ID3D11UnorderedAccessView* uavs[5] = {
+        impl_->uav_slot_y_.Get(),
+        impl_->uav_slot_cb_.Get(),
+        impl_->uav_slot_cr_.Get(),
+        impl_->uav_disp_y_.Get(),
+        bgra_uav
+    };
+
+    impl_->ctx_->Begin(impl_->query_disjoint_.Get());
+    impl_->ctx_->End(impl_->query_ts_start_.Get());
+
+    impl_->ctx_->CSSetConstantBuffers(0u, 1u, cbs);
+    impl_->ctx_->CSSetShaderResources(0u, 2u, srvs);
+    impl_->ctx_->CSSetUnorderedAccessViews(0u, 5u, uavs, nullptr);
+
+    // Dispatch 1: Dequant + Col->Row E-IDCT + 14-bit ExactOBMC
+    impl_->ctx_->CSSetShader(impl_->cs_recon_.Get(), nullptr, 0u);
+    impl_->ctx_->Dispatch(impl_->sb_cols_, impl_->sb_rows_, 1u);
+
+    // Dispatch 2 (Global UAV barrier automatically enforced by D3D11 runtime): Pass V Vertical 8x8 Deblock
+    impl_->ctx_->CSSetShader(impl_->cs_deblock_v_.Get(), nullptr, 0u);
+    impl_->ctx_->Dispatch((impl_->aligned_height_ + 63u) / 64u, (impl_->width_ / 8u) - 1u, 1u);
+
+    // Dispatch 3 (Global UAV barrier automatically enforced by D3D11 runtime): Pass H Horizontal Deblock + BT.709 BGRA8
+    impl_->ctx_->CSSetShader(impl_->cs_deblock_h_.Get(), nullptr, 0u);
+    impl_->ctx_->Dispatch((impl_->width_ + 63u) / 64u, (impl_->aligned_height_ / 8u) - 1u, 1u);
+
+    // Unbind UAVs before optional in-VRAM CopyResource / cross-process consumption
+    ID3D11UnorderedAccessView* null_uavs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    impl_->ctx_->CSSetUnorderedAccessViews(0u, 5u, null_uavs, nullptr);
+
+    if (!impl_->direct_shared_uav_) {
+        impl_->ctx_->CopyResource(impl_->shared_tex_[out_ring].Get(), impl_->internal_uav_tex_.Get());
+    }
+
+    impl_->ctx_->End(impl_->query_ts_end_.Get());
+    impl_->ctx_->End(impl_->query_disjoint_.Get());
+    impl_->ctx_->End(impl_->query_event_.Get());
+    impl_->ctx_->Flush();
+
+    // Wait for GPU completion so `shared_tex_[out_ring]` is 100% immutable when published (`0` KeyedMutex needed!)
+    BOOL ev_done = FALSE;
+    while (impl_->ctx_->GetData(impl_->query_event_.Get(), &ev_done, sizeof(ev_done), 0u) == S_FALSE) {
+        ::SwitchToThread();
+    }
+
+    out_gpu_us = 0.0;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+    while (impl_->ctx_->GetData(impl_->query_disjoint_.Get(), &dj, sizeof(dj), 0u) == S_FALSE) {}
+    if (!dj.Disjoint && dj.Frequency > 0ull) {
+        UINT64 t0 = 0ull, t1 = 0ull;
+        if (impl_->ctx_->GetData(impl_->query_ts_start_.Get(), &t0, sizeof(t0), 0u) == S_OK &&
+            impl_->ctx_->GetData(impl_->query_ts_end_.Get(), &t1, sizeof(t1), 0u) == S_OK && t1 >= t0) {
+            out_gpu_us = (static_cast<double>(t1 - t0) * 1e6) / static_cast<double>(dj.Frequency);
+        }
+    }
+
+    out_shared_handle = impl_->shared_kmt_handles_[out_ring];
+    return true;
+}
+
+bool UllcD3d11ReceiverEngine::readback_slot_yuv(uint32_t slot,
+                                                std::vector<uint8_t>& out_y,
+                                                std::vector<uint8_t>& out_cb,
+                                                std::vector<uint8_t>& out_cr) {
+    if (!impl_->dev_ || slot >= 5u) return false;
+    const uint32_t luma_px   = impl_->width_ * impl_->aligned_height_;
+    const uint32_t chroma_px = (impl_->width_ / 2u) * (impl_->aligned_height_ / 2u);
+
+    if (!impl_->stg_y_) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth      = luma_px * 4u;
+        bd.Usage          = D3D11_USAGE_STAGING;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(impl_->dev_->CreateBuffer(&bd, nullptr, &impl_->stg_y_))) return false;
+    }
+    if (!impl_->stg_uv_) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth      = chroma_px * 4u;
+        bd.Usage          = D3D11_USAGE_STAGING;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(impl_->dev_->CreateBuffer(&bd, nullptr, &impl_->stg_uv_))) return false;
+    }
+
+    auto read_plane = [&](ID3D11Buffer* src_buf, ID3D11Buffer* stg, uint32_t count, std::vector<uint8_t>& dst) -> bool {
+        D3D11_BOX box{slot * count * 4u, 0u, 0u, (slot + 1u) * count * 4u, 1u, 1u};
+        impl_->ctx_->CopySubresourceRegion(stg, 0u, 0u, 0u, 0u, src_buf, 0u, &box);
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (FAILED(impl_->ctx_->Map(stg, 0u, D3D11_MAP_READ, 0u, &map))) return false;
+        const auto* words = static_cast<const uint32_t*>(map.pData);
+        dst.resize(count);
+        for (uint32_t i = 0u; i < count; ++i) dst[i] = static_cast<uint8_t>(words[i] & 0xFFu);
+        impl_->ctx_->Unmap(stg, 0u);
+        return true;
+    };
+
+    return read_plane(impl_->buf_slot_y_.Get(), impl_->stg_y_.Get(), luma_px, out_y) &&
+           read_plane(impl_->buf_slot_cb_.Get(), impl_->stg_uv_.Get(), chroma_px, out_cb) &&
+           read_plane(impl_->buf_slot_cr_.Get(), impl_->stg_uv_.Get(), chroma_px, out_cr);
+}
+
+bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
+    stop();
+    impl_->cfg_ = cfg;
+
+    if (!impl_->tdma_reg_.open()) return false;
+    const uint64_t now0 = mono_qpc_ns();
+    uint64_t target_luid = cfg.obs_required_luid;
+    if (cfg.is_obs_host && target_luid != 0ull) {
+        impl_->tdma_reg_.publish_obs_required_luid(target_luid, now0);
+    } else if (target_luid == 0ull) {
+        target_luid = impl_->tdma_reg_.query_obs_required_luid(now0);
+    }
+
+    if (!impl_->init_d3d11_resources(cfg.width, cfg.visible_height, target_luid)) {
+        return false;
+    }
+    if (!impl_->owner_mutex_.open(cfg.stream_id, cfg.shm_tag_suffix.c_str())) return false;
+    if (!impl_->shm_ring_.open(cfg.stream_id, cfg.shm_tag_suffix.c_str())) return false;
+
+    {
+        std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+        impl_->stats_              = UllcD3d11ReceiverStats{};
+        impl_->stats_.adapter_luid = impl_->adapter_luid_;
+    }
+
+    impl_->running_.store(true, std::memory_order_release);
+    impl_->rx_thread_ = std::thread([this]() {
+        configure_realtime_pacer_thread();
+        HighResSubMsSleeper sleeper{};
+
+        Win32UdpIocpRxPool rx_pool{};
+        bool sock_open = false;
+
+        ReferenceSlotBank slot_bank(int(impl_->width_), int(impl_->aligned_height_));
+        EwRlcDecoder fec_dec{};
+        AlfFrameRxTracker rx_trk{};
+        const uint32_t total_sb = impl_->sb_cols_ * impl_->sb_rows_;
+        std::vector<QuantizedSuperblock> cur_sbs(total_sb);
+        std::vector<AlfPacket> recovered_pkts;
+        recovered_pkts.reserve(16u);
+
+        bool     has_cur_frame      = false;
+        uint32_t cur_frame_id       = 0u;
+        uint16_t cur_delta_q4       = 160u;
+        int16_t  cur_eff_y_clean    = -1;
+        bool     cur_is_anchor      = false;
+        bool     cur_ref_excl_l2    = false;
+        uint64_t cur_b0_rx_ns       = 0ull;
+        uint64_t cur_first_rx_ns    = 0ull;
+        uint64_t cur_echo_tx_ns     = 0ull;
+        uint16_t cur_applied_hold   = 0u;
+        uint32_t prev_clean_slot    = 0u;
+        uint32_t rolling_inter_slot = 1u;
+        size_t   cur_l2_rx_cnt      = 0u;
+        bool     have_peer          = false;
+        sockaddr_in ctrl_peer{};
+
+        auto finalize_current_frame = [&](uint64_t now_ns) {
+            if (!has_cur_frame) return;
+            const uint32_t dst_slot = cur_is_anchor ? 0u : rolling_inter_slot;
+            if (!cur_is_anchor) {
+                rolling_inter_slot = (rolling_inter_slot % 4u) + 1u; // cycle slots 1..4, keep slot 0 as S_anchor!
+            }
+
+            // Update slot_bank states from `rx_trk` (`Pending/CleanConfirmed` vs `Dirty`)
+            uint16_t clean_cnt = 0u;
+            for (uint32_t sb = 0u; sb < total_sb; ++sb) {
+                const bool u0_ok = rx_trk.has_layer(sb, SubbandLayer::L0_Base);
+                const bool u1_ok = rx_trk.has_layer(sb, SubbandLayer::L1_Mid);
+                const bool u2_ok = cur_ref_excl_l2 || rx_trk.has_layer(sb, SubbandLayer::L2_Detail);
+                if (u0_ok && u1_ok && u2_ok) {
+                    slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::CleanConfirmed);
+                    ++clean_cnt;
+                } else {
+                    slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::Dirty);
+                }
+            }
+
+            double gpu_us = 0.0;
+            uint64_t shared_h = 0ull;
+            if (reconstruct_frame_gpu(cur_sbs, &slot_bank, dst_slot, prev_clean_slot,
+                                      cur_delta_q4, kDefaultBatchHeightPx, cur_eff_y_clean,
+                                      cur_ref_excl_l2, true, false, gpu_us, shared_h)) {
+                if (clean_cnt == total_sb) {
+                    prev_clean_slot = dst_slot;
+                }
+
+                UllcShmRingLayout* rhdr = impl_->shm_ring_.raw_header();
+                if (rhdr) {
+                    rhdr->listen_port       = impl_->cfg_.listen_port;
+                    rhdr->adapter_luid_low  = static_cast<uint32_t>(impl_->adapter_luid_ & 0xFFFFFFFFull);
+                    rhdr->adapter_luid_high = static_cast<int32_t>(impl_->adapter_luid_ >> 32u);
+                }
+
+                UllcSharedGpuSlot pub{};
+                pub.dxgi_shared_handle = shared_h;
+                pub.capture_ts_ns      = cur_echo_tx_ns;
+                pub.width              = impl_->width_;
+                pub.height             = impl_->visible_height_;
+                pub.dxgi_format        = 87u; // DXGI_FORMAT_B8G8R8A8_UNORM
+                pub.protocol_frame_id  = cur_frame_id;
+                pub.clean_sbs          = clean_cnt;
+                pub.total_sbs          = static_cast<uint16_t>(total_sb);
+                pub.flags              = (cur_is_anchor ? 1u : 0u) | (cur_ref_excl_l2 ? 2u : 0u);
+                impl_->shm_ring_.publish_gpu_frame(pub, now_ns);
+
+                uint64_t slot_hash = 0ull;
+                if (impl_->cfg_.compute_slot_hash) {
+                    std::vector<uint8_t> ry, rcb, rcr;
+                    if (readback_slot_yuv(dst_slot, ry, rcb, rcr)) {
+                        slot_hash = ReferenceSlotBank::fnv1a_hash64(ry);
+                    }
+                }
+
+                // Update SHM Quasi-TDMA & OBS Tally and send duplex `QoS2 CS6 C(t)` feedback!
+                impl_->tdma_reg_.heartbeat_stream_owner(impl_->cfg_.stream_id, now_ns);
+                if (cur_b0_rx_ns != 0ull) {
+                    impl_->tdma_reg_.observe_batch0_arrival(impl_->cfg_.stream_id, cur_b0_rx_ns, cur_applied_hold, now_ns);
+                }
+                const auto assign = impl_->tdma_reg_.compute_assignment(impl_->cfg_.stream_id, now_ns);
+
+                bool sent_c = false;
+                if (have_peer && sock_open) {
+                    UllcCtrlFeedbackWire fb{};
+                    fb.acked_frame_id   = cur_frame_id;
+                    fb.stream_id        = impl_->cfg_.stream_id;
+                    fb.acked_slot       = static_cast<uint8_t>(dst_slot);
+                    fb.tally_on_air     = (assign.effective_tally == TallyState::ProgramOnAir) ? 1u : 0u;
+                    fb.clean_sb_count   = clean_cnt;
+                    fb.lost_l2_pkts     = (cur_l2_rx_cnt == 0u && !cur_ref_excl_l2) ? 1u : 0u;
+                    fb.tx_hold_delay_us = assign.tx_hold_delay_us;
+                    fb.echo_tx_ns       = cur_echo_tx_ns;
+                    fb.rx_slot_fnv1a64  = slot_hash;
+                    {
+                        std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                        fb.rx_frames_total = static_cast<uint32_t>(impl_->stats_.frames_reconstructed + 1ull);
+                        fb.fec_recovered   = static_cast<uint32_t>(impl_->stats_.fec_recovered_pkts);
+                    }
+                    uint8_t wire_c[48]{};
+                    serialize_ctrl_feedback(fb, wire_c);
+                    sent_c = rx_pool.send_ctrl_cs6(ctrl_peer, wire_c, sizeof(wire_c));
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                    ++impl_->stats_.frames_reconstructed;
+                    if (sent_c) ++impl_->stats_.ctrl_cs6_sent;
+                    impl_->stats_.qos2_cs6_active     = rx_pool.qos2_active();
+                    impl_->stats_.last_gpu_recon_us   = gpu_us;
+                    impl_->stats_.last_clean_sbs      = clean_cnt;
+                    impl_->stats_.active_tdma_hold_us = assign.tx_hold_delay_us;
+                    impl_->stats_.effective_tally     = (assign.effective_tally == TallyState::ProgramOnAir) ? 1u : 0u;
+                    if (slot_hash != 0ull) impl_->stats_.last_slot_fnv1a64 = slot_hash;
+                }
+            }
+            has_cur_frame = false;
+        };
+
+        auto begin_new_frame = [&](uint32_t fid, uint64_t rx_ns) {
+            has_cur_frame   = true;
+            cur_frame_id    = fid;
+            cur_b0_rx_ns    = 0ull;
+            cur_first_rx_ns = rx_ns;
+            cur_l2_rx_cnt   = 0u;
+            std::fill(cur_sbs.begin(), cur_sbs.end(), QuantizedSuperblock{});
+            rx_trk.reset();
+            fec_dec.reset_frame(fid);
+        };
+
+        auto ingest_alf = [&](std::span<const uint8_t> dgram, uint64_t rx_ns) {
+            if (dgram.size() < kAlfHeaderBytes) return;
+            const uint32_t fid = read_u32_le(dgram.data() + 4u);
+            if (!has_cur_frame) {
+                begin_new_frame(fid, rx_ns);
+            } else if (fid > cur_frame_id) {
+                finalize_current_frame(rx_ns);
+                begin_new_frame(fid, rx_ns);
+            } else if (fid < cur_frame_id) {
+                return; // stale late packet from already-rendered frame
+            }
+
+            cur_delta_q4    = read_u16_le(dgram.data() + 12u);
+            cur_eff_y_clean = static_cast<int16_t>(read_u16_le(dgram.data() + 14u));
+            const uint8_t flg = dgram[19];
+            cur_is_anchor   = (flg & 1u) != 0u;
+            cur_ref_excl_l2 = unpack_alf_ref_excludes_l2(flg);
+            if ((dgram[16] & 0x0Fu) == 0u && cur_b0_rx_ns == 0ull) {
+                cur_b0_rx_ns = rx_ns;
+            }
+            if (unpack_alf_layer(flg) == SubbandLayer::L2_Detail) {
+                ++cur_l2_rx_cnt;
+            }
+
+            const uint64_t d0 = mono_qpc_ns();
+            (void)decode_alf_packet_rans4(dgram, 8u, cur_sbs, nullptr, 0, &rx_trk);
+            const double dec_us = static_cast<double>(mono_qpc_ns() - d0) * 1e-3;
+            {
+                std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                impl_->stats_.last_rans_dec_us = dec_us;
+            }
+        };
+
+        std::array<Win32UdpIocpRxPool::ReceivedDatagram, Win32UdpIocpRxPool::kMaxBatch> batch{};
+        bool was_secondary = true;
+
+        while (impl_->running_.load(std::memory_order_acquire)) {
+            const uint64_t now_ns = mono_qpc_ns();
+
+            if (impl_->cfg_.is_obs_host && impl_->cfg_.obs_required_luid != 0ull) {
+                impl_->tdma_reg_.publish_obs_required_luid(impl_->cfg_.obs_required_luid, now_ns);
+            } else if (!impl_->cfg_.is_obs_host) {
+                // Dual-GPU Yield Rule (`Audit §1`): if `obs64.exe` launched on discrete GPU with a different LUID,
+                // yield Primary ownership immediately and re-init D3D11 on OBS's physical GPU!
+                const uint64_t req_luid = impl_->tdma_reg_.query_obs_required_luid(now_ns);
+                if (req_luid != 0ull && req_luid != impl_->adapter_luid_) {
+                    if (sock_open) { rx_pool.close(); sock_open = false; }
+                    impl_->owner_mutex_.release();
+                    (void)impl_->owner_mutex_.open(impl_->cfg_.stream_id, impl_->cfg_.shm_tag_suffix.c_str());
+                    (void)impl_->init_d3d11_resources(impl_->cfg_.width, impl_->cfg_.visible_height, req_luid);
+                    {
+                        std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                        impl_->stats_.adapter_luid = impl_->adapter_luid_;
+                        impl_->stats_.is_primary   = false;
+                    }
+                    was_secondary = true;
+                    sleeper.sleep_ns(3'000'000ULL);
+                    continue;
+                }
+            }
+
+            const uint8_t obs_lvl = impl_->local_obs_tally_.load(std::memory_order_relaxed);
+            if (impl_->cfg_.is_obs_host) {
+                impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, obs_lvl, now_ns);
+            }
+
+            if (!impl_->owner_mutex_.is_primary()) {
+                const uint64_t t_try = mono_qpc_ns();
+                const auto el = impl_->owner_mutex_.try_acquire_primary();
+                if (el == OwnerElectionResult::SecondaryConsumer) {
+                    was_secondary = true;
+                    sleeper.sleep_ns(1'500'000ULL); // 1.5 ms Secondary poll -> < 5 ms takeover on Primary crash!
+                    continue;
+                }
+
+                // Elected Primary (or took over via `WAIT_ABANDONED`!) — bind UDP socket immediately!
+                for (int retry = 0; retry < 10 && !sock_open; ++retry) {
+                    if (rx_pool.open(impl_->cfg_.listen_port)) {
+                        sock_open = true;
+                        break;
+                    }
+                    sleeper.sleep_ns(1'000'000ULL);
+                }
+                const double to_ms = static_cast<double>(mono_qpc_ns() - t_try) * 1e-6;
+                {
+                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                    impl_->stats_.is_primary = sock_open;
+                    if (el == OwnerElectionResult::PrimaryTakenOverAbandoned || was_secondary) {
+                        if (el == OwnerElectionResult::PrimaryTakenOverAbandoned) {
+                            ++impl_->stats_.takeover_events;
+                        }
+                        impl_->stats_.last_takeover_ms = to_ms;
+                    }
+                }
+                was_secondary = false;
+            }
+
+            if (!sock_open) {
+                sleeper.sleep_ns(2'000'000ULL);
+                continue;
+            }
+
+            const size_t got = rx_pool.reap_batch(batch, 2u);
+            const uint64_t rx_ns = mono_qpc_ns();
+            if (got == 0u) {
+                // Partial-frame deadline: if a frame's tail packet was lost, finalize after 6.5 ms so video never freezes!
+                if (has_cur_frame && (rx_ns - cur_first_rx_ns) >= 6'500'000ULL) {
+                    finalize_current_frame(rx_ns);
+                }
+                impl_->tdma_reg_.heartbeat_stream_owner(impl_->cfg_.stream_id, rx_ns);
+                continue;
+            }
+
+            for (size_t i = 0u; i < got; ++i) {
+                const uint8_t* ptr = batch[i].data;
+                const size_t   len = batch[i].len;
+                if (len >= 4u) {
+                    const uint32_t magic = read_u32_le(ptr);
+                    if (magic == kUllcHelloMagic && len >= 20u) {
+                        const uint16_t cport = read_u16_le(ptr + 6u);
+                        cur_applied_hold     = read_u16_le(ptr + 8u);
+                        cur_echo_tx_ns       = static_cast<uint64_t>(read_u32_le(ptr + 12u)) |
+                                               (static_cast<uint64_t>(read_u32_le(ptr + 16u)) << 32u);
+                        ctrl_peer = batch[i].peer;
+                        if (cport != 0u) ctrl_peer.sin_port = htons(cport);
+                        have_peer = true;
+                    } else if (magic == kAlfMagicVer && len <= kAlfMaxDatagramBytes) {
+                        if (!have_peer) {
+                            ctrl_peer = batch[i].peer; // Single-socket Android `ConnectedDscpTransport` uses `peer` directly!
+                            have_peer = true;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                            ++impl_->stats_.rx_packets;
+                        }
+                        AlfPacket src_pkt{};
+                        src_pkt.size = static_cast<uint16_t>(len);
+                        std::memcpy(src_pkt.bytes.data(), ptr, len);
+
+                        ingest_alf({ptr, len}, rx_ns);
+
+                        recovered_pkts.clear();
+                        fec_dec.observe_source_packet(src_pkt, recovered_pkts);
+                        for (const auto& rp : recovered_pkts) {
+                            ingest_alf({rp.bytes.data(), rp.size}, rx_ns);
+                        }
+                        if (!recovered_pkts.empty()) {
+                            std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                            impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
+                        }
+                    } else if (magic == kEwRlcMagicVer && len <= kEwRlcMaxWireBytes) {
+                        if (!have_peer) {
+                            ctrl_peer = batch[i].peer;
+                            have_peer = true;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                            ++impl_->stats_.rx_packets;
+                        }
+                        const uint32_t rfid = read_u32_le(ptr + 4u);
+                        if (has_cur_frame && rfid > cur_frame_id) {
+                            finalize_current_frame(rx_ns);
+                            begin_new_frame(rfid, rx_ns);
+                        } else if (!has_cur_frame) {
+                            begin_new_frame(rfid, rx_ns);
+                        }
+                        if (rfid == cur_frame_id) {
+                            recovered_pkts.clear();
+                            if (fec_dec.ingest_repair_packet({ptr, len}, recovered_pkts)) {
+                                for (const auto& rp : recovered_pkts) {
+                                    ingest_alf({rp.bytes.data(), rp.size}, rx_ns);
+                                }
+                                if (!recovered_pkts.empty()) {
+                                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                                    impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
+                                }
+                            }
+                        }
+                    }
+                }
+                rx_pool.repost_slot(batch[i].slot_id);
+            }
+        }
+
+        if (has_cur_frame) {
+            finalize_current_frame(mono_qpc_ns());
+        }
+        if (sock_open) rx_pool.close();
+        impl_->tdma_reg_.unregister_stream_owner(impl_->cfg_.stream_id);
+        impl_->owner_mutex_.release();
+    });
+    return true;
+}
+
+void UllcD3d11ReceiverEngine::stop() {
+    if (!impl_) return;
+    impl_->running_.store(false, std::memory_order_release);
+    if (impl_->rx_thread_.joinable()) {
+        impl_->rx_thread_.join();
+    }
+}
+
+void UllcD3d11ReceiverEngine::set_obs_tally_state(uint8_t obs_level) noexcept {
+    impl_->local_obs_tally_.store(obs_level, std::memory_order_relaxed);
+    if (impl_->cfg_.is_obs_host) {
+        impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, obs_level, mono_qpc_ns());
+    }
+}
+
+bool UllcD3d11ReceiverEngine::acquire_latest_shared_frame(uint64_t min_seq_exclusive,
+                                                          UllcSharedGpuSlot& out_slot) const noexcept {
+    return impl_->shm_ring_.acquire_latest_gpu_frame(min_seq_exclusive, out_slot);
+}
+
+uint64_t UllcD3d11ReceiverEngine::adapter_luid() const noexcept {
+    return impl_->adapter_luid_;
+}
+
+std::string UllcD3d11ReceiverEngine::adapter_description() const {
+    return impl_->adapter_desc_;
+}
+
+UllcD3d11ReceiverStats UllcD3d11ReceiverEngine::stats() const noexcept {
+    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+    return impl_->stats_;
+}
+
+} // namespace ullc
+
+#endif // defined(_WIN32)
