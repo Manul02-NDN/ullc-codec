@@ -24,6 +24,9 @@
 
 namespace ullc {
 
+// Optional 20-byte sender beacon ("ULHI") advertising canonical control port (+6) and applied_hold_us (+8)
+inline constexpr uint32_t kUllcSenderHelloMagic = 0x49484C55u;
+
 // Canonical 48-byte Gate M5 Duplex `C(t)` Feedback Datagram (`PC -> Phone`, `QoS2 CS6 / AC_VO`)
 struct UllcCtrlFeedbackWire {
     static constexpr uint32_t kMagic = 0x35434C55u; // "ULC5"

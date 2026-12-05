@@ -289,8 +289,8 @@ int run_coexist_monitor_mode(const char* monitor_exe_path) {
         const uint16_t cport = tx.canonical_ctrl_port();
         while (!stop_tx.load(std::memory_order_acquire)) {
             uint8_t hello[20]{};
-            // kUllcHelloMagic = 0x4C484C55u ("ULHL"), ctrl_port @ +6
-            hello[0] = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x4Cu;
+            // kUllcSenderHelloMagic = 0x49484C55u ("ULHI"), ctrl_port @ +6
+            hello[0] = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u;
             hello[4] = uint8_t(kSid); hello[5] = uint8_t(kSid >> 8u);
             hello[6] = uint8_t(cport); hello[7] = uint8_t(cport >> 8u);
             (void)tx.send_one(hello, sizeof(hello), 48u);
