@@ -511,6 +511,7 @@ struct UllcAndroidLiveTransmitter::Impl {
 
     std::atomic<uint8_t>  last_acked_clean_slot{0u};
     std::atomic<bool>     slot0_acked{false};
+    std::array<std::atomic<uint32_t>, 5> slot_owner_fid{};
     std::atomic<uint32_t> active_hold_us{0u};
     std::atomic<uint8_t>  active_tally_on_air{1u};
 
@@ -542,6 +543,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->tx_has_job = false;
     impl_->last_acked_clean_slot.store(0u, std::memory_order_relaxed);
     impl_->slot0_acked.store(false, std::memory_order_relaxed);
+    for (auto& so : impl_->slot_owner_fid) so.store(0u, std::memory_order_relaxed);
 
     impl_->running.store(true, std::memory_order_release);
 
@@ -681,11 +683,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             impl_->active_tally_on_air.store(fb.tally_on_air, std::memory_order_relaxed);
             impl_->active_hold_us.store(fb.tally_on_air ? 0u : fb.tx_hold_delay_us, std::memory_order_relaxed);
 
-            // Closed-loop reference slot promotion: ONLY advance `last_acked_clean_slot` when all 4080 SBs are clean!
+            // Closed-loop reference slot promotion: ONLY advance `last_acked_clean_slot` when all 4080 SBs are clean
+            // AND `slot_owner_fid[fb.acked_slot] == fb.acked_frame_id` (never promote a slot already reused in flight!).
             if (fb.clean_sb_count >= 4080u && fb.acked_slot < 5u) {
-                impl_->last_acked_clean_slot.store(fb.acked_slot, std::memory_order_release);
-                if (fb.acked_slot == 0u) {
-                    impl_->slot0_acked.store(true, std::memory_order_release);
+                if (impl_->slot_owner_fid[fb.acked_slot].load(std::memory_order_acquire) == fb.acked_frame_id) {
+                    impl_->last_acked_clean_slot.store(fb.acked_slot, std::memory_order_release);
+                    if (fb.acked_slot == 0u) {
+                        impl_->slot0_acked.store(true, std::memory_order_release);
+                    }
                 }
             }
 
@@ -890,7 +895,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
         uint32_t fid = 1u;
         uint32_t ring_slot = 0u;
-        uint16_t cur_delta_q4 = 160u;
+        uint32_t prev_dst_slot = 0u;
+        uint16_t cur_delta_q4 = 64u;
         double smooth_dt_s = 1.0 / 35.0;
         uint64_t prev_enc_start_ns = 0ull;
 
@@ -1051,9 +1057,11 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             if (!is_anchor) {
                 do {
                     ring_slot = (ring_slot % 4u) + 1u;
-                } while (ring_slot == prev_slot);
+                } while (ring_slot == prev_slot || ring_slot == prev_dst_slot);
                 dst_slot = ring_slot;
             }
+            prev_dst_slot = dst_slot;
+            impl_->slot_owner_fid[dst_slot].store(fid, std::memory_order_release);
 
             // Rolling Intra refresh wave (2 SB rows per frame -> full frame refresh every 34 frames = 0.56 s, 0 IDR!)
             const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
@@ -1152,11 +1160,11 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     probe_all_bits[p]  = static_cast<uint32_t>(std::clamp<uint64_t>(all_b, 1ull, 0xFFFFFFFFull));
                     probe_u0u1_bits[p] = static_cast<uint32_t>(std::clamp<uint64_t>(u01_b, 1ull, 0xFFFFFFFFull));
                 }
-                    const uint32_t target_total_bits    = static_cast<uint32_t>(std::max(10000.0, target_frame_bytes * 8.0 * 0.62));
+                const uint32_t target_total_bits    = static_cast<uint32_t>(std::max(10000.0, target_frame_bytes * 8.0 * 0.82));
                 const uint32_t target_reliable_bits = static_cast<uint32_t>(double(target_total_bits) * 0.72);
                 const auto dual = solve_frame_delta_nonref_aware_q4(
                     grid, probe_all_bits, probe_u0u1_bits, target_reliable_bits, target_total_bits, ref_excl_l2);
-                cur_delta_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(dual.delta_q4, 48u, 768u));
+                cur_delta_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(dual.delta_q4, 16u, 768u));
 
                 grid[2] = cur_delta_q4;
                 bench::fill_probe_params(qparams, grid, 0u);
@@ -1228,10 +1236,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                                                vmaxq_s16(vqabsq_s16(v2), vqabsq_s16(v3)));
                                 if (int(vmaxvq_s16(vm)) < zero_thr) {
                                     if ((prev_gmask & (1u << g)) != 0u) {
-                                        const int rk0 = g * 4;
-                                        for (int b = 0; b < 8; ++b) {
-                                            std::memset(&qsb.q[b * 64 + rk0], 0, 4u * sizeof(int16_t));
-                                        }
+                                        std::memset(&qsb.q[g * 32], 0, 32u * sizeof(int16_t));
                                     }
                                     continue;
                                 }
@@ -1262,23 +1267,17 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 }
                                 if (sum_a != 0u) {
                                     cur_gmask |= (1u << g);
-                                    for (int sub = 0; sub < 16; ++sub) {
-                                        const int rank = g * 4 + (sub >> 2);
-                                        const int b0 = (sub & 3) * 2;
-                                        const int16_t v0 = qtmp[sub * 2 + 0];
-                                        const int16_t v1 = qtmp[sub * 2 + 1];
-                                        qsb.q[b0 * 64 + rank]       = v0;
-                                        qsb.q[(b0 + 1) * 64 + rank] = v1;
-                                        if (g < 8) {
-                                            if (v0 != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
-                                            if (v1 != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << (b0 + 1));
+                                    // `qtmp[0..31]` is ALREADY in exact normative group-major layout `g * 32 + (rk & 3) * 8 + blk`!
+                                    std::memcpy(&qsb.q[g * 32], qtmp, 32u * sizeof(int16_t));
+                                    if (g < 8) {
+                                        for (int sub = 0; sub < 16; ++sub) {
+                                            const int b0 = (sub & 3) * 2;
+                                            if (qtmp[sub * 2 + 0] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
+                                            if (qtmp[sub * 2 + 1] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << (b0 + 1));
                                         }
                                     }
                                 } else if ((prev_gmask & (1u << g)) != 0u) {
-                                    const int rk0 = g * 4;
-                                    for (int b = 0; b < 8; ++b) {
-                                        std::memset(&qsb.q[b * 64 + rk0], 0, 4u * sizeof(int16_t));
-                                    }
+                                    std::memset(&qsb.q[g * 32], 0, 32u * sizeof(int16_t));
                                 }
                             }
                             for (int g = 16; g < 24; ++g) {
@@ -1299,10 +1298,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                                                vmaxq_s16(vqabsq_s16(v2), vqabsq_s16(v3)));
                                 if (int(vmaxvq_s16(vm)) < zero_thr) {
                                     if ((prev_gmask & (1u << g)) != 0u) {
-                                        const int rk0 = (g - 16) * 8;
-                                        for (int b = 8; b < 12; ++b) {
-                                            std::memset(&qsb.q[b * 64 + rk0], 0, 8u * sizeof(int16_t));
-                                        }
+                                        std::memset(&qsb.q[g * 32], 0, 32u * sizeof(int16_t));
                                     }
                                     continue;
                                 }
@@ -1332,23 +1328,17 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 }
                                 if (sum_a != 0u) {
                                     cur_gmask |= (1u << g);
-                                    for (int sub = 0; sub < 16; ++sub) {
-                                        const int rank = (g - 16) * 8 + (sub >> 1);
-                                        const int b0 = 8 + (sub & 1) * 2;
-                                        const int16_t v0 = qtmp[sub * 2 + 0];
-                                        const int16_t v1 = qtmp[sub * 2 + 1];
-                                        qsb.q[b0 * 64 + rank]       = v0;
-                                        qsb.q[(b0 + 1) * 64 + rank] = v1;
-                                        if (g < 20) {
-                                            if (v0 != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
-                                            if (v1 != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << (b0 + 1));
+                                    // `qtmp[0..31]` is ALREADY in exact normative group-major layout `g * 32 + (rk & 7) * 4 + buv`!
+                                    std::memcpy(&qsb.q[g * 32], qtmp, 32u * sizeof(int16_t));
+                                    if (g < 20) {
+                                        for (int sub = 0; sub < 16; ++sub) {
+                                            const int b0 = 8 + (sub & 1) * 2;
+                                            if (qtmp[sub * 2 + 0] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
+                                            if (qtmp[sub * 2 + 1] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << (b0 + 1));
                                         }
                                     }
                                 } else if ((prev_gmask & (1u << g)) != 0u) {
-                                    const int rk0 = (g - 16) * 8;
-                                    for (int b = 8; b < 12; ++b) {
-                                        std::memset(&qsb.q[b * 64 + rk0], 0, 8u * sizeof(int16_t));
-                                    }
+                                    std::memset(&qsb.q[g * 32], 0, 32u * sizeof(int16_t));
                                 }
                             }
                             prev_sb_nz_groups[size_t(idx)] = cur_gmask;
@@ -1370,9 +1360,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 continue;
                             }
                             int16_t coeff[64]{};
-                            const int16_t* qb = &qsb.q[b * 64];
                             for (int rk = 0; rk < 32; ++rk) { // ref_excl_l2 == true => only ranks 0..31!
-                                const int16_t qv = qb[rk];
+                                const int g = rk >> 2;
+                                const int16_t qv = qsb.q[g * 32 + (rk & 3) * 8 + b];
                                 if (qv != 0) {
                                     const uint16_t dq4 = (rk == 0) ? dy_dc_q4 : ((rk < 8) ? dy_lay[0] : dy_lay[1]);
                                     coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
@@ -1404,9 +1394,10 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                     continue;
                                 }
                                 int16_t coeff[64]{};
-                                const int16_t* qb = &qsb.q[b * 64];
+                                const int buv = p * 2 + hb;
                                 for (int rk = 0; rk < 32; ++rk) {
-                                    const int16_t qv = qb[rk];
+                                    const int g = 16 + (rk >> 3);
+                                    const int16_t qv = qsb.q[g * 32 + (rk & 7) * 4 + buv];
                                     if (qv != 0) {
                                         const uint16_t dq4 = (rk < 8) ? duv_lay[0] : duv_lay[1];
                                         coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);

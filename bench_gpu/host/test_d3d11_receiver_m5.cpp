@@ -414,6 +414,8 @@ int run_obs_live_consumer_mode(uint16_t port, uint16_t sid, int run_seconds) {
     // Start in Preview (1) for first 6 seconds, then cut live to Program ON AIR (2 -> 0 us TDMA hold)!
     obs_host.set_obs_tally_state(1u);
     uint64_t last_seq = 0ull, acquired_frames = 0ull, opened_kmt_ok = 0ull, last_kmt = 0ull;
+    std::array<uint64_t, 3> cached_kmt{0ull, 0ull, 0ull};
+    std::array<ComPtr<ID3D11Texture2D>, 3> cached_tex{};
     const auto t0 = std::chrono::steady_clock::now();
     bool switched_on_air = false;
     while (true) {
@@ -427,14 +429,17 @@ int run_obs_live_consumer_mode(uint16_t port, uint16_t sid, int run_seconds) {
         if (obs_host.acquire_latest_shared_frame(last_seq, sl) && sl.dxgi_shared_handle != 0ull) {
             last_seq = sl.frame_seq;
             ++acquired_frames;
-            if (obs_dev && sl.dxgi_shared_handle != last_kmt) {
+            last_kmt = sl.dxgi_shared_handle;
+            const size_t ring_idx = sl.frame_seq % 3u;
+            if (obs_dev && cached_kmt[ring_idx] != sl.dxgi_shared_handle) {
                 ComPtr<ID3D11Texture2D> shared_tex;
                 if (SUCCEEDED(obs_dev->OpenSharedResource(
                         reinterpret_cast<HANDLE>(static_cast<uintptr_t>(sl.dxgi_shared_handle)),
                         __uuidof(ID3D11Texture2D),
                         reinterpret_cast<void**>(shared_tex.GetAddressOf()))) && shared_tex) {
+                    cached_kmt[ring_idx] = sl.dxgi_shared_handle;
+                    cached_tex[ring_idx] = shared_tex;
                     ++opened_kmt_ok;
-                    last_kmt = sl.dxgi_shared_handle;
                 }
             }
         }
