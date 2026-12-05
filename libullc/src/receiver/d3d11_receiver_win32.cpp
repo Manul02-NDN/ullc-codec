@@ -134,6 +134,12 @@ struct UllcD3d11ReceiverEngine::Impl {
     ComPtr<ID3D11UnorderedAccessView> uav_slot_cr_;
     ComPtr<ID3D11Buffer>              buf_disp_y_;
     ComPtr<ID3D11UnorderedAccessView> uav_disp_y_;
+    ComPtr<ID3D11Buffer>              buf_scratch_y_;
+    ComPtr<ID3D11UnorderedAccessView> uav_scratch_y_;
+    ComPtr<ID3D11Buffer>              buf_scratch_cb_;
+    ComPtr<ID3D11UnorderedAccessView> uav_scratch_cb_;
+    ComPtr<ID3D11Buffer>              buf_scratch_cr_;
+    ComPtr<ID3D11UnorderedAccessView> uav_scratch_cr_;
 
     // Staging readback buffers (created lazily for `T25` silicon test / hash audit)
     ComPtr<ID3D11Buffer>              stg_y_;
@@ -268,17 +274,19 @@ struct UllcD3d11ReceiverEngine::Impl {
             }
         }
 
+        // On dual-GPU desktops where the monitor cable is plugged into the CPU iGPU (e.g. Ryzen 7 7700 RDNA2 512 MB +
+        // discrete Radeon RX 570 4/8 GB), Windows `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` can still return adapter 0 (iGPU)!
+        // Selecting the hardware adapter with the STRICTLY LARGEST `DedicatedVideoMemory` (breaking ties with `HIGH_PERFORMANCE`)
+        // deterministically picks the discrete PCIe GPU (`Radeon RX 570 Series`)!
         if (!chosen_adapter) {
+            ComPtr<IDXGIAdapter1> hp_pref;
             ComPtr<IDXGIFactory6> fac6;
             if (SUCCEEDED(fac1.As(&fac6))) {
                 (void)fac6->EnumAdapterByGpuPreference(
                     0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
                     __uuidof(IDXGIAdapter1),
-                    reinterpret_cast<void**>(chosen_adapter.GetAddressOf()));
+                    reinterpret_cast<void**>(hp_pref.GetAddressOf()));
             }
-        }
-
-        if (!chosen_adapter) {
             SIZE_T best_vram = 0;
             for (UINT i = 0;; ++i) {
                 ComPtr<IDXGIAdapter1> cand;
@@ -291,6 +299,7 @@ struct UllcD3d11ReceiverEngine::Impl {
                     }
                 }
             }
+            if (!chosen_adapter) chosen_adapter = hp_pref;
         }
         if (!chosen_adapter) return false;
 
@@ -339,6 +348,9 @@ struct UllcD3d11ReceiverEngine::Impl {
         if (!create_structured_uav(kReferenceSlotCount * chroma_px, buf_slot_cb_, uav_slot_cb_)) return false;
         if (!create_structured_uav(kReferenceSlotCount * chroma_px, buf_slot_cr_, uav_slot_cr_)) return false;
         if (!create_structured_uav(luma_px, buf_disp_y_, uav_disp_y_)) return false;
+        if (!create_structured_uav(luma_px, buf_scratch_y_, uav_scratch_y_)) return false;
+        if (!create_structured_uav(chroma_px, buf_scratch_cb_, uav_scratch_cb_)) return false;
+        if (!create_structured_uav(chroma_px, buf_scratch_cr_, uav_scratch_cr_)) return false;
 
         cpu_q_upload_.resize(size_t(total_sb) * 384u, 0);
         cpu_meta_upload_.resize(total_sb, SbMetaGpu{});
@@ -535,12 +547,15 @@ bool UllcD3d11ReceiverEngine::reconstruct_frame_gpu(
     ID3D11UnorderedAccessView* bgra_uav = impl_->direct_shared_uav_
                                               ? impl_->shared_uav_[out_ring].Get()
                                               : impl_->internal_uav_view_.Get();
-    ID3D11UnorderedAccessView* uavs[5] = {
+    ID3D11UnorderedAccessView* uavs[8] = {
         impl_->uav_slot_y_.Get(),
         impl_->uav_slot_cb_.Get(),
         impl_->uav_slot_cr_.Get(),
         impl_->uav_disp_y_.Get(),
-        bgra_uav
+        bgra_uav,
+        impl_->uav_scratch_y_.Get(),
+        impl_->uav_scratch_cb_.Get(),
+        impl_->uav_scratch_cr_.Get()
     };
 
     impl_->ctx_->Begin(impl_->query_disjoint_.Get());
@@ -548,7 +563,7 @@ bool UllcD3d11ReceiverEngine::reconstruct_frame_gpu(
 
     impl_->ctx_->CSSetConstantBuffers(0u, 1u, cbs);
     impl_->ctx_->CSSetShaderResources(0u, 2u, srvs);
-    impl_->ctx_->CSSetUnorderedAccessViews(0u, 5u, uavs, nullptr);
+    impl_->ctx_->CSSetUnorderedAccessViews(0u, 8u, uavs, nullptr);
 
     // Dispatch 1: Dequant + Col->Row E-IDCT + 14-bit ExactOBMC
     impl_->ctx_->CSSetShader(impl_->cs_recon_.Get(), nullptr, 0u);
@@ -563,8 +578,8 @@ bool UllcD3d11ReceiverEngine::reconstruct_frame_gpu(
     impl_->ctx_->Dispatch((impl_->width_ + 63u) / 64u, (impl_->aligned_height_ / 8u) - 1u, 1u);
 
     // Unbind UAVs before optional in-VRAM CopyResource / cross-process consumption
-    ID3D11UnorderedAccessView* null_uavs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
-    impl_->ctx_->CSSetUnorderedAccessViews(0u, 5u, null_uavs, nullptr);
+    ID3D11UnorderedAccessView* null_uavs[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    impl_->ctx_->CSSetUnorderedAccessViews(0u, 8u, null_uavs, nullptr);
 
     if (!impl_->direct_shared_uav_) {
         impl_->ctx_->CopyResource(impl_->shared_tex_[out_ring].Get(), impl_->internal_uav_tex_.Get());

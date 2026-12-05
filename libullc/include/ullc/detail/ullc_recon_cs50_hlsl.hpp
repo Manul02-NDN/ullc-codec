@@ -50,12 +50,16 @@ cbuffer UllcReconParams : register(b0) {
 StructuredBuffer<int>  g_q_packed : register(t0); // 384 packed int16 pairs (768 coeffs) per superblock
 StructuredBuffer<int4> g_sb_meta  : register(t1); // .x=mv0_packed, .y=mv1_packed, .z=flags|(ref_slot<<8), .w=0
 
-// 5-slot persistent reference planes in VRAM (1 pixel per uint32 => zero byte-packing races in Pass V/H!)
-RWStructuredBuffer<uint>    u_slot_luma : register(u0); // 5 * width * height
+// 5-slot persistent reference planes in VRAM + double-buffered scratch reconstruction plane (`u_scratch_y/cb/cr`)
+// so Pass 1 OBMC NEVER suffers an in-place UAV read-after-write hazard even when `cur_slot == ref_slot`!
+RWStructuredBuffer<uint>    u_slot_luma : register(u0); // 5 * width * height (read-only during Pass 1, updated in Pass 3!)
 RWStructuredBuffer<uint>    u_slot_cb   : register(u1); // 5 * (width/2) * (height/2)
 RWStructuredBuffer<uint>    u_slot_cr   : register(u2); // 5 * (width/2) * (height/2)
 RWStructuredBuffer<uint>    u_disp_luma : register(u3); // width * height display Luma (includes L2 even when ref_excludes_l2=1)
 RWTexture2D<unorm float4>   u_out_bgra  : register(u4); // Output BGRA8 texture
+RWStructuredBuffer<uint>    u_scratch_y : register(u5); // width * height scratch Luma for current frame
+RWStructuredBuffer<uint>    u_scratch_cb: register(u6); // (width/2)*(height/2) scratch Cb
+RWStructuredBuffer<uint>    u_scratch_cr: register(u7); // (width/2)*(height/2) scratch Cr
 
 static const int kCatmull4TapQ6[16][4] = {
     {  0, 64,  0,  0 },
@@ -181,7 +185,8 @@ int sample_4tap_luma_q4_s6(uint ref_base, int w, int h, int x_q4, int y_q4) {
         if (fx == 0) {
             rv[r] = ((int)u_slot_luma[row_off + (uint)x1]) << 6;
         } else {
-            rv[r] = wx0 * (int)u_slot_luma[row_off + (uint)x0] +
+)HLSL"
+R"HLSL(            rv[r] = wx0 * (int)u_slot_luma[row_off + (uint)x0] +
                     wx1 * (int)u_slot_luma[row_off + (uint)x1] +
                     wx2 * (int)u_slot_luma[row_off + (uint)x2] +
                     wx3 * (int)u_slot_luma[row_off + (uint)x3];
@@ -191,8 +196,7 @@ int sample_4tap_luma_q4_s6(uint ref_base, int w, int h, int x_q4, int y_q4) {
               kCatmull4TapQ6[fy][1] * rv[1] +
               kCatmull4TapQ6[fy][2] * rv[2] +
               kCatmull4TapQ6[fy][3] * rv[3];
-)HLSL"
-R"HLSL(    return ((int)(sum + 32)) >> 6;
+    return ((int)(sum + 32)) >> 6;
 }
 
 int sample_4tap_chroma_q4_u8(RWStructuredBuffer<uint> plane, uint ref_base, int cw, int ch, int x_q4, int y_q4) {
@@ -287,23 +291,21 @@ void cs_recon_idct_obmc(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
     uint uv_plane_sz   = uv_w * uv_h;
 
     if (is_dirty) {
-        // Genuinely lost superblock (`state == Dirty`): copy fallback clean slot (0 residual)
+        // Genuinely lost superblock (`state == Dirty`): copy fallback clean slot (0 residual) into scratch
         uint src_y  = g_fallback_slot * luma_plane_sz;
-        uint dst_y  = g_cur_slot * luma_plane_sz;
         for (uint p = tid; p < 512u; p += 64u) {
             uint lx = sbx * 32u + (p & 31u);
             uint ly = sby * 16u + (p >> 5u);
             uint v  = u_slot_luma[src_y + ly * g_width + lx];
-            u_slot_luma[dst_y + ly * g_width + lx] = v;
-            u_disp_luma[ly * g_width + lx]         = v;
+            u_scratch_y[ly * g_width + lx] = v;
+            u_disp_luma[ly * g_width + lx] = v;
         }
         uint src_uv = g_fallback_slot * uv_plane_sz;
-        uint dst_uv = g_cur_slot * uv_plane_sz;
         for (uint p = tid; p < 128u; p += 64u) {
             uint ux = sbx * 16u + (p & 15u);
             uint uy = sby * 8u  + (p >> 4u);
-            u_slot_cb[dst_uv + uy * uv_w + ux] = u_slot_cb[src_uv + uy * uv_w + ux];
-            u_slot_cr[dst_uv + uy * uv_w + ux] = u_slot_cr[src_uv + uy * uv_w + ux];
+            u_scratch_cb[uy * uv_w + ux] = u_slot_cb[src_uv + uy * uv_w + ux];
+            u_scratch_cr[uy * uv_w + ux] = u_slot_cr[src_uv + uy * uv_w + ux];
         }
         return;
     }
@@ -368,13 +370,13 @@ void cs_recon_idct_obmc(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
         idct8_1d_exact(gs_dsp_blk[b][0u + c], gs_dsp_blk[b][8u + c], gs_dsp_blk[b][16u + c], gs_dsp_blk[b][24u + c],
                        gs_dsp_blk[b][32u + c], gs_dsp_blk[b][40u + c], gs_dsp_blk[b][48u + c], gs_dsp_blk[b][56u + c],
                        o0, o1, o2, o3, o4, o5, o6, o7);
-        gs_dsp_blk[b][0u + c] = o0; gs_dsp_blk[b][8u + c]  = o1; gs_dsp_blk[b][16u + c] = o2; gs_dsp_blk[b][24u + c] = o3;
+)HLSL"
+R"HLSL(        gs_dsp_blk[b][0u + c] = o0; gs_dsp_blk[b][8u + c]  = o1; gs_dsp_blk[b][16u + c] = o2; gs_dsp_blk[b][24u + c] = o3;
         gs_dsp_blk[b][32u + c]= o4; gs_dsp_blk[b][40u + c] = o5; gs_dsp_blk[b][48u + c] = o6; gs_dsp_blk[b][56u + c] = o7;
 
         if (tid < 32u) {
             uint buv = 8u + (tid >> 3u);
-)HLSL"
-R"HLSL(            idct8_1d_exact(gs_ref_blk[buv][0u + c], gs_ref_blk[buv][8u + c], gs_ref_blk[buv][16u + c], gs_ref_blk[buv][24u + c],
+            idct8_1d_exact(gs_ref_blk[buv][0u + c], gs_ref_blk[buv][8u + c], gs_ref_blk[buv][16u + c], gs_ref_blk[buv][24u + c],
                            gs_ref_blk[buv][32u + c], gs_ref_blk[buv][40u + c], gs_ref_blk[buv][48u + c], gs_ref_blk[buv][56u + c],
                            o0, o1, o2, o3, o4, o5, o6, o7);
             gs_ref_blk[buv][0u + c] = o0; gs_ref_blk[buv][8u + c]  = o1; gs_ref_blk[buv][16u + c] = o2; gs_ref_blk[buv][24u + c] = o3;
@@ -482,13 +484,12 @@ R"HLSL(            idct8_1d_exact(gs_ref_blk[buv][0u + c], gs_ref_blk[buv][8u + 
         uint rec_ref = clamp_u8_i32(pred + gs_ref_blk[blk_id][in_blk]);
         uint rec_dsp = clamp_u8_i32(pred + gs_dsp_blk[blk_id][in_blk]);
         uint idx_px  = (uint)(y * W + x);
-        u_slot_luma[cur_y_base + idx_px] = rec_ref;
-        u_disp_luma[idx_px]              = rec_dsp;
+        u_scratch_y[idx_px] = rec_ref;
+        u_disp_luma[idx_px] = rec_dsp;
     }
 
     // 5) Chroma Cb & Cr (`16x8` each = 128 px, 2 px/thread)
     uint ref_uv_base = ref_slot * uv_plane_sz;
-    uint cur_uv_base = g_cur_slot * uv_plane_sz;
     int  CW          = (int)uv_w;
     int  CH          = (int)uv_h;
     for (uint p = tid; p < 128u; p += 64u) {
@@ -508,17 +509,17 @@ R"HLSL(            idct8_1d_exact(gs_ref_blk[buv][0u + c], gs_ref_blk[buv][8u + 
         }
 
         uint in_blk = uy * 8u + (ux & 7u);
-        uint uv_idx = cur_uv_base + (uint)(cy * CW + cx);
-        u_slot_cb[uv_idx] = clamp_u8_i32(pred_cb + gs_ref_blk[8u + sub][in_blk]);
-        u_slot_cr[uv_idx] = clamp_u8_i32(pred_cr + gs_ref_blk[10u + sub][in_blk]);
+        uint uv_idx = (uint)(cy * CW + cx);
+        u_scratch_cb[uv_idx] = clamp_u8_i32(pred_cb + gs_ref_blk[8u + sub][in_blk]);
+)HLSL"
+R"HLSL(        u_scratch_cr[uv_idx] = clamp_u8_i32(pred_cr + gs_ref_blk[10u + sub][in_blk]);
     }
 }
 
 bool is_sb_deblockable_at(uint px, uint py) {
     uint sb_idx = (py >> 4u) * g_sb_cols + (px >> 5u);
     uint flags  = (uint)g_sb_meta[sb_idx].z;
-)HLSL"
-R"HLSL(    return (flags & 2u) == 0u; // Dirty == bit 1 (`Pending == CleanConfirmed` are both deblockable per T09!)
+    return (flags & 2u) == 0u; // Dirty == bit 1 (`Pending == CleanConfirmed` are both deblockable per T09!)
 }
 
 void filter_edge_4px(inout uint up0, inout uint uq0, uint up1, uint uq1, int beta, int half_beta, int tc) {
@@ -549,15 +550,15 @@ void cs_deblock_pass_v(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
     int tc        = max(1, (int)((g_frame_delta_q4 * 5u  + 128u) >> 8u));
     int half_beta = beta >> 1;
 
-    uint row_ref = g_cur_slot * g_width * g_height + y * g_width;
+    uint row_ref = y * g_width;
     {
-        uint p1 = u_slot_luma[row_ref + x - 2u];
-        uint p0 = u_slot_luma[row_ref + x - 1u];
-        uint q0 = u_slot_luma[row_ref + x];
-        uint q1 = u_slot_luma[row_ref + x + 1u];
+        uint p1 = u_scratch_y[row_ref + x - 2u];
+        uint p0 = u_scratch_y[row_ref + x - 1u];
+        uint q0 = u_scratch_y[row_ref + x];
+        uint q1 = u_scratch_y[row_ref + x + 1u];
         filter_edge_4px(p0, q0, p1, q1, beta, half_beta, tc);
-        u_slot_luma[row_ref + x - 1u] = p0;
-        u_slot_luma[row_ref + x]      = q0;
+        u_scratch_y[row_ref + x - 1u] = p0;
+        u_scratch_y[row_ref + x]      = q0;
     }
 
     if (g_ref_excludes_l2 != 0u) {
@@ -571,8 +572,8 @@ void cs_deblock_pass_v(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
         u_disp_luma[row_dsp + x]      = q0;
     } else {
         uint row_dsp = y * g_width;
-        u_disp_luma[row_dsp + x - 1u] = u_slot_luma[row_ref + x - 1u];
-        u_disp_luma[row_dsp + x]      = u_slot_luma[row_ref + x];
+        u_disp_luma[row_dsp + x - 1u] = u_scratch_y[row_ref + x - 1u];
+        u_disp_luma[row_dsp + x]      = u_scratch_y[row_ref + x];
     }
 }
 
@@ -605,13 +606,13 @@ void cs_deblock_pass_h_to_bgra(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThre
         uint i0  =  y_edge       * g_width + x;
         uint ip1 = (y_edge + 1u) * g_width + x;
 
-        uint p1 = u_slot_luma[slot_base + im2];
-        uint p0 = u_slot_luma[slot_base + im1];
-        uint q0 = u_slot_luma[slot_base + i0];
-        uint q1 = u_slot_luma[slot_base + ip1];
+        uint p1 = u_scratch_y[im2];
+        uint p0 = u_scratch_y[im1];
+        uint q0 = u_scratch_y[i0];
+        uint q1 = u_scratch_y[ip1];
         filter_edge_4px(p0, q0, p1, q1, beta, half_beta, tc);
-        u_slot_luma[slot_base + im1] = p0;
-        u_slot_luma[slot_base + i0]  = q0;
+        u_scratch_y[im1] = p0;
+        u_scratch_y[i0]  = q0;
 
         if (g_ref_excludes_l2 != 0u) {
             uint dp1 = u_disp_luma[im2];
@@ -627,27 +628,35 @@ void cs_deblock_pass_h_to_bgra(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThre
         }
     }
 
-    // Emit Full-Range BT.709 BGRA8 over the disjoint strip owned by `strip`:
-    //   strip == 0              -> y in [0 .. 11]
-    //   0 < strip < num_strips-1-> y in [y_edge - 4 .. y_edge + 3]
-    //   strip == num_strips - 1 -> y in [y_edge - 4 .. g_height - 1]
+    // Commit finished disjoint strip `y in [y_begin .. y_end)` into `u_slot_luma/cb/cr[g_cur_slot]` & emit BT.709 BGRA8!
     uint num_strips = (g_height >> 3u) - 1u;
     uint y_begin    = (strip == 0u) ? 0u : (y_edge - 4u);
     uint y_end      = (strip + 1u == num_strips) ? g_height : (y_edge + 4u);
     uint uv_w       = g_width >> 1u;
     uint uv_base    = g_cur_slot * uv_w * (g_height >> 1u);
 
-    for (uint y = y_begin; y < y_end && y < g_visible_height; ++y) {
-        int yv = (int)((g_ref_excludes_l2 != 0u) ? u_disp_luma[y * g_width + x]
-                                                 : u_slot_luma[slot_base + y * g_width + x]);
-        uint uv_idx = uv_base + (y >> 1u) * uv_w + (x >> 1u);
-        int cb = (int)u_slot_cb[uv_idx] - 128;
-        int cr = (int)u_slot_cr[uv_idx] - 128;
+    for (uint y = y_begin; y < y_end; ++y) {
+        uint ref_px = u_scratch_y[y * g_width + x];
+        u_slot_luma[slot_base + y * g_width + x] = ref_px;
 
-        int r8 = clamp_i32(yv + (((int)(403 * cr + 128)) >> 8), 0, 255);
-        int g8 = clamp_i32(yv - (((int)(48 * cb + 120 * cr + 128)) >> 8), 0, 255);
-        int b8 = clamp_i32(yv + (((int)(475 * cb + 128)) >> 8), 0, 255);
-        u_out_bgra[uint2(x, y)] = float4((float)r8 / 255.0f, (float)g8 / 255.0f, (float)b8 / 255.0f, 1.0f);
+        uint uv_local = (y >> 1u) * uv_w + (x >> 1u);
+        uint cb_u8    = u_scratch_cb[uv_local];
+        uint cr_u8    = u_scratch_cr[uv_local];
+        if (((x & 1u) == 0u) && ((y & 1u) == 0u)) {
+            u_slot_cb[uv_base + uv_local] = cb_u8;
+            u_slot_cr[uv_base + uv_local] = cr_u8;
+        }
+
+        if (y < g_visible_height) {
+            int yv = (int)((g_ref_excludes_l2 != 0u) ? u_disp_luma[y * g_width + x] : ref_px);
+            int cb = (int)cb_u8 - 128;
+            int cr = (int)cr_u8 - 128;
+
+            int r8 = clamp_i32(yv + (((int)(403 * cr + 128)) >> 8), 0, 255);
+            int g8 = clamp_i32(yv - (((int)(48 * cb + 120 * cr + 128)) >> 8), 0, 255);
+            int b8 = clamp_i32(yv + (((int)(475 * cb + 128)) >> 8), 0, 255);
+            u_out_bgra[uint2(x, y)] = float4((float)r8 / 255.0f, (float)g8 / 255.0f, (float)b8 / 255.0f, 1.0f);
+        }
     }
 }
 )HLSL"

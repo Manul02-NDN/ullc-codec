@@ -27,8 +27,9 @@ if ($objs.Count -lt 7) {
     exit 1
 }
 
-# Forbidden x87 / SSE / AVX scalar & packed floating-point instructions (integer XMM like pshufb/pxor/movdqu allowed)
-$fpRegex = '(?i)\b(v?(add|sub|mul|div|sqrt|rsqrt|rcp|min|max|cmp|fma\d*|fnma\d*|fms\d*)(ss|sd|ps|pd)|v?(cvtsi2s[sd]|cvtt?s[sd]2si|cvtps2pd|cvtpd2ps|cvtdq2p[sd]|cvttp[sd]2dq|cvtp[sd]2dq)|v?(movss|movsd|movaps|movups|movapd|movupd|u?comis[sd])|fld\w*|fstp?\w*|faddp?|fsubr?p?|fmulp?|fdivr?p?)\b'
+# Forbidden x87 / SSE / AVX scalar & packed floating-point arithmetic, comparisons & conversions
+# (matching scripts/check_no_fp.sh: raw 128-bit memcpy/load register moves `movups`/`movdqu` and integer SIMD `pshufb`/`pxor` are permitted)
+$fpRegex = '(?i)\b(v?(add|sub|mul|div|sqrt|rsqrt|rcp|min|max|cmp|ucomi|comi|fma\d*|fnma\d*|fms\d*)(ss|sd|ps|pd)|v?(cvtsi2s[sd]|cvtt?s[sd]2si|cvtps2pd|cvtpd2ps|cvtdq2p[sd]|cvttp[sd]2dq|cvtp[sd]2dq)|v?(movss|movsd)|fld\w*|fstp?\w*|faddp?|fsubr?p?|fmulp?|fdivr?p?)\b'
 
 $checked = 0
 foreach ($obj in $objs) {
