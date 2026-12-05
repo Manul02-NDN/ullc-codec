@@ -17,6 +17,8 @@
 #include <sched.h>
 #endif
 
+#include "ullc/udp_transport.hpp"
+
 namespace {
 
 constexpr uint32_t kProbeMagic    = 0x344D5042u; // "BPM4"
@@ -34,6 +36,10 @@ inline uint16_t read_u16_le(const uint8_t* p) noexcept {
 
 inline uint32_t read_u32_le(const uint8_t* p) noexcept {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
+}
+
+inline uint64_t read_u64_le(const uint8_t* p) noexcept {
+    return static_cast<uint64_t>(read_u32_le(p)) | (static_cast<uint64_t>(read_u32_le(p + 4u)) << 32u);
 }
 
 struct FrameWindow {
@@ -66,7 +72,9 @@ struct PhaseStats {
     uint32_t min_seq             = 0u;
     size_t   out_of_order_pkts   = 0u;
     size_t   max_burst_gap       = 0u;
-    std::vector<uint32_t> burst_loss_lengths; // empirical burst lengths for P(L_burst >= k)
+    std::vector<uint32_t> rx_seqs;            // exact received sequence numbers to compute true post-WMM-reorder erasures!
+    std::vector<uint8_t>  rx_seq_sub;         // sublayer of each received sequence
+    std::vector<uint32_t> burst_loss_lengths; // TRUE erasure burst lengths (excluding WMM CS4-ahead-of-CS0 reordering!)
     std::set<uint16_t>    seen_src_ports;
     uint16_t stream_id           = 0u;
     uint16_t advertised_ctrl_port= 0u;
@@ -74,6 +82,7 @@ struct PhaseStats {
     size_t   gaps_gt_80ms        = 0u; // AWDL 100-150 ms off-channel blackout signature!
     double   max_silence_ms      = 0.0;
 
+    std::vector<ullc::OneWayDelayEnvelope::Sample> owd_samples;
     std::map<uint32_t, FrameWindow> frames;
 };
 
@@ -186,7 +195,7 @@ int main(int argc, char** argv) {
 
         const ssize_t n = ::recvmsg(fd, &msg, 0);
         const uint64_t rx_ns = mono_ns();
-        if (n < 36) continue;
+        if (n < 44) continue;
         if (read_u32_le(buf + 0u) != kProbeMagic) continue;
 
         const uint32_t phase_id = read_u32_le(buf + 4u);
@@ -212,14 +221,19 @@ int main(int argc, char** argv) {
         }
         const uint8_t rx_dscp = rx_tos >> 2u;
 
-        const uint32_t frame_id = read_u32_le(buf +  8u);
-        const uint16_t tot_f    = read_u16_le(buf + 14u);
-        const uint8_t  sub      = std::min<uint8_t>(4u, buf[16]);
-        const uint8_t  tx_dscp  = buf[17];
-        const uint8_t  topo     = buf[18];
-        const uint32_t seq      = read_u32_le(buf + 28u);
+        const uint32_t frame_id    = read_u32_le(buf +  8u);
+        const uint16_t tot_f       = read_u16_le(buf + 14u);
+        const uint8_t  sub         = std::min<uint8_t>(4u, buf[16]);
+        const uint8_t  tx_dscp     = buf[17];
+        const uint8_t  topo        = buf[18];
+        const uint64_t tx_send_ns  = read_u64_le(buf + 20u);
+        const uint32_t seq         = read_u32_le(buf + 28u);
+        const uint64_t tx_birth_ns = read_u64_le(buf + 36u);
 
         PhaseStats& ps = stats[phase_id];
+        if (tx_send_ns != 0ull) {
+            ps.owd_samples.push_back({tx_send_ns, tx_birth_ns, rx_ns, frame_id, sub != 2u});
+        }
         ps.topo_code = topo;
         ps.seen_src_ports.insert(ntohs(peer.sin_port));
         ps.stream_id            = read_u16_le(buf + 32u);
@@ -266,15 +280,13 @@ int main(int argc, char** argv) {
         } else {
             if (seq < ps.max_seq) {
                 ++ps.out_of_order_pkts;
-            } else if (seq > ps.max_seq + 1u) {
-                const uint32_t gap = seq - ps.max_seq - 1u;
-                ps.burst_loss_lengths.push_back(gap);
-                ps.max_burst_gap = std::max<size_t>(ps.max_burst_gap, static_cast<size_t>(gap));
-                ps.max_seq = seq;
+                if (seq < ps.min_seq) ps.min_seq = seq;
             } else {
                 ps.max_seq = seq;
             }
         }
+        ps.rx_seqs.push_back(seq);
+        ps.rx_seq_sub.push_back(sub);
 
         FrameWindow& fw = ps.frames[frame_id];
         if (fw.expected_pkts == 0u) {
@@ -323,7 +335,32 @@ int main(int argc, char** argv) {
         if (rx_tot == 0u) continue;
 
         const size_t exp_tot = ps.has_seq ? static_cast<size_t>(ps.max_seq - ps.min_seq + 1u) : rx_tot;
-        const double loss_pct = (exp_tot > rx_tot) ? (100.0 * double(exp_tot - rx_tot) / double(exp_tot)) : 0.0;
+        // Compute TRUE post-reorder packet erasures via exact sequence bitmap (immune to WMM CS4 overtaking CS0!)
+        ps.burst_loss_lengths.clear();
+        ps.max_burst_gap = 0u;
+        size_t true_lost_pkts = 0u;
+        if (ps.has_seq && exp_tot <= 2'000'000u) {
+            std::vector<uint8_t> present(exp_tot, 0u);
+            for (uint32_t s : ps.rx_seqs) {
+                if (s >= ps.min_seq && s <= ps.max_seq) present[s - ps.min_seq] = 1u;
+            }
+            uint32_t cur_loss_run = 0u;
+            for (size_t idx = 0u; idx < exp_tot; ++idx) {
+                if (present[idx] == 0u) {
+                    ++cur_loss_run;
+                    ++true_lost_pkts;
+                } else if (cur_loss_run > 0u) {
+                    ps.burst_loss_lengths.push_back(cur_loss_run);
+                    ps.max_burst_gap = std::max<size_t>(ps.max_burst_gap, cur_loss_run);
+                    cur_loss_run = 0u;
+                }
+            }
+            if (cur_loss_run > 0u) {
+                ps.burst_loss_lengths.push_back(cur_loss_run);
+                ps.max_burst_gap = std::max<size_t>(ps.max_burst_gap, cur_loss_run);
+            }
+        }
+        const double loss_pct = (exp_tot > 0u) ? (100.0 * double(true_lost_pkts) / double(exp_tot)) : 0.0;
 
         std::vector<double> span_all_ms, span_u0u1_ms;
         for (const auto& kv : ps.frames) {
@@ -341,13 +378,21 @@ int main(int argc, char** argv) {
             for (uint32_t bl : ps.burst_loss_lengths) if (bl >= k) ++c;
             return c;
         };
+        auto owd = ullc::OneWayDelayEnvelope::analyze(ps.owd_samples);
         std::printf("\n[%s] Stream=%u (CtrlPort=%u, src_ports=%zu) | RX=%zu/%zu (loss=%.2f%%, max_burst=%zu, OoO=%zu) | Silence max=%.2f ms (>=80ms AWDL:%zu)\n",
                     kPhaseNames[pid], unsigned(ps.stream_id), unsigned(ps.advertised_ctrl_port), ps.seen_src_ports.size(),
                     rx_tot, exp_tot, loss_pct, ps.max_burst_gap, ps.out_of_order_pkts,
                     ps.max_silence_ms, ps.gaps_gt_80ms);
         std::printf("  [Burst Loss ] Events=%zu | N(L>=1)=%zu, N(L>=2)=%zu, N(L>=4)=%zu, N(L>=8)=%zu, N(L>=16)=%zu\n",
                     ps.burst_loss_lengths.size(), count_ge(1u), count_ge(2u), count_ge(4u), count_ge(8u), count_ge(16u));
-        std::printf("  [Frame Span ] U0+U1 Critical Span: P50=%.2f ms, P95=%.2f ms, P99=%.2f ms | Full(incl L2): P50=%.2f ms, P95=%.2f ms\n",
+        std::printf("  [OneWay QDel] Pkt Queueing d_k: P50=%.2f ms, P95=%.2f ms, P99=%.2f ms, Max=%.2f ms | 1st-Pkt P99=%.2f ms (skew=%+.1f ppm)\n",
+                    pct(owd.pkt_queue_delay_ms, 50.0), pct(owd.pkt_queue_delay_ms, 95.0),
+                    pct(owd.pkt_queue_delay_ms, 99.0), pct(owd.pkt_queue_delay_ms, 100.0),
+                    pct(owd.frame_first_qdel_ms, 99.0), owd.skew_ppm);
+        std::printf("  [True FrmDel] Playout U0+U1 Delivery (immune to burst compression!): P50=%.2f ms, P95=%.2f ms, P99=%.2f ms, Max=%.2f ms\n",
+                    pct(owd.frame_delivery_u0u1_ms, 50.0), pct(owd.frame_delivery_u0u1_ms, 95.0),
+                    pct(owd.frame_delivery_u0u1_ms, 99.0), pct(owd.frame_delivery_u0u1_ms, 100.0));
+        std::printf("  [Frame Span ] U0+U1 RX Dispersion: P50=%.2f ms, P95=%.2f ms, P99=%.2f ms | Full(incl L2): P50=%.2f ms, P95=%.2f ms\n",
                     pct(span_u0u1_ms, 50.0), pct(span_u0u1_ms, 95.0), pct(span_u0u1_ms, 99.0),
                     pct(span_all_ms, 50.0), pct(span_all_ms, 95.0));
         std::printf("  [A-MPDU Trn ] All-Pkts (<=35us): mean=%.2f pkts/burst (P90=%u) | U0-Sublayer: mean=%.2f pkts/burst (P90=%u)\n",

@@ -1,6 +1,14 @@
 #version 450
-#extension GL_KHR_shader_subgroup_basic      : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+uint cluster16_add_u(uint v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
 
 // ULLC Gate M2/M4 Stage 0a — 1/4-Scale (480x272) Box-Pyramid + Distance-Penalized +-64 px Coarse ME
 //   - Pass 0 (510 WGs): Downsamples Cur & Ref 1920x1088 Luma -> 480x272 1/4 box-pyramids (261 KB total in GPU L2).
@@ -135,16 +143,18 @@ void main() {
     int c0   = load_pyr_u8(0u, px + 0, py);
     int c1   = load_pyr_u8(0u, px + 1, py);
     int c_dn = load_pyr_u8(0u, px + 0, min(py + 1, 271));
-    uint pyr_act = subgroupAdd(uint(abs(c0 - c1) + abs(c0 - c_dn)));
+    uint pyr_act = cluster16_add_u(uint(abs(c0 - c1) + abs(c0 - c_dn)));
 
     // 53-point stride-2 pyr-px grid (`[-64..+64] x [-8..+8]` full-pel in Stage 1 -> `[-64..+64] x [-20..+20]` after Stage 2!)
-    uint sad_origin = subgroupAdd(uint(abs(c0 - int((s_pyr_ref[uint(lpy) * 16u + (uint(lpx) >> 2u)] >> ((uint(lpx) & 2u) * 8u)) & 0xFFu))
-                                     + abs(c1 - int((s_pyr_ref[uint(lpy) * 16u + (uint(lpx) >> 2u)] >> (((uint(lpx) & 2u) + 1u) * 8u)) & 0xFFu))));
-    // Aperture-problem & shot-noise gate:
-    //   1) If `4x4`-box-averaged `(0,0)` residual is `<= 80` across 32 pyr-px (`<= 2.5 LSB/patch`), the superblock is stationary!
-    //   2) Any non-zero coarse jump must reduce `(0,0)` SAD by at least `25%` (`sad_origin >> 2`) + distance penalty,
-    //      eliminating +-64 px sliding along straight desk/wall edges while preserving 100% lock on genuine moving objects!
-    uint min_jump_gain = max(28u, sad_origin >> 2u);
+    uint sad_origin = cluster16_add_u(uint(abs(c0 - int((s_pyr_ref[uint(lpy) * 16u + (uint(lpx) >> 2u)] >> ((uint(lpx) & 2u) * 8u)) & 0xFFu))
+                                         + abs(c1 - int((s_pyr_ref[uint(lpy) * 16u + (uint(lpx) >> 2u)] >> (((uint(lpx) & 2u) + 1u) * 8u)) & 0xFFu))));
+    // Piecewise radiometric shot-noise & straight-edge aperture gate (`Audit §2`):
+    //   1) `sad_origin <= 80` (`<= 2.5 LSB/patch` after 4x4 averaging): superblock is stationary -> lock to `(0, 0)`.
+    //   2) Weak-texture zone (`80 < sad_origin <= 192`): require `>= 25%` relative SAD drop (`sad_origin >> 2`, in `[21..48]`).
+    //   3) High-contrast / high-ISO zone (`sad_origin > 192`): CMOS shot+read noise is additive (NOT proportional to contrast!),
+    //      so cap noise margin at `tau_noise = 52` — blocking 100% of straight-edge sliding while preserving real moving
+    //      silhouettes under high-ISO noise floor or motion blur (e.g. `SAD(0,0)=600 -> SAD(+20px)=470`)!
+    uint min_jump_gain = (sad_origin <= 192u) ? max(28u, sad_origin >> 2u) : 52u;
     uint best_s1 = (sad_origin << 8u);
     int  bx = 0, by = 0;
     if (sad_origin > 80u) {
@@ -164,7 +174,7 @@ void main() {
             int  r0  = int((w >> sh) & 0xFFu);
             int  r1  = int((w >> (sh + 8u)) & 0xFFu);
             uint sad  = uint(abs(c0 - r0) + abs(c1 - r1));
-            uint cost = subgroupAdd(sad) + min_jump_gain + pyr_dist_penalty(dx, dy, pyr_act);
+            uint cost = cluster16_add_u(sad) + min_jump_gain + pyr_dist_penalty(dx, dy, pyr_act);
             uint pk   = (cost << 8u) | i;
             if (pk < best_s1) {
                 best_s1 = pk;
@@ -186,7 +196,7 @@ void main() {
             int  r0  = int((w0 >> ((sx0 & 3u) * 8u)) & 0xFFu);
             int  r1  = int((w1 >> (((sx0 + 1u) & 3u) * 8u)) & 0xFFu);
             uint sad  = uint(abs(c0 - r0) + abs(c1 - r1));
-            uint cost = subgroupAdd(sad) + min_jump_gain + pyr_dist_penalty(dx, dy, pyr_act);
+            uint cost = cluster16_add_u(sad) + min_jump_gain + pyr_dist_penalty(dx, dy, pyr_act);
             uint pk   = (cost << 8u) | i;
             if (pk < best_s3) best_s3 = pk;
         }

@@ -188,12 +188,13 @@ int main(int argc, char** argv) {
                 b[19] = pack_alf_flags(f % 8 == 0, lay, 7u, ref_excl, ph.tally == TallyState::ProgramOnAir);
                 write_u64_le(b + 20u, 0ull);
                 write_u32_le(b + 28u, seq_global++);
-                // Embed canonical `stream_id` and `ctrl_port` in payload bytes [32..35] for receiver verification
+                // Embed canonical `stream_id`, `ctrl_port`, and `t_frame_target` (`tx_birth_ns`) for drift-free RX delay!
                 write_u16_le(b + 32u, stream_id);
                 write_u16_le(b + 34u, transport.canonical_ctrl_port());
+                write_u64_le(b + 36u, t_frame_target);
 
                 uint32_t prng = 0x9E3779B9u ^ (seq_global * 0x85EBCA6Bu);
-                for (size_t k = 36u; k + 4u <= pkt_bytes; k += 4u) {
+                for (size_t k = 44u; k + 4u <= pkt_bytes; k += 4u) {
                     prng ^= prng << 13u; prng ^= prng >> 17u; prng ^= prng << 5u;
                     write_u32_le(b + k, prng);
                 }

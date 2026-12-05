@@ -104,6 +104,16 @@ inline uint32_t fnv1a_32_wire(const uint8_t* data, size_t len, uint32_t hash = 0
     return hash;
 }
 
+inline uint32_t ctz_u64_nz(uint64_t x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_ctzll(x));
+#else
+    uint32_t n = 0u;
+    while ((x & 1ull) == 0ull) { x >>= 1u; ++n; }
+    return n;
+#endif
+}
+
 } // namespace
 
 uint8_t gf256_mul(uint8_t a, uint8_t b) noexcept {
@@ -431,11 +441,114 @@ void EwRlcDecoder::reset_frame(uint32_t frame_id) noexcept {
     has_frame_ = true;
     frame_id_  = frame_id;
     for (GenState& gs : gens_) {
-        gs.known.fill(false);
-        gs.known_code_len.fill(0u);
-        for (PivotRow& pr : gs.pivots) {
-            pr.active   = false;
-            pr.code_len = 0u;
+        gs.known_mask[0]        = 0ull;
+        gs.known_mask[1]        = 0ull;
+        gs.known_mask[2]        = 0ull;
+        gs.active_pivot_mask[0] = 0ull;
+        gs.active_pivot_mask[1] = 0ull;
+        gs.active_pivot_mask[2] = 0ull;
+        gs.pivot_slot.fill(-1);
+        for (PivotRow& pr : gs.pool) {
+            pr.active = false;
+        }
+    }
+}
+
+int EwRlcDecoder::alloc_pivot_slot(GenState& gs) noexcept {
+    for (size_t s = 0u; s < kCauchyMaxParity; ++s) {
+        if (!gs.pool[s].active) return static_cast<int>(s);
+    }
+    return -1;
+}
+
+void EwRlcDecoder::insert_reduced_row(GenState& gs, PivotRow& row) {
+    for (uint32_t w = 0u; w < 3u; ++w) {
+        while (row.nz_mask[w] != 0ull) {
+            const uint32_t bit = ctz_u64_nz(row.nz_mask[w]);
+            const uint32_t j   = w * 64u + bit;
+            const uint8_t  cj  = row.coeff[j];
+            if (cj == 0u) {
+                row.nz_mask[w] &= ~(1ull << bit);
+                continue;
+            }
+            const int pslot = gs.pivot_slot[j];
+            if (pslot >= 0) {
+                const PivotRow& pj = gs.pool[static_cast<size_t>(pslot)];
+                const uint16_t mlen = std::max<uint16_t>(row.code_len, pj.code_len);
+                if (mlen > row.code_len) {
+                    std::memset(row.rhs.data() + row.code_len, 0, mlen - row.code_len);
+                    row.code_len = mlen;
+                }
+                for (uint32_t pw = w; pw < 3u; ++pw) {
+                    uint64_t pm = pj.nz_mask[pw];
+                    while (pm != 0ull) {
+                        const uint32_t pb = ctz_u64_nz(pm);
+                        pm &= (pm - 1ull);
+                        const uint32_t k  = pw * 64u + pb;
+                        const uint8_t  nv = static_cast<uint8_t>(row.coeff[k] ^ gf256_mul(cj, pj.coeff[k]));
+                        row.coeff[k] = nv;
+                        if (nv != 0u) row.nz_mask[pw] |=  (1ull << pb);
+                        else          row.nz_mask[pw] &= ~(1ull << pb);
+                    }
+                }
+                gf256_mul_add_region(row.rhs.data(), pj.rhs.data(), cj, pj.code_len);
+            } else {
+                const int slot = alloc_pivot_slot(gs);
+                if (slot < 0) return;
+
+                const uint8_t inv = gf256_inv(cj);
+                if (inv != 1u) {
+                    for (uint32_t rw = w; rw < 3u; ++rw) {
+                        uint64_t rm = row.nz_mask[rw];
+                        while (rm != 0ull) {
+                            const uint32_t rb = ctz_u64_nz(rm);
+                            rm &= (rm - 1ull);
+                            const uint32_t k = rw * 64u + rb;
+                            row.coeff[k] = gf256_mul(row.coeff[k], inv);
+                        }
+                    }
+                    gf256_mul_scale_region(row.rhs.data(), inv, row.code_len);
+                }
+
+                // RREF upward back-substitution into existing active pivots `p < j` (`O(e^2)`!)
+                for (uint32_t uw = 0u; uw <= w; ++uw) {
+                    uint64_t am = gs.active_pivot_mask[uw];
+                    while (am != 0ull) {
+                        const uint32_t ub = ctz_u64_nz(am);
+                        am &= (am - 1ull);
+                        const uint32_t p = uw * 64u + ub;
+                        if (p >= j) break;
+                        PivotRow& up = gs.pool[static_cast<size_t>(gs.pivot_slot[p])];
+                        const uint8_t f = up.coeff[j];
+                        if (f == 0u) continue;
+                        const uint16_t mlen = std::max<uint16_t>(up.code_len, row.code_len);
+                        if (mlen > up.code_len) {
+                            std::memset(up.rhs.data() + up.code_len, 0, mlen - up.code_len);
+                            up.code_len = mlen;
+                        }
+                        for (uint32_t rw = w; rw < 3u; ++rw) {
+                            uint64_t rm = row.nz_mask[rw];
+                            while (rm != 0ull) {
+                                const uint32_t rb = ctz_u64_nz(rm);
+                                rm &= (rm - 1ull);
+                                const uint32_t k  = rw * 64u + rb;
+                                const uint8_t  nv = static_cast<uint8_t>(up.coeff[k] ^ gf256_mul(f, row.coeff[k]));
+                                up.coeff[k] = nv;
+                                if (nv != 0u) up.nz_mask[rw] |=  (1ull << rb);
+                                else          up.nz_mask[rw] &= ~(1ull << rb);
+                            }
+                        }
+                        gf256_mul_add_region(up.rhs.data(), row.rhs.data(), f, row.code_len);
+                    }
+                }
+
+                row.active    = true;
+                row.pivot_col = static_cast<uint8_t>(j);
+                gs.pool[static_cast<size_t>(slot)] = row;
+                gs.pivot_slot[j]                   = static_cast<int8_t>(slot);
+                gs.active_pivot_mask[w]           |= (1ull << bit);
+                return;
+            }
         }
     }
 }
@@ -445,60 +558,76 @@ void EwRlcDecoder::try_extract_solved(uint8_t gen_id, std::vector<AlfPacket>& ou
     bool progress = true;
     while (progress) {
         progress = false;
-        for (uint32_t col = 0u; col < kCauchyMaxSrc; ++col) {
-            PivotRow& pr = gs.pivots[col];
-            if (!pr.active) continue;
+        for (uint32_t w = 0u; w < 3u; ++w) {
+            uint64_t am = gs.active_pivot_mask[w];
+            while (am != 0ull) {
+                const uint32_t bit = ctz_u64_nz(am);
+                am &= (am - 1ull);
+                const uint32_t col   = w * 64u + bit;
+                const int      pslot = gs.pivot_slot[col];
+                if (pslot < 0) continue;
+                PivotRow& pr = gs.pool[static_cast<size_t>(pslot)];
 
-            uint32_t nz_cnt = 0u;
-            for (uint32_t j = col; j < kCauchyMaxSrc; ++j) {
-                if (pr.coeff[j] != 0u) {
-                    ++nz_cnt;
-                    if (nz_cnt > 1u) break;
+                const uint64_t only_col = (1ull << bit);
+                const bool weight_one   = (pr.nz_mask[w] == only_col)
+                                       && (pr.nz_mask[(w + 1u) % 3u] == 0ull)
+                                       && (pr.nz_mask[(w + 2u) % 3u] == 0ull);
+                if (!weight_one) continue;
+
+                // Weight-1 RREF pivot (`pr.coeff[col] == 1`): `pr.rhs` IS `[u16_le(true_len) || D_col]`!
+                const uint16_t true_len = read_u16_le(pr.rhs.data());
+                pr.active               = false;
+                gs.pivot_slot[col]      = -1;
+                gs.active_pivot_mask[w] &= ~only_col;
+
+                if (true_len < kAlfHeaderBytes || true_len > kAlfMaxDatagramBytes || static_cast<size_t>(2u) + true_len > pr.code_len) {
+                    continue;
                 }
-            }
-            if (nz_cnt != 1u) continue; // Wait for more parities/sources
-
-            // Weight-1 RREF pivot (`pr.coeff[col] == 1`): `pr.rhs` IS the recovered Galois vector `[u16_le(true_len) || D_col]`!
-            const uint16_t true_len = read_u16_le(pr.rhs.data());
-            pr.active = false;
-            if (true_len < kAlfHeaderBytes || true_len > kAlfMaxDatagramBytes || static_cast<size_t>(2u) + true_len > pr.code_len) {
-                continue;
-            }
-            const uint8_t* raw_pkt   = pr.rhs.data() + 2u;
-            const uint16_t pay_bytes = read_u16_le(raw_pkt + 22u);
-            if (read_u32_le(raw_pkt + 0u) != kAlfMagicVer || kAlfHeaderBytes + pay_bytes != true_len) {
-                continue;
-            }
-            uint32_t h = fnv1a_32_wire(raw_pkt, 28u);
-            h = fnv1a_32_wire(raw_pkt + kAlfHeaderBytes, pay_bytes, h);
-            if (h != read_u32_le(raw_pkt + 28u)) {
-                continue;
-            }
-
-            AlfPacket rec{};
-            rec.size = true_len;
-            std::memcpy(rec.bytes.data(), raw_pkt, true_len);
-            out_recovered.push_back(rec);
-            ++recovered_cnt_;
-
-            gs.known[col]          = true;
-            gs.known_code_len[col] = static_cast<uint16_t>(2u + true_len);
-            std::memcpy(gs.known_vec[col].data(), pr.rhs.data(), 2u + true_len);
-
-            // Substitute newly recovered `col` into any upper pivot rows `p < col`!
-            for (uint32_t p = 0u; p < col; ++p) {
-                PivotRow& up = gs.pivots[p];
-                if (!up.active || up.coeff[col] == 0u) continue;
-                const uint8_t f = up.coeff[col];
-                up.coeff[col]   = 0u;
-                const uint16_t need = std::max<uint16_t>(up.code_len, gs.known_code_len[col]);
-                if (need > up.code_len) {
-                    std::memset(up.rhs.data() + up.code_len, 0, need - up.code_len);
-                    up.code_len = need;
+                const uint8_t* raw_pkt   = pr.rhs.data() + 2u;
+                const uint16_t pay_bytes = read_u16_le(raw_pkt + 22u);
+                if (read_u32_le(raw_pkt + 0u) != kAlfMagicVer || kAlfHeaderBytes + pay_bytes != true_len) {
+                    continue;
                 }
-                gf256_mul_add_region(up.rhs.data(), gs.known_vec[col].data(), f, gs.known_code_len[col]);
+                uint32_t h = fnv1a_32_wire(raw_pkt, 28u);
+                h = fnv1a_32_wire(raw_pkt + kAlfHeaderBytes, pay_bytes, h);
+                if (h != read_u32_le(raw_pkt + 28u)) {
+                    continue;
+                }
+
+                AlfPacket rec{};
+                rec.size = true_len;
+                std::memcpy(rec.bytes.data(), raw_pkt, true_len);
+                out_recovered.push_back(rec);
+                ++recovered_cnt_;
+
+                const uint16_t clen    = static_cast<uint16_t>(2u + true_len);
+                gs.known_mask[w]      |= only_col;
+                gs.known_code_len[col] = clen;
+                std::memcpy(gs.known_vec[col].data(), pr.rhs.data(), clen);
+
+                // Back-substitute newly recovered `col` into any remaining active upper pivots `p < col`!
+                for (uint32_t uw = 0u; uw <= w; ++uw) {
+                    uint64_t um = gs.active_pivot_mask[uw];
+                    while (um != 0ull) {
+                        const uint32_t ub = ctz_u64_nz(um);
+                        um &= (um - 1ull);
+                        const uint32_t p = uw * 64u + ub;
+                        if (p >= col) break;
+                        PivotRow& up = gs.pool[static_cast<size_t>(gs.pivot_slot[p])];
+                        const uint8_t f = up.coeff[col];
+                        if (f == 0u) continue;
+                        up.coeff[col]   = 0u;
+                        up.nz_mask[w]  &= ~only_col;
+                        const uint16_t need = std::max<uint16_t>(up.code_len, clen);
+                        if (need > up.code_len) {
+                            std::memset(up.rhs.data() + up.code_len, 0, need - up.code_len);
+                            up.code_len = need;
+                        }
+                        gf256_mul_add_region(up.rhs.data(), gs.known_vec[col].data(), f, clen);
+                    }
+                }
+                progress = true;
             }
-            progress = true;
         }
     }
 }
@@ -515,90 +644,62 @@ void EwRlcDecoder::observe_source_packet(const AlfPacket& pkt, std::vector<AlfPa
     const uint8_t seq    = pkt.fec_seq_in_gen();
     if (gen_id >= kMaxFecGenerations || seq >= kCauchyMaxSrc) return;
 
-    GenState& gs = gens_[gen_id];
-    if (gs.known[seq]) return;
+    GenState&      gs   = gens_[gen_id];
+    const uint32_t sw   = seq >> 6u;
+    const uint64_t sbit = 1ull << (seq & 63u);
+    if ((gs.known_mask[sw] & sbit) != 0ull) return;
 
-    const uint16_t clen = static_cast<uint16_t>(2u + pkt.size);
-    gs.known[seq]          = true;
+    const uint16_t clen    = static_cast<uint16_t>(2u + pkt.size);
+    gs.known_mask[sw]     |= sbit;
     gs.known_code_len[seq] = clen;
     write_u16_le(gs.known_vec[seq].data(), pkt.size);
     std::memcpy(gs.known_vec[seq].data() + 2u, pkt.bytes.data(), pkt.size);
 
-    // Eliminate `seq` from any active pending pivot rows!
+    // O(1) fast-exit when no unresolved erasures are active (`99.9%` of in-order packets!)
+    if ((gs.active_pivot_mask[0] | gs.active_pivot_mask[1] | gs.active_pivot_mask[2]) == 0ull) {
+        return;
+    }
+
     bool touched = false;
-    if (gs.pivots[seq].active) {
-        // Turn `gs.pivots[seq]` into a non-pivot row by subtracting `1 * known_vec[seq]` and re-inserting if non-zero!
-        PivotRow orphan = gs.pivots[seq];
-        gs.pivots[seq].active = false;
-        orphan.coeff[seq] = 0u;
+    const int pslot_seq = gs.pivot_slot[seq];
+    if (pslot_seq >= 0) {
+        PivotRow orphan = gs.pool[static_cast<size_t>(pslot_seq)];
+        gs.pool[static_cast<size_t>(pslot_seq)].active = false;
+        gs.pivot_slot[seq]        = -1;
+        gs.active_pivot_mask[sw] &= ~sbit;
+
+        orphan.coeff[seq]   = 0u;
+        orphan.nz_mask[sw] &= ~sbit;
         const uint16_t need = std::max<uint16_t>(orphan.code_len, clen);
         if (need > orphan.code_len) {
             std::memset(orphan.rhs.data() + orphan.code_len, 0, need - orphan.code_len);
             orphan.code_len = need;
         }
         gf256_mul_add_region(orphan.rhs.data(), gs.known_vec[seq].data(), 1u, clen);
-
-        // Reduce `orphan` against remaining pivots `> seq` and insert at first non-zero column
-        for (uint32_t j = static_cast<uint32_t>(seq) + 1u; j < kCauchyMaxSrc; ++j) {
-            if (orphan.coeff[j] == 0u) continue;
-            if (gs.known[j]) {
-                const uint8_t f = orphan.coeff[j];
-                orphan.coeff[j] = 0u;
-                const uint16_t mlen = std::max<uint16_t>(orphan.code_len, gs.known_code_len[j]);
-                if (mlen > orphan.code_len) {
-                    std::memset(orphan.rhs.data() + orphan.code_len, 0, mlen - orphan.code_len);
-                    orphan.code_len = mlen;
-                }
-                gf256_mul_add_region(orphan.rhs.data(), gs.known_vec[j].data(), f, gs.known_code_len[j]);
-                continue;
-            }
-            if (gs.pivots[j].active) {
-                const uint8_t f = orphan.coeff[j];
-                PivotRow& pj = gs.pivots[j];
-                const uint16_t mlen = std::max<uint16_t>(orphan.code_len, pj.code_len);
-                if (mlen > orphan.code_len) {
-                    std::memset(orphan.rhs.data() + orphan.code_len, 0, mlen - orphan.code_len);
-                    orphan.code_len = mlen;
-                }
-                gf256_mul_add_region(orphan.coeff.data() + j, pj.coeff.data() + j, f, kCauchyMaxSrc - j);
-                gf256_mul_add_region(orphan.rhs.data(), pj.rhs.data(), f, pj.code_len);
-            } else {
-                const uint8_t inv = gf256_inv(orphan.coeff[j]);
-                gf256_mul_scale_region(orphan.coeff.data() + j, inv, kCauchyMaxSrc - j);
-                gf256_mul_scale_region(orphan.rhs.data(), inv, orphan.code_len);
-                // RREF back-substitute `j` into all upper rows `p < j`
-                for (uint32_t p = 0u; p < j; ++p) {
-                    PivotRow& up = gs.pivots[p];
-                    if (!up.active || up.coeff[j] == 0u) continue;
-                    const uint8_t f = up.coeff[j];
-                    const uint16_t mlen = std::max<uint16_t>(up.code_len, orphan.code_len);
-                    if (mlen > up.code_len) {
-                        std::memset(up.rhs.data() + up.code_len, 0, mlen - up.code_len);
-                        up.code_len = mlen;
-                    }
-                    gf256_mul_add_region(up.coeff.data() + j, orphan.coeff.data() + j, f, kCauchyMaxSrc - j);
-                    gf256_mul_add_region(up.rhs.data(), orphan.rhs.data(), f, orphan.code_len);
-                }
-                orphan.active = true;
-                gs.pivots[j]  = orphan;
-                touched       = true;
-                break;
-            }
-        }
+        insert_reduced_row(gs, orphan);
+        touched = true;
     }
 
-    for (uint32_t p = 0u; p < seq; ++p) {
-        PivotRow& up = gs.pivots[p];
-        if (!up.active || up.coeff[seq] == 0u) continue;
-        const uint8_t f = up.coeff[seq];
-        up.coeff[seq]   = 0u;
-        const uint16_t need = std::max<uint16_t>(up.code_len, clen);
-        if (need > up.code_len) {
-            std::memset(up.rhs.data() + up.code_len, 0, need - up.code_len);
-            up.code_len = need;
+    for (uint32_t uw = 0u; uw <= sw; ++uw) {
+        uint64_t um = gs.active_pivot_mask[uw];
+        while (um != 0ull) {
+            const uint32_t ub = ctz_u64_nz(um);
+            um &= (um - 1ull);
+            const uint32_t p = uw * 64u + ub;
+            if (p >= seq) break;
+            PivotRow& up = gs.pool[static_cast<size_t>(gs.pivot_slot[p])];
+            const uint8_t f = up.coeff[seq];
+            if (f == 0u) continue;
+            up.coeff[seq]   = 0u;
+            up.nz_mask[sw] &= ~sbit;
+            const uint16_t need = std::max<uint16_t>(up.code_len, clen);
+            if (need > up.code_len) {
+                std::memset(up.rhs.data() + up.code_len, 0, need - up.code_len);
+                up.code_len = need;
+            }
+            gf256_mul_add_region(up.rhs.data(), gs.known_vec[seq].data(), f, clen);
+            touched = true;
         }
-        gf256_mul_add_region(up.rhs.data(), gs.known_vec[seq].data(), f, clen);
-        touched = true;
     }
 
     if (touched) {
@@ -637,63 +738,59 @@ bool EwRlcDecoder::ingest_repair_packet(std::span<const uint8_t> datagram, std::
     }
 
     GenState& gs = gens_[gen_id];
+    const uint64_t missing[3] = {
+        col_mask[0] & ~gs.known_mask[0],
+        col_mask[1] & ~gs.known_mask[1],
+        col_mask[2] & ~gs.known_mask[2]
+    };
+    // 0-Galois-op fast skip: if every source packet in `col_mask` is already known, this repair equation is redundant!
+    if ((missing[0] | missing[1] | missing[2]) == 0ull) {
+        return true;
+    }
+
     PivotRow row{};
     row.code_len = code_len;
     std::memcpy(row.rhs.data(), b + kEwRlcHeaderBytes, code_len);
 
-    // Build Cauchy row over full 192-bit `col_mask[3]` and immediately eliminate already-known source columns!
-    for (uint32_t y = win_first; y <= win_last; ++y) {
-        if (((col_mask[y >> 6u] >> (y & 63u)) & 1ull) == 0ull) continue;
-        const uint8_t coeff = gf256_cauchy_coeff(parity_id, static_cast<uint8_t>(y));
-        if (gs.known[y]) {
-            const uint16_t mlen = std::max<uint16_t>(row.code_len, gs.known_code_len[y]);
+    for (uint32_t w = (win_first >> 6u); w <= (win_last >> 6u); ++w) {
+        // 1) Substitute already-known source packets (`col_mask & gs.known_mask`) via SIMD `gf256_mul_add_region`
+        uint64_t km = col_mask[w] & gs.known_mask[w];
+        while (km != 0ull) {
+            const uint32_t bit   = ctz_u64_nz(km);
+            km &= (km - 1ull);
+            const uint32_t y     = w * 64u + bit;
+            const uint8_t  coeff = gf256_cauchy_coeff(parity_id, static_cast<uint8_t>(y));
+            const uint16_t mlen  = std::max<uint16_t>(row.code_len, gs.known_code_len[y]);
             if (mlen > row.code_len) {
                 std::memset(row.rhs.data() + row.code_len, 0, mlen - row.code_len);
                 row.code_len = mlen;
             }
             gf256_mul_add_region(row.rhs.data(), gs.known_vec[y].data(), coeff, gs.known_code_len[y]);
-        } else {
-            row.coeff[y] = coeff;
+        }
+        // 2) Populate sparse `O(e)` unknown Cauchy coefficients (`missing[w]`)
+        uint64_t mm = missing[w];
+        row.nz_mask[w] = mm;
+        while (mm != 0ull) {
+            const uint32_t bit = ctz_u64_nz(mm);
+            mm &= (mm - 1ull);
+            const uint32_t y = w * 64u + bit;
+            row.coeff[y] = gf256_cauchy_coeff(parity_id, static_cast<uint8_t>(y));
         }
     }
 
-    // Forward elimination against existing RREF pivots + insertion + upward RREF back-substitution
-    for (uint32_t j = win_first; j < kCauchyMaxSrc; ++j) {
-        if (row.coeff[j] == 0u) continue;
-        if (gs.pivots[j].active) {
-            const uint8_t f = row.coeff[j];
-            PivotRow& pj    = gs.pivots[j];
-            const uint16_t mlen = std::max<uint16_t>(row.code_len, pj.code_len);
-            if (mlen > row.code_len) {
-                std::memset(row.rhs.data() + row.code_len, 0, mlen - row.code_len);
-                row.code_len = mlen;
-            }
-            gf256_mul_add_region(row.coeff.data() + j, pj.coeff.data() + j, f, kCauchyMaxSrc - j);
-            gf256_mul_add_region(row.rhs.data(), pj.rhs.data(), f, pj.code_len);
-        } else {
-            const uint8_t inv = gf256_inv(row.coeff[j]);
-            gf256_mul_scale_region(row.coeff.data() + j, inv, kCauchyMaxSrc - j);
-            gf256_mul_scale_region(row.rhs.data(), inv, row.code_len);
-
-            for (uint32_t p = 0u; p < j; ++p) {
-                PivotRow& up = gs.pivots[p];
-                if (!up.active || up.coeff[j] == 0u) continue;
-                const uint8_t f = up.coeff[j];
-                const uint16_t mlen = std::max<uint16_t>(up.code_len, row.code_len);
-                if (mlen > up.code_len) {
-                    std::memset(up.rhs.data() + up.code_len, 0, mlen - up.code_len);
-                    up.code_len = mlen;
-                }
-                gf256_mul_add_region(up.coeff.data() + j, row.coeff.data() + j, f, kCauchyMaxSrc - j);
-                gf256_mul_add_region(up.rhs.data(), row.rhs.data(), f, row.code_len);
-            }
-            row.active   = true;
-            gs.pivots[j] = row;
-            try_extract_solved(gen_id, out_recovered);
-            break;
-        }
-    }
+    insert_reduced_row(gs, row);
+    try_extract_solved(gen_id, out_recovered);
     return true;
+}
+
+inline uint32_t ctz_u64_nz(uint64_t x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_ctzll(x));
+#else
+    uint32_t n = 0u;
+    while ((x & 1ull) == 0ull) { x >>= 1u; ++n; }
+    return n;
+#endif
 }
 
 } // namespace ullc

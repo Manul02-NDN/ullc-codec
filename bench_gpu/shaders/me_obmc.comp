@@ -1,6 +1,14 @@
 #version 450
-#extension GL_KHR_shader_subgroup_basic      : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+uint cluster16_add_u(uint v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
 
 // ULLC Gate M2/M4 Stage 0b-Pass1 — Subgroup-Parallel Shifted-Tile 1/4-Pel Fine ME + Global (0,0) Anchor Check
 // Decoupled from OBMC (`obmc_pred.comp`) across a global Vulkan pipeline barrier (`T17`):
@@ -121,7 +129,7 @@ void main() {
 
     int c00 = cur_y_px(gx0 + 0, gy0 + 0), c20 = cur_y_px(gx0 + 2, gy0 + 0);
     int c02 = cur_y_px(gx0 + 0, gy0 + 2), c22 = cur_y_px(gx0 + 2, gy0 + 2);
-    uint blk_act = subgroupAdd(uint(abs(c00 - c20) + abs(c00 - c02) + abs(c22 - c20) + abs(c22 - c02)));
+    uint blk_act = cluster16_add_u(uint(abs(c00 - c20) + abs(c00 - c02) + abs(c22 - c20) + abs(c22 - c02)));
 
     uint best_pack = 0xFFFFFFFFu;
     for (uint k = 0u; k < 5u; ++k) {
@@ -131,7 +139,7 @@ void main() {
                  + uint(abs(c20 - ref_y_px(gx0 + 4 + 2 + dx, gy0 + 4 + 0 + dy)))
                  + uint(abs(c02 - ref_y_px(gx0 + 4 + 0 + dx, gy0 + 4 + 2 + dy)))
                  + uint(abs(c22 - ref_y_px(gx0 + 4 + 2 + dx, gy0 + 4 + 2 + dy)));
-        uint tot = subgroupAdd(sad) + mv_qpel_penalty((cvx + dx) * 4, (cvy + dy) * 4, blk_act);
+        uint tot = cluster16_add_u(sad) + mv_qpel_penalty((cvx + dx) * 4, (cvy + dy) * 4, blk_act);
         uint pk  = (tot << 8u) | ci;
         if (pk < best_pack) best_pack = pk;
     }
@@ -163,7 +171,7 @@ void main() {
                  + w01 * ref_y_px(gx0 + 2 + ix, gy0 + 3 + iy) + w11 * ref_y_px(gx0 + 3 + ix, gy0 + 3 + iy) + 128) >> 8;
 
         uint sad = uint(abs(c00 - p00) + abs(c20 - p20) + abs(c02 - p02) + abs(c22 - p22));
-        uint tot = subgroupAdd(sad) + mv_qpel_penalty(cvx * 4 + (mx_q4 >> 2), cvy * 4 + (my_q4 >> 2), blk_act);
+        uint tot = cluster16_add_u(sad) + mv_qpel_penalty(cvx * 4 + (mx_q4 >> 2), cvy * 4 + (my_q4 >> 2), blk_act);
         uint pk  = (tot << 8u) | si;
         if (pk < best_sub_pack) best_sub_pack = pk;
     }
@@ -175,7 +183,7 @@ void main() {
                    + uint(abs(c20 - global_ref_y_px(x0_sb + gx0 + 2, y0_sb + gy0 + 0)))
                    + uint(abs(c02 - global_ref_y_px(x0_sb + gx0 + 0, y0_sb + gy0 + 2)))
                    + uint(abs(c22 - global_ref_y_px(x0_sb + gx0 + 2, y0_sb + gy0 + 2)));
-        zero_cost = subgroupAdd(z_sad);
+        zero_cost = cluster16_add_u(z_sad);
     }
     if (lane16 == 0u) s_cand_cost[my_sub][my_half] = best_sub_pack;
     barrier();

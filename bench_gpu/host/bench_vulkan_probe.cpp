@@ -21,8 +21,9 @@
     do {                                                                                         \
         const VkResult _vr = (expr);                                                             \
         if (_vr != VK_SUCCESS) {                                                                 \
-            std::fprintf(stderr, "[FAIL] Vulkan error %d at %s:%d: %s\n",                        \
-                         static_cast<int>(_vr), __FILE__, __LINE__, #expr);                      \
+            std::printf("[FAIL] Vulkan error %d at %s:%d: %s\n",                                 \
+                        static_cast<int>(_vr), __FILE__, __LINE__, #expr);                       \
+            std::fflush(stdout);                                                                 \
             return 1;                                                                            \
         }                                                                                        \
     } while (0)
@@ -230,14 +231,15 @@ int main(int argc, char** argv) {
     const VkPhysicalDeviceProperties& dp = props2.properties;
 
     const VkSubgroupFeatureFlags req_sg =
-        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
-        VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
-    std::printf("[Vulkan] Device: %s | API %u.%u.%u | subgroupSize=%u | subgroupOps=0x%X | tsPeriod=%.3f ns\n",
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+        VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    std::printf("[Vulkan] Device: %s | API %u.%u.%u | subgroupSize=%u | stages=0x%X | subgroupOps=0x%X | tsPeriod=%.3f ns\n",
                 dp.deviceName,
                 VK_API_VERSION_MAJOR(dp.apiVersion),
                 VK_API_VERSION_MINOR(dp.apiVersion),
                 VK_API_VERSION_PATCH(dp.apiVersion),
                 subgroup_props.subgroupSize,
+                subgroup_props.supportedStages,
                 subgroup_props.supportedOperations,
                 static_cast<double>(dp.limits.timestampPeriod));
 
@@ -481,13 +483,24 @@ int main(int argc, char** argv) {
                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr);
 
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[m], 0, nullptr);
         if (has_gpu_timestamps) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 0);
-        vkCmdDispatch(c, kTotalSb, 1, 1);
-        if (has_gpu_timestamps) {
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
+        if (m == 0 && !compare_atomic) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
+            vkCmdDispatch(c, kTotalSb, 1, 1);
+            VkMemoryBarrier sbar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &sbar, 0, nullptr, 0, nullptr);
+            if (has_gpu_timestamps) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
+            vkCmdDispatch(c, kTotalSb, 1, 1);
+            if (has_gpu_timestamps) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
+        } else {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            vkCmdDispatch(c, kTotalSb, 1, 1);
+            if (has_gpu_timestamps) {
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
+            }
         }
 
         if (m == 0) {
@@ -645,8 +658,8 @@ int main(int argc, char** argv) {
     };
 
     std::vector<double> gpu_us, fence_us, freq_mhz;
-    // Warm up GPU DVFS
-    if (run_pass(0, 0u, false, smoke_only ? 4 : 120, false, gpu_us, fence_us, freq_mhz) != 0) return 1;
+    // Warm up GPU DVFS using decoupled production pipeline (cmd 3: 4080 EDCT + 1020 Probe, low register pressure on both Mali & Adreno!)
+    if (run_pass(3, 2u, false, smoke_only ? 4 : 120, false, gpu_us, fence_us, freq_mhz) != 0) return 1;
 
     if (compare_atomic) {
         if (run_pass(1, 0u, false, 80, false, gpu_us, fence_us, freq_mhz) != 0) return 1;
@@ -669,8 +682,8 @@ int main(int argc, char** argv) {
     }
 
     // Production Gate M2 pipeline: Decoupled Stage A (4080 WG lean E-DCT) + Stage B (1020 WG 1/4 Stratified Probe)!
-    const int      active_cmd       = smoke_only ? 0 : 3;
-    const uint32_t active_sub_shift = smoke_only ? 0u : 2u;
+    const int      active_cmd       = 3;
+    const uint32_t active_sub_shift = 2u;
     if (run_pass(active_cmd, active_sub_shift, true, smoke_only ? 6 : 120, false, gpu_us, fence_us, freq_mhz) != 0) return 1;
 
     // Copy back dev_out once to verify 0-LSB bit-exact GPU vs CPU forward_edct8x8 parity!
@@ -695,9 +708,17 @@ int main(int argc, char** argv) {
     std::array<uint32_t, ullc::kProbeCount> measured_bits{}, measured_u0u1_bits{};
     reduce_probe_stripes_dual(static_cast<const uint32_t*>(read_probe.mapped), kProbeStripes, measured_bits, measured_u0u1_bits);
 
-    if (measured_bits[5] == 0u || measured_bits[0] <= measured_bits[5]) return 1;
+    if (measured_bits[5] == 0u || measured_bits[0] <= measured_bits[5]) {
+        std::printf("[FAIL] Non-monotonic/zero probe bits: [%u, %u, %u, %u, %u, %u]\n",
+                    measured_bits[0], measured_bits[1], measured_bits[2], measured_bits[3], measured_bits[4], measured_bits[5]);
+        return 1;
+    }
     for (size_t p = 1; p < ullc::kProbeCount; ++p) {
-        if (measured_bits[p] > measured_bits[p - 1]) return 1;
+        if (measured_bits[p] > measured_bits[p - 1]) {
+            std::printf("[FAIL] Non-monotonic probe bits at p=%zu: [%u, %u, %u, %u, %u, %u]\n", p,
+                        measured_bits[0], measured_bits[1], measured_bits[2], measured_bits[3], measured_bits[4], measured_bits[5]);
+            return 1;
+        }
     }
 
     const uint64_t s0 = monotonic_ns();

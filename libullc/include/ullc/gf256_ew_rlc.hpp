@@ -29,8 +29,8 @@ struct EwRlcConfig {
     uint8_t w01_u0u1_window_pkts    = 64u; // W_01 expanding window over (U0 U U1) pkts (heals U1 MPDU CRC holes w/o NACK!)
     uint8_t u0_parities_per_batch   = 1u;  // Proactive W_0 parities emitted after each batch (CS4 AC_VI)
     uint8_t u01_period_batches      = 2u;  // Emit 1 W_01 (U0 U U1) parity every N batches (or mid-batch on >=W_01/2 pkts)
-    uint8_t tail_flush_u0_parities  = 1u;  // Mandatory tail-flush W_0 parities after batch 7 (Invariant 2!)
-    uint8_t tail_flush_u01_parities = 1u;  // Mandatory tail-flush W_01 parity after batch 7
+    uint8_t tail_flush_u0_parities  = 2u;  // Mandatory tail-flush W_0 parities after batch 7 & 192-pkt gen rollover (Invariant 2!)
+    uint8_t tail_flush_u01_parities = 1u;  // Mandatory tail-flush W_01 parity after batch 7 & 192-pkt gen rollover
 };
 
 // 48-byte self-describing wire header (`bytes[16..39]` = 192-bit `col_mask[3]`) + Galois payload:
@@ -127,19 +127,25 @@ public:
 
 private:
     struct PivotRow {
-        bool     active = false;
-        uint16_t code_len = 0u;
+        bool     active    = false;
+        uint8_t  pivot_col = 0u;
+        uint16_t code_len  = 0u;
+        uint64_t nz_mask[3]{}; // 192-bit bitmap of non-zero unknown columns in `coeff` (`O(e)` RREF!)
         std::array<uint8_t, kCauchyMaxSrc>      coeff{};
         std::array<uint8_t, kEwRlcMaxCodeBytes> rhs{};
     };
 
     struct GenState {
-        std::array<bool, kCauchyMaxSrc>                               known{};
-        std::array<uint16_t, kCauchyMaxSrc>                           known_code_len{};
-        std::array<std::array<uint8_t, kEwRlcMaxCodeBytes>, kCauchyMaxSrc> known_vec{};
-        std::array<PivotRow, kCauchyMaxSrc>                           pivots{};
+        uint64_t known_mask[3]{};        // 192-bit bitmap of known source columns (`0-ns` repair skip when `(col_mask & ~known) == 0`!)
+        uint64_t active_pivot_mask[3]{}; // 192-bit bitmap of active RREF pivot columns (`O(1)` skip when 0 pending erasures!)
+        std::array<int8_t, kCauchyMaxSrc>                                   pivot_slot{}; // -1 or index in [0..kCauchyMaxParity-1]
+        std::array<uint16_t, kCauchyMaxSrc>                                 known_code_len{};
+        std::array<std::array<uint8_t, kEwRlcMaxCodeBytes>, kCauchyMaxSrc>  known_vec{};
+        std::array<PivotRow, kCauchyMaxParity>                              pool{};
     };
 
+    int  alloc_pivot_slot(GenState& gs) noexcept;
+    void insert_reduced_row(GenState& gs, PivotRow& row);
     void try_extract_solved(uint8_t gen_id, std::vector<AlfPacket>& out_recovered);
 
     bool     has_frame_     = false;

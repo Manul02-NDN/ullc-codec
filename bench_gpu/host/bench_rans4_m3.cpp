@@ -343,7 +343,8 @@ int main(int argc, char** argv) {
         }
 
         // Measure 2T and 4T using intra-batch + packet-level work stealing (`par_fn` across ALL batches including batch 0!)
-        double enc_2t_p50_us = 0.0, enc_2t_p95_us = 0.0, b0_2t_p50_us = 0.0;
+        double enc_2t_p50_us = 0.0, b0_2t_p50_us = 0.0;
+        double enc_3t_p50_us = 0.0, enc_3t_p95_us = 0.0;
         double enc_4t_p50_us = 0.0, enc_4t_p95_us = 0.0, b0_4t_p50_us = 0.0;
         {
             PersistentTaskPool pool2(2);
@@ -373,8 +374,36 @@ int main(int argc, char** argv) {
                 t2.push_back(static_cast<double>(monotonic_ns() - f0) * 1e-3);
             }
             enc_2t_p50_us = percentile_us(t2, 50.0);
-            enc_2t_p95_us = percentile_us(t2, 95.0);
             b0_2t_p50_us  = percentile_us(b0_2, 50.0);
+        }
+        {
+            // 3T (`cpu5..7` = 2xA78 + 1xX1 on Exynos 2100, leaving `cpu4` 100% dedicated to `dhd_start_xmit` TX pacer!)
+            PersistentTaskPool pool3(3);
+            std::array<std::vector<AlfPacket>, kDefaultBatchCount> pkts_mt;
+            for (auto& bp : pkts_mt) bp.reserve(32u);
+            for (int w = 0; w < warmup_iters; ++w) {
+                for (size_t b = 0; b < kDefaultBatchCount; ++b) {
+                    pkts_mt[b].clear();
+                    encode_batch_rans4_alf(
+                        std::span<const QuantizedSuperblock>(frame_sbs).subspan(batch_offset(b), batch_len(b)),
+                        180u, static_cast<uint8_t>(b), static_cast<uint16_t>(batch_offset(b)),
+                        delta_q4, 144, 0u, 8u, pkts_mt[b], &PersistentTaskPool::c_parallel_for, &pool3);
+                }
+            }
+            std::vector<double> t3;
+            for (int it = 0; it < bench_iters; ++it) {
+                const uint64_t f0 = monotonic_ns();
+                for (size_t b = 0; b < kDefaultBatchCount; ++b) {
+                    pkts_mt[b].clear();
+                    encode_batch_rans4_alf(
+                        std::span<const QuantizedSuperblock>(frame_sbs).subspan(batch_offset(b), batch_len(b)),
+                        180u, static_cast<uint8_t>(b), static_cast<uint16_t>(batch_offset(b)),
+                        delta_q4, 144, 0u, 8u, pkts_mt[b], &PersistentTaskPool::c_parallel_for, &pool3);
+                }
+                t3.push_back(static_cast<double>(monotonic_ns() - f0) * 1e-3);
+            }
+            enc_3t_p50_us = percentile_us(t3, 50.0);
+            enc_3t_p95_us = percentile_us(t3, 95.0);
         }
         {
             PersistentTaskPool pool4(4);
@@ -529,6 +558,7 @@ int main(int argc, char** argv) {
         const double avg_all_b     = static_cast<double>(total_wire_bytes) / static_cast<double>(total_pkts);
         const double avg_full_b    = full_pkts ? (static_cast<double>(full_wire_bytes) / static_cast<double>(full_pkts)) : avg_all_b;
         const double sp_2t         = percentile_us(enc_1t_us, 50.0) / std::max(1.0, enc_2t_p50_us);
+        const double sp_3t         = percentile_us(enc_1t_us, 50.0) / std::max(1.0, enc_3t_p50_us);
         const double sp_4t         = percentile_us(enc_1t_us, 50.0) / std::max(1.0, enc_4t_p50_us);
 
         std::printf("\n=== Profile: %s | delta*=%.2f px (B=8, 2-row Intra wave in batch 0 = %.1f KB) ===\n",
@@ -545,9 +575,10 @@ int main(int argc, char** argv) {
         std::printf("  [Batch 0 IW] Heavy Intra-Wave Batch 0: 1T=%.1f us -> 2T=%.1f us -> 4T=%.1f us | Normal Inter Batch 1T P50=%.1f us\n",
                     percentile_us(batch0_1t_us, 50.0), b0_2t_p50_us, b0_4t_p50_us,
                     percentile_us(inter_batch_1t_us, 50.0));
-        std::printf("  [Enc Frame ] 1T: P50=%.3f ms (P95=%.3f) | 2T: P50=%.3f ms (P95=%.3f, %.2fx) | 4T: P50=%.3f ms (P95=%.3f, %.2fx) [1T==4T BIT-EXACT]\n",
-                    percentile_us(enc_1t_us, 50.0) * 1e-3, percentile_us(enc_1t_us, 95.0) * 1e-3,
-                    enc_2t_p50_us * 1e-3, enc_2t_p95_us * 1e-3, sp_2t,
+        std::printf("  [Enc Frame ] 1T: P50=%.3f ms | 2T: P50=%.3f ms (%.2fx) | 3T(cpu5..7): P50=%.3f ms (P95=%.3f, %.2fx) | 4T: P50=%.3f ms (P95=%.3f, %.2fx)\n",
+                    percentile_us(enc_1t_us, 50.0) * 1e-3,
+                    enc_2t_p50_us * 1e-3, sp_2t,
+                    enc_3t_p50_us * 1e-3, enc_3t_p95_us * 1e-3, sp_3t,
                     enc_4t_p50_us * 1e-3, enc_4t_p95_us * 1e-3, sp_4t);
         std::printf("  [Dec Stream] Frame 1T=%.3f ms | Streaming Per-Datagram Tail: P50=%.1f us (P95=%.1f us) after last UDP byte!\n",
                     percentile_us(dec_1t_us, 50.0) * 1e-3,
@@ -583,44 +614,83 @@ int main(int argc, char** argv) {
             const double simd_gbps = (static_cast<double>(simd_reps * simd_src.size()) / std::max(1.0, static_cast<double>(monotonic_ns() - g0)));
             if (simd_dst[0] == 0xFFu && simd_dst[1] == 0xAAu) std::printf(" "); // prevent dead-store elision
 
-            // Drop a 3-packet U0 burst in batch 2..3 + 1 isolated U1 CRC packet in batch 5 + 1 U0 packet in tail batch 7!
+            // Tag batches & collect per-batch repair packets (causal wire order: `tagged_batches[b]` -> `batch_repairs[b]`)
             auto tagged_batches = batch_pkts;
-            repairs.clear();
+            std::array<std::vector<EwRlcRepairPacket>, kDefaultBatchCount> batch_repairs;
+            size_t total_repairs = 0u, fec_bytes = 0u;
             for (size_t b = 0; b < kDefaultBatchCount; ++b) {
-                fec_enc.encode_batch(tagged_batches[b], 180u, 7u, static_cast<uint8_t>(b), b + 1u == kDefaultBatchCount, repairs);
+                fec_enc.encode_batch(tagged_batches[b], 180u, 7u, static_cast<uint8_t>(b), b + 1u == kDefaultBatchCount, batch_repairs[b]);
+                total_repairs += batch_repairs[b].size();
+                for (const auto& rp : batch_repairs[b]) fec_bytes += rp.size;
             }
 
+            // Persistent session `EwRlcDecoder` (zero per-frame heap allocation; benchmark PURE Galois algebra!)
             EwRlcDecoder fec_dec{};
             std::vector<AlfPacket> recovered;
+            recovered.reserve(16u);
+            fec_dec.reset_frame(0u);
+
+            // 1) Measure 0-loss causal `EwRlcDecoder` overhead (`missing_mask == 0` fast-skip!)
+            std::vector<double> dec_0loss_us, dec_5eras_us;
+            dec_0loss_us.reserve(static_cast<size_t>(bench_iters));
+            dec_5eras_us.reserve(static_cast<size_t>(bench_iters));
+            for (int it = 0; it < bench_iters; ++it) {
+                recovered.clear();
+                const uint64_t t0 = monotonic_ns();
+                fec_dec.reset_frame(180u);
+                for (size_t b = 0; b < kDefaultBatchCount; ++b) {
+                    for (const auto& p : tagged_batches[b]) fec_dec.observe_source_packet(p, recovered);
+                    for (const auto& rp : batch_repairs[b]) (void)fec_dec.ingest_repair_packet({rp.bytes.data(), rp.size}, recovered);
+                }
+                dec_0loss_us.push_back(static_cast<double>(monotonic_ns() - t0) * 1e-3);
+            }
+
+            // 2) Measure PURE Galois `EwRlcDecoder` latency under 5 erasures (`3 U0` burst in b2..3 + `1 U1` CRC in b5 + `1 U0` tail in b7)
+            //    streamed strictly batch-by-batch (`b = 0..7`), AND verify causal mid-frame recovery BEFORE batch 7!
+            size_t dropped_u0 = 0u, dropped_u1 = 0u, healed_before_b6 = 0u;
+            for (int it = 0; it < bench_iters; ++it) {
+                recovered.clear();
+                dropped_u0 = 0u; dropped_u1 = 0u; healed_before_b6 = 0u;
+                const uint64_t r0 = monotonic_ns();
+                fec_dec.reset_frame(180u);
+                for (size_t b = 0; b < kDefaultBatchCount; ++b) {
+                    for (const auto& p : tagged_batches[b]) {
+                        if ((b == 2u || b == 3u) && p.layer() == SubbandLayer::L0_Base && dropped_u0 < 3u) {
+                            ++dropped_u0; continue;
+                        }
+                        if (b == 5u && p.layer() == SubbandLayer::L1_Mid && dropped_u1 < 1u) {
+                            ++dropped_u1; continue;
+                        }
+                        if (b == 7u && p.layer() == SubbandLayer::L0_Base && dropped_u0 < 4u) {
+                            ++dropped_u0; continue;
+                        }
+                        fec_dec.observe_source_packet(p, recovered);
+                    }
+                    for (const auto& rp : batch_repairs[b]) {
+                        (void)fec_dec.ingest_repair_packet({rp.bytes.data(), rp.size}, recovered);
+                    }
+                    if (b == 4u) healed_before_b6 = recovered.size();
+                }
+                dec_5eras_us.push_back(static_cast<double>(monotonic_ns() - r0) * 1e-3);
+            }
+
+            // Verify causal recovery (`healed_before_b6 >= 3`!) AND full 4080/4080 bit-exact superblock reconstruction!
             ReferenceSlotBank fec_bank(1920, 1088);
             fec_bank.invalidate_slot(0);
             AlfFrameRxTracker fec_trk{};
             std::vector<QuantizedSuperblock> fec_sbs(kTotalSb);
-            size_t dropped_u0 = 0u, dropped_u1 = 0u;
-            const uint64_t r0 = monotonic_ns();
-
+            size_t du0 = 0u, du1 = 0u;
             for (size_t b = 0; b < kDefaultBatchCount; ++b) {
                 for (const auto& p : tagged_batches[b]) {
-                    if ((b == 2u || b == 3u) && p.layer() == SubbandLayer::L0_Base && dropped_u0 < 3u) {
-                        ++dropped_u0; continue;
-                    }
-                    if (b == 5u && p.layer() == SubbandLayer::L1_Mid && dropped_u1 < 1u) {
-                        ++dropped_u1; continue;
-                    }
-                    if (b == 7u && p.layer() == SubbandLayer::L0_Base && dropped_u0 < 4u) {
-                        ++dropped_u0; continue;
-                    }
-                    fec_dec.observe_source_packet(p, recovered);
+                    if ((b == 2u || b == 3u) && p.layer() == SubbandLayer::L0_Base && du0 < 3u) { ++du0; continue; }
+                    if (b == 5u && p.layer() == SubbandLayer::L1_Mid && du1 < 1u)            { ++du1; continue; }
+                    if (b == 7u && p.layer() == SubbandLayer::L0_Base && du0 < 4u)           { ++du0; continue; }
                     (void)decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, fec_sbs, &fec_bank, 0, &fec_trk);
                 }
-            }
-            for (const auto& rp : repairs) {
-                (void)fec_dec.ingest_repair_packet({rp.bytes.data(), rp.size}, recovered);
             }
             for (const auto& rec_p : recovered) {
                 (void)decode_alf_packet_rans4({rec_p.bytes.data(), rec_p.size}, 8u, fec_sbs, &fec_bank, 0, &fec_trk);
             }
-            const double rec_us = static_cast<double>(monotonic_ns() - r0) * 1e-3;
 
             size_t fec_clean = 0u;
             for (size_t sb = 0; sb < kTotalSb; ++sb) {
@@ -629,15 +699,15 @@ int main(int argc, char** argv) {
                     ++fec_clean;
                 }
             }
-            if (fec_clean != kTotalSb) {
-                std::fprintf(stderr, "[FAIL] EW-RLC failed to heal U0 burst + U1 CRC + batch 7 tail (%zu/4080)!\n", fec_clean);
+            if (fec_clean != kTotalSb || healed_before_b6 < 3u) {
+                std::fprintf(stderr, "[FAIL] EW-RLC failed (%zu/4080 clean, healed_by_b4=%zu)!\n", fec_clean, healed_before_b6);
                 return 1;
             }
-            size_t fec_bytes = 0u;
-            for (const auto& rp : repairs) fec_bytes += rp.size;
-            std::printf("  [EW-RLC FEC] %zu Cauchy parities (+%.1f%% wire) | SIMD=%.1f GB/s | Enc P50=%.1f us/f | Healed %zu U0 + %zu U1 (incl b7 tail) -> 4080/4080 bit-exact in %.1f us\n",
-                        repairs.size(), 100.0 * double(fec_bytes) / double(total_wire_bytes),
-                        simd_gbps, percentile_us(fec_enc_us, 50.0), dropped_u0, dropped_u1, rec_us);
+            std::printf("  [EW-RLC FEC] %zu parities (+%.1f%% wire) | SIMD=%.1f GB/s | Enc=%.1f us/f | Galois Dec: 0-loss=%.1f us/f, %zu-eras=%.1f us/f (b2 burst healed @b4: %zu/3) -> 4080/4080 exact\n",
+                        total_repairs, 100.0 * double(fec_bytes) / double(total_wire_bytes),
+                        simd_gbps, percentile_us(fec_enc_us, 50.0),
+                        percentile_us(dec_0loss_us, 50.0), dropped_u0 + dropped_u1, percentile_us(dec_5eras_us, 50.0),
+                        healed_before_b6);
         }
     }
 

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -10,6 +12,7 @@
 #include <span>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <vector>
 
 #if defined(__APPLE__)
 #include <pthread/qos.h>
@@ -22,9 +25,11 @@
 
 namespace ullc {
 
-// Elevates the calling TX pacing thread to prevent OS timer coalescing & little-core stalls:
+// Elevates the calling TX pacing thread and isolates its CPU core from `rans4` workers (`Audit §1.2`):
 //   - Apple XNU (macOS / iOS): `QOS_CLASS_USER_INTERACTIVE` disables background timer coalescing on 0.5 ms quanta!
-//   - Linux / Android        : `PR_SET_TIMERSLACK = 1 ns` + big/mid core affinity (`4..7`).
+//   - Linux / Android (8-core big.LITTLE, e.g. Exynos 2100 / Tensor G3):
+//     `PR_SET_TIMERSLACK = 1 ns` + pins TX pacer / `dhd_start_xmit` strictly to dedicated `cpu4` (1st Cortex-A78),
+//     leaving `cpu5..7` (2x Cortex-A78 + 1x Cortex-X1) 100% uncontended for the 3-thread `rans4` + `EW-RLC` pool!
 inline void configure_realtime_pacer_thread() noexcept {
 #if defined(__APPLE__)
     (void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -33,14 +38,32 @@ inline void configure_realtime_pacer_thread() noexcept {
     (void)::prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
 #endif
     const long nprocs = ::sysconf(_SC_NPROCESSORS_ONLN);
-    if (nprocs >= 6) {
+    if (nprocs >= 8) {
         cpu_set_t mask;
         CPU_ZERO(&mask);
-        for (long c = 4; c < nprocs; ++c) {
-            CPU_SET(static_cast<size_t>(c), &mask);
-        }
+        CPU_SET(4u, &mask); // Dedicated big/mid core `cpu4` for `sendmmsg` + `dhd_start_xmit` IOMMU/PCIe TX!
+        (void)::sched_setaffinity(0, sizeof(mask), &mask);
+    } else if (nprocs >= 6) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        for (long c = 4; c < nprocs; ++c) CPU_SET(static_cast<size_t>(c), &mask);
         (void)::sched_setaffinity(0, sizeof(mask), &mask);
     }
+#endif
+}
+
+// Pins parallel `rans4` worker `worker_idx in [0..2]` onto `cpu7..5` (Prime X1 + 2x Big A78), disjoint from `cpu4` pacer!
+inline void configure_rans4_worker_thread(int worker_idx) noexcept {
+#if defined(__linux__)
+    const long nprocs = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (nprocs >= 8 && worker_idx >= 0 && worker_idx < 3) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(static_cast<size_t>(nprocs - 1 - worker_idx), &mask); // 0->cpu7(X1), 1->cpu6(A78), 2->cpu5(A78)
+        (void)::sched_setaffinity(0, sizeof(mask), &mask);
+    }
+#else
+    (void)worker_idx;
 #endif
 }
 
@@ -265,6 +288,159 @@ private:
     uint16_t           ctrl_port_     = 0u;
     int                actual_sndbuf_ = 0;
     size_t             syscalls_      = 0u;
+};
+
+// Clock-Drift-Compensated Sliding Lower-Envelope One-Way Queueing Delay Estimator (`Audit §3`):
+// Eliminates both arbitrary initial epoch offset between unsynchronized Phone & Mac crystals AND linear/thermal
+// quartz skew (`+-20..80 ppm`), exposing true EDCA / MAC-retx / AWDL queueing stalls that naive `Frame Span`
+// (`t_rx(last) - t_rx(first)`) falsely compresses when buffered packets burst out together after a stall!
+class OneWayDelayEnvelope {
+public:
+    struct Sample {
+        uint64_t tx_ns        = 0ull; // Sender monotonic timestamp right before syscall
+        uint64_t tx_birth_ns  = 0ull; // Frame birth timestamp on sender
+        uint64_t rx_ns        = 0ull; // Receiver monotonic timestamp right after `recvmsg`
+        uint32_t frame_id     = 0u;
+        bool     is_critical  = true; // `U0`, `U1`, or FEC/Control (`sub != 2`)
+    };
+
+    struct Result {
+        double              skew_ppm = 0.0;
+        std::vector<double> pkt_queue_delay_ms;       // Per-packet `d_k >= 0` (ms)
+        std::vector<double> frame_first_qdel_ms;      // Queueing delay of 1st packet of each frame (ms)
+        std::vector<double> frame_delivery_u0u1_ms;   // True `t_rx(last U0U1) - (t_birth + baseline)` (ms)
+    };
+
+    static Result analyze(std::span<const Sample> samples) {
+        Result res{};
+        if (samples.empty()) return res;
+
+        const uint64_t tx0  = samples[0].tx_ns;
+        const int64_t  off0 = static_cast<int64_t>(samples[0].rx_ns) - static_cast<int64_t>(samples[0].tx_ns);
+
+        struct RelPt {
+            double   t_sec;
+            double   off_ns;
+            size_t   orig_idx;
+        };
+        std::vector<RelPt> pts(samples.size());
+        double max_t_sec = 0.0;
+        for (size_t i = 0u; i < samples.size(); ++i) {
+            const double t_s  = static_cast<double>(static_cast<int64_t>(samples[i].tx_ns - tx0)) * 1e-9;
+            const double o_ns = static_cast<double>((static_cast<int64_t>(samples[i].rx_ns) - static_cast<int64_t>(samples[i].tx_ns)) - off0);
+            pts[i] = {t_s, o_ns, i};
+            if (t_s > max_t_sec) max_t_sec = t_s;
+        }
+
+        // 1) Quartz-bounded (`|alpha| <= 100 ppm`) Theil-Sen median slope over `200 ms` bucket minima:
+        //    Immune to initial/mid/final AWDL 100 ms stalls (`< 29%` stalled buckets) AND short-trace boundary bias!
+        double alpha_ns_per_sec = 0.0;
+        if (max_t_sec >= 0.40) {
+            constexpr double kBucketSec = 0.20;
+            const size_t n_bkt = static_cast<size_t>(max_t_sec / kBucketSec) + 1u;
+            struct BktMin { bool valid = false; double t_sec = 0.0; double off_ns = 0.0; };
+            std::vector<BktMin> bkts(n_bkt);
+            for (const auto& p : pts) {
+                if (p.t_sec < 0.0) continue;
+                const size_t b = std::min<size_t>(n_bkt - 1u, static_cast<size_t>(p.t_sec / kBucketSec));
+                if (!bkts[b].valid || p.off_ns < bkts[b].off_ns) {
+                    bkts[b] = {true, p.t_sec, p.off_ns};
+                }
+            }
+            std::vector<BktMin> valid_bkts;
+            for (const auto& bm : bkts) if (bm.valid) valid_bkts.push_back(bm);
+
+            std::vector<double> slopes;
+            for (size_t i = 0u; i < valid_bkts.size(); ++i) {
+                for (size_t j = i + 1u; j < valid_bkts.size(); ++j) {
+                    const double dt = valid_bkts[j].t_sec - valid_bkts[i].t_sec;
+                    if (dt < 0.35) continue;
+                    const double sl = (valid_bkts[j].off_ns - valid_bkts[i].off_ns) / dt; // ns/sec (1000 ns/s == 1 ppm)
+                    if (std::abs(sl) <= 100'000.0) { // physical quartz bound: +-100 ppm
+                        slopes.push_back(sl);
+                    }
+                }
+            }
+            if (!slopes.empty()) {
+                std::sort(slopes.begin(), slopes.end());
+                alpha_ns_per_sec = slopes[slopes.size() / 2u];
+            }
+        }
+        res.skew_ppm = alpha_ns_per_sec * 1e-3;
+
+        // 2) Deskew all offsets and compute `1.0 s`-bucketed piecewise minimum floor (absorbs slow thermal quartz curve
+        //    while keeping `100%` of 5-150 ms EDCA/AWDL stalls intact!)
+        constexpr double kFloorWinSec = 1.0;
+        const size_t n_fw = static_cast<size_t>(std::max(0.0, max_t_sec) / kFloorWinSec) + 1u;
+        std::vector<double> win_min(n_fw, 1e30);
+        double global_deskew_min = 1e30;
+        std::vector<double> deskewed(samples.size(), 0.0);
+
+        for (size_t i = 0u; i < samples.size(); ++i) {
+            const double dsk = pts[i].off_ns - alpha_ns_per_sec * pts[i].t_sec;
+            deskewed[i] = dsk;
+            if (dsk < global_deskew_min) global_deskew_min = dsk;
+            const size_t w = std::min<size_t>(n_fw - 1u, static_cast<size_t>(std::max(0.0, pts[i].t_sec) / kFloorWinSec));
+            if (dsk < win_min[w]) win_min[w] = dsk;
+        }
+        // Smooth adjacent 1.0s floor buckets within +-30 us (`30 ppm * 1 s`) so an entire 1.0s congestion burst never lifts the floor!
+        for (size_t w = 0u; w < n_fw; ++w) {
+            if (win_min[w] > 1e29) win_min[w] = global_deskew_min;
+        }
+        for (size_t w = 1u; w < n_fw; ++w) {
+            win_min[w] = std::min(win_min[w], win_min[w - 1u] + 30'000.0);
+        }
+        for (size_t w = n_fw - 1u; w > 0u; --w) {
+            win_min[w - 1u] = std::min(win_min[w - 1u], win_min[w] + 30'000.0);
+        }
+
+        res.pkt_queue_delay_ms.resize(samples.size());
+        struct FrmAgg {
+            bool     seen       = false;
+            bool     seen_crit  = false;
+            double   first_q_ms = 0.0;
+            double   birth_t_s  = 0.0;
+            uint64_t birth_ns   = 0ull;
+            uint64_t last_crit_rx_ns = 0ull;
+            size_t   floor_w    = 0u;
+        };
+        uint32_t max_fid = 0u;
+        for (const auto& s : samples) if (s.frame_id > max_fid) max_fid = s.frame_id;
+        std::vector<FrmAgg> frms(static_cast<size_t>(max_fid) + 1u);
+
+        for (size_t i = 0u; i < samples.size(); ++i) {
+            const size_t w    = std::min<size_t>(n_fw - 1u, static_cast<size_t>(std::max(0.0, pts[i].t_sec) / kFloorWinSec));
+            const double q_ns = std::max(0.0, deskewed[i] - win_min[w]);
+            const double q_ms = q_ns * 1e-6;
+            res.pkt_queue_delay_ms[i] = q_ms;
+
+            FrmAgg& fa = frms[samples[i].frame_id];
+            if (!fa.seen) {
+                fa.seen       = true;
+                fa.first_q_ms = q_ms;
+                fa.birth_ns   = (samples[i].tx_birth_ns != 0ull) ? samples[i].tx_birth_ns : samples[i].tx_ns;
+                fa.birth_t_s  = static_cast<double>(static_cast<int64_t>(fa.birth_ns - tx0)) * 1e-9;
+                fa.floor_w    = w;
+            }
+            if (samples[i].is_critical) {
+                if (!fa.seen_crit || samples[i].rx_ns > fa.last_crit_rx_ns) {
+                    fa.seen_crit       = true;
+                    fa.last_crit_rx_ns = samples[i].rx_ns;
+                }
+            }
+        }
+
+        for (const auto& fa : frms) {
+            if (!fa.seen) continue;
+            res.frame_first_qdel_ms.push_back(fa.first_q_ms);
+            if (fa.seen_crit) {
+                const double raw_del_ns = static_cast<double>((static_cast<int64_t>(fa.last_crit_rx_ns) - static_cast<int64_t>(fa.birth_ns)) - off0);
+                const double dsk_del_ns = raw_del_ns - alpha_ns_per_sec * fa.birth_t_s - win_min[fa.floor_w];
+                res.frame_delivery_u0u1_ms.push_back(std::max(0.0, dsk_del_ns * 1e-6));
+            }
+        }
+        return res;
+    }
 };
 
 } // namespace ullc

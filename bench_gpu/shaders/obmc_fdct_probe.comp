@@ -1,9 +1,29 @@
 #version 450
-#extension GL_KHR_shader_subgroup_basic      : require
-#extension GL_KHR_shader_subgroup_vote       : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_clustered  : require
-#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_KHR_shader_subgroup_vote    : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+uint cluster16_add_u(uint v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
+uint cluster16_max_u(uint v) {
+    v = max(v, subgroupShuffleXor(v, 1u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    v = max(v, subgroupShuffleXor(v, 8u));
+    return v;
+}
+float cluster16_add_f(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
 
 // ULLC v12.2 (§4.6) — Mali Valhall / Desktop Optimized Fused 32x16 Superblock 2D E-DCT + 6-Point R(Δ) Probe
 // Microarchitectural optimizations verified on ARM Mali-G715 / Valhall (subgroupSize = 16):
@@ -105,33 +125,29 @@ void eval_probe_point(
     uint a0 = (mag_c0 == 0u) ? 0u : min((mag_c0 * inv_d + xi_q16) >> 16u, 32767u);
     uint a1 = (mag_c1 == 0u) ? 0u : min((mag_c1 * inv_d + xi_q16) >> 16u, 32767u);
 
-    uint sum_a = subgroupClusteredAdd(a0 + a1, 16u);
-    if (sum_a == 0u) {
-        if (sub_lane == 0u) acc_bits_q8 += 256u;
-        return;
-    }
-
-    uint max_a   = subgroupClusteredMax(max(a0, a1), 16u);
+    uint sum_a   = cluster16_add_u(a0 + a1);
+    uint max_a   = cluster16_max_u(max(a0, a1));
     uint sh_left = subgroupShuffle(a1, left_lane);
     uint sh_top  = subgroupShuffle((a1 << 16u) | a0, top_lane);
 
     uint pair_bits_q8 = 0u;
-    bool bypass = (max_a >= (1u << (bit_depth + 2u))) || (sum_a > 2048u);
-    if (bypass) {
-        if (sub_lane == 0u) {
-            uint w = uint(findMSB(max_a)) + 1u;
-            pair_bits_q8 = (4u + 32u * (w + 1u)) << 8u;
+    if (sum_a > 0u) {
+        bool bypass = (max_a >= (1u << (bit_depth + 2u))) || (sum_a > 2048u);
+        if (bypass) {
+            if (sub_lane == 0u) {
+                uint w = uint(findMSB(max_a)) + 1u;
+                pair_bits_q8 = (4u + 32u * (w + 1u)) << 8u;
+            }
+        } else {
+            uint s_bin = min(uint(findMSB(sum_a)), 15u);
+            uint left0 = (pc > 0u) ? sh_left : 0u;
+            uint top_p = (r  > 0u) ? sh_top  : 0u;
+            uint ctx0  = min(uint(findMSB(1u + left0 + (top_p & 0xFFFFu))), 3u);
+            uint ctx1  = min(uint(findMSB(1u + a0    + (top_p >> 16u))),    3u);
+            pair_bits_q8 = codelen_rans_shared_q8(s_bin, ctx0, a0) + codelen_rans_shared_q8(s_bin, ctx1, a1);
         }
-    } else {
-        uint s_bin = min(uint(findMSB(sum_a)), 15u);
-        uint left0 = (pc > 0u) ? sh_left : 0u;
-        uint top_p = (r  > 0u) ? sh_top  : 0u;
-        uint ctx0  = min(uint(findMSB(1u + left0 + (top_p & 0xFFFFu))), 3u);
-        uint ctx1  = min(uint(findMSB(1u + a0    + (top_p >> 16u))),    3u);
-        pair_bits_q8 = codelen_rans_shared_q8(s_bin, ctx0, a0) + codelen_rans_shared_q8(s_bin, ctx1, a1);
     }
 
-    // Exact gain_ssd = c^2 - (c - r)^2 = r * (2*c - r); equal to 0 when q == 0 (skips dequant completely for zeros!)
     float gain_ssd = 0.0;
     if (a0 != 0u) {
         int r0 = sgn_c0 * int(min((((a0 << 16u) + theta_q16) * dq4 + (1u << 19u)) >> 20u, 32767u));
@@ -142,18 +158,22 @@ void eval_probe_point(
         gain_ssd += float(r1) * float(2 * c1 - r1);
     }
 
-    pair_bits_q8 = subgroupClusteredAdd(pair_bits_q8, 16u);
-    gain_ssd     = subgroupClusteredAdd(gain_ssd, 16u);
+    pair_bits_q8 = cluster16_add_u(pair_bits_q8);
+    gain_ssd     = cluster16_add_f(gain_ssd);
 
     if (sub_lane == 0u) {
-        uint total_grp_q8 = pair_bits_q8 + (7u << 8u);
-        float net_bits = float(total_grp_q8 - 256u) * (1.0 / 256.0);
-        if (can_rdo_zero && gain_ssd <= lam * net_bits) {
-            total_grp_q8 = 256u;
+        if (sum_a == 0u) {
+            acc_bits_q8 += 256u;
         } else {
-            acc_nz = 1u;
+            uint total_grp_q8 = pair_bits_q8 + (7u << 8u);
+            float net_bits = float(total_grp_q8 - 256u) * (1.0 / 256.0);
+            if (can_rdo_zero && gain_ssd <= lam * net_bits) {
+                total_grp_q8 = 256u;
+            } else {
+                acc_nz = 1u;
+            }
+            acc_bits_q8 += total_grp_q8;
         }
-        acc_bits_q8 += total_grp_q8;
     }
 }
 
@@ -225,7 +245,7 @@ void main() {
     uint hw_lane      = gl_SubgroupInvocationID;
     uint sub_lane     = hw_lane & 15u;
     uint cluster_base = hw_lane & ~15u;
-    uint cluster_id   = (gl_SubgroupID * (gl_SubgroupSize >> 4u)) + (hw_lane >> 4u);
+    uint cluster_id   = tid >> 4u;
 
     uint r         = sub_lane >> 2u;
     uint pc        = sub_lane & 3u;
@@ -314,40 +334,27 @@ void main() {
             uint a0 = (mag_c0 == 0u) ? 0u : min((mag_c0 * inv_d + xi_q16) >> 16u, 32767u);
             uint a1 = (mag_c1 == 0u) ? 0u : min((mag_c1 * inv_d + xi_q16) >> 16u, 32767u);
 
-            // 1-cycle hardware vote when entire subgroup is zero (on Mali subgroupSize=16 == 1 cluster!)
-            if (subgroupAll((a0 | a1) == 0u)) {
-                if (sub_lane == 0u) {
-                    for (uint rem = p; rem < 6u; ++rem) cluster_bits_q8[rem] += 256u;
-                }
-                break;
-            }
-
-            uint sum_a = subgroupClusteredAdd(a0 + a1, 16u);
-            if (sum_a == 0u) {
-                if (sub_lane == 0u) {
-                    for (uint rem = p; rem < 6u; ++rem) cluster_bits_q8[rem] += 256u;
-                }
-                break;
-            }
-
-            uint max_a   = subgroupClusteredMax(max(a0, a1), 16u);
+            uint sum_a   = cluster16_add_u(a0 + a1);
+            uint max_a   = cluster16_max_u(max(a0, a1));
             uint sh_left = subgroupShuffle(a1, left_lane);
             uint sh_top  = subgroupShuffle((a1 << 16u) | a0, top_lane);
 
             uint pair_bits_q8 = 0u;
-            bool bypass = (max_a >= (1u << (bit_depth + 2u))) || (sum_a > 2048u);
-            if (bypass) {
-                if (sub_lane == 0u) {
-                    uint w = uint(findMSB(max_a)) + 1u;
-                    pair_bits_q8 = (4u + 32u * (w + 1u)) << 8u;
+            if (sum_a > 0u) {
+                bool bypass = (max_a >= (1u << (bit_depth + 2u))) || (sum_a > 2048u);
+                if (bypass) {
+                    if (sub_lane == 0u) {
+                        uint w = uint(findMSB(max_a)) + 1u;
+                        pair_bits_q8 = (4u + 32u * (w + 1u)) << 8u;
+                    }
+                } else {
+                    uint s_bin = min(uint(findMSB(sum_a)), 15u);
+                    uint left0 = (pc > 0u) ? sh_left : 0u;
+                    uint top_p = (r  > 0u) ? sh_top  : 0u;
+                    uint ctx0  = min(uint(findMSB(1u + left0 + (top_p & 0xFFFFu))), 3u);
+                    uint ctx1  = min(uint(findMSB(1u + a0    + (top_p >> 16u))),    3u);
+                    pair_bits_q8 = codelen_rans_shared_q8(s_bin, ctx0, a0) + codelen_rans_shared_q8(s_bin, ctx1, a1);
                 }
-            } else {
-                uint s_bin = min(uint(findMSB(sum_a)), 15u);
-                uint left0 = (pc > 0u) ? sh_left : 0u;
-                uint top_p = (r  > 0u) ? sh_top  : 0u;
-                uint ctx0  = min(uint(findMSB(1u + left0 + (top_p & 0xFFFFu))), 3u);
-                uint ctx1  = min(uint(findMSB(1u + a0    + (top_p >> 16u))),    3u);
-                pair_bits_q8 = codelen_rans_shared_q8(s_bin, ctx0, a0) + codelen_rans_shared_q8(s_bin, ctx1, a1);
             }
 
             float gain_ssd = 0.0;
@@ -360,19 +367,23 @@ void main() {
                 gain_ssd += float(r1) * float(2 * c1 - r1);
             }
 
-            pair_bits_q8 = subgroupClusteredAdd(pair_bits_q8, 16u);
-            gain_ssd     = subgroupClusteredAdd(gain_ssd, 16u);
+            pair_bits_q8 = cluster16_add_u(pair_bits_q8);
+            gain_ssd     = cluster16_add_f(gain_ssd);
 
             if (sub_lane == 0u) {
-                uint total_grp_q8 = pair_bits_q8 + (7u << 8u);
-                float net_bits = float(total_grp_q8 - 256u) * (1.0 / 256.0);
-                float lam  = is_uv ? u_lambda_fdct_uv[p >> 2u][p & 3u] : u_lambda_fdct_y[p >> 2u][p & 3u];
-                if (can_rdo_zero && gain_ssd <= lam * net_bits) {
-                    total_grp_q8 = 256u;
+                if (sum_a == 0u) {
+                    cluster_bits_q8[p] += 256u;
                 } else {
-                    cluster_nz[p] = 1u;
+                    uint total_grp_q8 = pair_bits_q8 + (7u << 8u);
+                    float net_bits = float(total_grp_q8 - 256u) * (1.0 / 256.0);
+                    float lam  = is_uv ? u_lambda_fdct_uv[p >> 2u][p & 3u] : u_lambda_fdct_y[p >> 2u][p & 3u];
+                    if (can_rdo_zero && gain_ssd <= lam * net_bits) {
+                        total_grp_q8 = 256u;
+                    } else {
+                        cluster_nz[p] = 1u;
+                    }
+                    cluster_bits_q8[p] += total_grp_q8;
                 }
-                cluster_bits_q8[p] += total_grp_q8;
             }
         }
     }

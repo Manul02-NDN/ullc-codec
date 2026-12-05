@@ -1,7 +1,21 @@
 #version 450
-#extension GL_KHR_shader_subgroup_basic      : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_clustered  : require
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+uint cluster16_add_u(uint v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
+float cluster16_add_f(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
 
 // ULLC Gate M2/M3 Post-Delta* Quantizer (`batch 0` = 540 WGs -> signals Timeline Semaphore #1 for CPU NEON rans4!)
 // Evaluates exact normative deadzone quantization + RDO group zeroing at solved `delta*` (slot p=2 of ProbeParams)
@@ -40,7 +54,7 @@ void main() {
 
     uint hw_lane    = gl_SubgroupInvocationID;
     uint sub_lane   = hw_lane & 15u;
-    uint cluster_id = (gl_SubgroupID * (gl_SubgroupSize >> 4u)) + (hw_lane >> 4u);
+    uint cluster_id = gl_LocalInvocationID.x >> 4u;
     uint r          = sub_lane >> 2u;
     uint base_off   = sb_idx * 384u;
 
@@ -72,17 +86,15 @@ void main() {
         int  q0   = (c0 < 0) ? -int(a0) : int(a0);
         int  q1   = (c1 < 0) ? -int(a1) : int(a1);
 
-        if (can_rz) {
-            uint sum_a = subgroupClusteredAdd(a0 + a1, 16u);
-            if (sum_a > 0u) {
-                int r0 = (a0 == 0u) ? 0 : (((c0 < 0) ? -1 : 1) * int(((uint(a0) * dq4 + ((theta_q16 * dq4 + 32768u) >> 16u)) + 8u) >> 4u));
-                int r1 = (a1 == 0u) ? 0 : (((c1 < 0) ? -1 : 1) * int(((uint(a1) * dq4 + ((theta_q16 * dq4 + 32768u) >> 16u)) + 8u) >> 4u));
-                float dk = subgroupClusteredAdd(float((c0 - r0) * (c0 - r0) + (c1 - r1) * (c1 - r1)), 16u);
-                float dz = subgroupClusteredAdd(float(c0 * c0 + c1 * c1), 16u);
-                float lam = is_uv ? lam_uv : lam_y;
-                if (dz <= dk + lam * (5.0 + 2.2 * float(sum_a))) {
-                    q0 = 0; q1 = 0;
-                }
+        uint sum_a = cluster16_add_u(a0 + a1);
+        int  r0 = (a0 == 0u) ? 0 : (((c0 < 0) ? -1 : 1) * int(((uint(a0) * dq4 + ((theta_q16 * dq4 + 32768u) >> 16u)) + 8u) >> 4u));
+        int  r1 = (a1 == 0u) ? 0 : (((c1 < 0) ? -1 : 1) * int(((uint(a1) * dq4 + ((theta_q16 * dq4 + 32768u) >> 16u)) + 8u) >> 4u));
+        float dk = cluster16_add_f(float((c0 - r0) * (c0 - r0) + (c1 - r1) * (c1 - r1)));
+        float dz = cluster16_add_f(float(c0 * c0 + c1 * c1));
+        if (can_rz && sum_a > 0u) {
+            float lam = is_uv ? lam_uv : lam_y;
+            if (dz <= dk + lam * (5.0 + 2.2 * float(sum_a))) {
+                q0 = 0; q1 = 0;
             }
         }
         quant_packed[base_off + g * 16u + sub_lane] = int(pack_i16_pair(q0, q1));

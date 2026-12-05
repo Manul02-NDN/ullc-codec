@@ -1558,6 +1558,145 @@ void test_t22_connected_dscp_transport_and_ctrl_port() {
                 unsigned(tx.canonical_ctrl_port()), int(ConnectedDscpTransport::uses_unified_cmsg_socket()));
 }
 
+// =============================================================================
+// T23: >192-Packet Cauchy Generation Rollover (`y_i < 192` Partition Invariant) & Causal Per-Batch Recovery (`Audit §1.1`)
+// =============================================================================
+void test_t23_ew_rlc_over_192_rollover_and_causal_batch_heal() {
+    constexpr size_t TOTAL_SB = 4080u;
+    std::vector<QuantizedSuperblock> src_sbs(TOTAL_SB);
+    for (size_t sb = 0; sb < TOTAL_SB; ++sb) {
+        src_sbs[sb].ref_slot = static_cast<uint8_t>(sb & 3u);
+        src_sbs[sb].mv_diff_qpel[0] = static_cast<int16_t>((sb % 13) - 6);
+        // High-rate scene-cut / keyframe density (~155 Mbps -> >260 U0+U1 packets, crossing gen 0 `y=191` -> gen 1 `y=0`!)
+        for (int g = 0; g < 10; ++g) {
+            for (int i = 0; i < 32; ++i) {
+                if (((sb + size_t(g) + size_t(i)) & 1u) == 0u) {
+                    src_sbs[sb].q[g * 32 + i] = static_cast<int16_t>(((int(sb * 7 + g * 5 + i * 3) % 13) - 6));
+                }
+            }
+        }
+    }
+
+    EwRlcEncoder fec_enc{};
+    EwRlcDecoder fec_dec{};
+    std::array<std::vector<AlfPacket>, kDefaultBatchCount> batches;
+    std::array<std::vector<EwRlcRepairPacket>, kDefaultBatchCount> batch_repairs;
+    size_t sb_off = 0u, u0u1_cnt = 0u;
+    uint8_t max_gen_seen = 0u;
+
+    for (uint8_t b = 0u; b < kDefaultBatchCount; ++b) {
+        const size_t b_cnt = (b < 7u) ? 540u : 300u;
+        encode_batch_rans4_alf(
+            std::span<const QuantizedSuperblock>(&src_sbs[sb_off], b_cnt),
+            99u, b, static_cast<uint16_t>(sb_off), 64u, 1088, 0u, 8u, batches[b]);
+        fec_enc.encode_batch(batches[b], 99u, 17u, b, (b == 7u), batch_repairs[b]);
+        for (const auto& p : batches[b]) {
+            if (p.layer() != SubbandLayer::L2_Detail) {
+                ++u0u1_cnt;
+                // Strict Cauchy partition invariant: `y_i` MUST NEVER reach `[192..255]` where `x_m` parity rows live!
+                ULLC_CHECK(p.fec_seq_in_gen() < kCauchyMaxSrc);
+                max_gen_seen = std::max(max_gen_seen, p.fec_gen_id());
+            }
+        }
+        sb_off += b_cnt;
+    }
+    ULLC_CHECK(u0u1_cnt > 220u && max_gen_seen >= 1u);
+
+    // Feed strictly batch-by-batch (`b = 0..7`), dropping:
+    //   1) 1 U0 packet in `batch 0` -> MUST heal IMMEDIATELY at the end of `batch 0` (before `batch 1` starts!)
+    //   2) Boundary-straddling U0 burst right across `gen 0` tail (`seq >= 184`) and `gen 1` head (`seq <= 6`)!
+    std::vector<AlfPacket> recovered;
+    bool dropped_b0 = false;
+    size_t dropped_gen0_tail = 0u, dropped_gen1_head = 0u;
+    size_t healed_at_end_of_b0 = 0u;
+
+    for (uint8_t b = 0u; b < kDefaultBatchCount; ++b) {
+        for (const auto& p : batches[b]) {
+            if (b == 0u && !dropped_b0 && p.layer() == SubbandLayer::L0_Base) {
+                dropped_b0 = true;
+                continue;
+            }
+            if (p.layer() != SubbandLayer::L2_Detail && p.fec_gen_id() == 0u && p.fec_seq_in_gen() >= 190u && dropped_gen0_tail < 1u) {
+                ++dropped_gen0_tail;
+                continue;
+            }
+            if (p.layer() == SubbandLayer::L0_Base && p.fec_gen_id() == 1u && dropped_gen1_head < 2u) {
+                ++dropped_gen1_head;
+                continue;
+            }
+            fec_dec.observe_source_packet(p, recovered);
+        }
+        for (const auto& rp : batch_repairs[b]) {
+            ULLC_CHECK(fec_dec.ingest_repair_packet({rp.bytes.data(), rp.size}, recovered));
+        }
+        if (b == 0u) {
+            healed_at_end_of_b0 = recovered.size();
+        }
+    }
+    // Causal batch-0 loss MUST be solved right inside batch 0 (`+0` batch lag!), and all rollover drops MUST recover!
+    ULLC_CHECK(healed_at_end_of_b0 == 1u);
+    const size_t tot_drop = 1u + dropped_gen0_tail + dropped_gen1_head;
+    ULLC_CHECK(dropped_gen0_tail >= 1u && dropped_gen1_head >= 1u && recovered.size() == tot_drop);
+    std::printf("[PASS] T23: test_t23_ew_rlc_over_192_rollover_and_causal_batch_heal (u0u1=%zu -> gen=%u, b0_causal=%zu/1, rollover_healed=%zu/%zu)\n",
+                u0u1_cnt, unsigned(max_gen_seen), healed_at_end_of_b0, recovered.size(), tot_drop);
+}
+
+// =============================================================================
+// T24: Drift-Free One-Way Queueing Delay Envelope vs Compressed Burst `Frame Span` Trap (`Audit §3`)
+// =============================================================================
+void test_t24_one_way_delay_envelope_vs_compressed_burst_trap() {
+    // Simulate 180 frames (3.0 s @ 60 fps) across unsynchronized crystals:
+    //   - Initial clock epoch offset: +42.5 seconds (`42,500,000,000 ns`)
+    //   - Quartz drift: +35.0 ppm (`+35,000 ns/s`)
+    //   - Normal frames: 120 packets paced uniformly across `[0 .. 4.80 ms]` with `0.20 ms` empty-queue propagation
+    //   - Frame 90 (`t = 1.50 s`): 9.00 ms AWDL / channel-busy stall! All 120 packets sit in Wi-Fi chip FIFO and
+    //     burst out in two giant A-MPDUs across `[9.00 .. 9.55 ms]` -> naive `Frame Span` shrinks to `0.55 ms`!
+    std::vector<OneWayDelayEnvelope::Sample> samples;
+    constexpr uint64_t kTxBaseNs     = 10'000'000'000ULL;
+    constexpr int64_t  kEpochOffNs   = 42'500'000'000LL;
+    constexpr double   kSkewPpm      = 35.0;
+    constexpr uint64_t kPropMinNs    = 200'000ULL;
+
+    double stalled_naive_span_ms = 0.0;
+    for (uint32_t f = 0u; f < 180u; ++f) {
+        const uint64_t t_birth = kTxBaseNs + static_cast<uint64_t>(f) * 16'666'667ULL;
+        uint64_t rx_first = 0ull, rx_last = 0ull;
+        for (uint32_t p = 0u; p < 120u; ++p) {
+            const uint64_t t_tx = t_birth + static_cast<uint64_t>(p) * 40'000ULL; // [0 .. 4.76 ms]
+            const double   el_s = static_cast<double>(t_tx - kTxBaseNs) * 1e-9;
+            const int64_t  drift_ns = static_cast<int64_t>(el_s * kSkewPpm * 1000.0);
+
+            uint64_t t_air_depart = t_tx;
+            if (f == 90u) {
+                // Buffered until `t_birth + 9.00 ms`, then bursted over `0.55 ms` (`4,583 ns/pkt`)!
+                t_air_depart = t_birth + 9'000'000ULL + (static_cast<uint64_t>(p) * 550'000ULL) / 119ULL;
+            }
+            const uint64_t t_rx = static_cast<uint64_t>(static_cast<int64_t>(t_air_depart + kPropMinNs) + kEpochOffNs + drift_ns);
+            if (p == 0u) rx_first = t_rx;
+            rx_last = t_rx;
+            samples.push_back({t_tx, t_birth, t_rx, f, p < 104u});
+        }
+        if (f == 90u) {
+            stalled_naive_span_ms = static_cast<double>(rx_last - rx_first) * 1e-6;
+        }
+    }
+
+    const auto res = OneWayDelayEnvelope::analyze(samples);
+    const double d_f90_first = res.frame_first_qdel_ms[90];
+    const double D_f90_deliv = res.frame_delivery_u0u1_ms[90];
+    const double D_f10_norm  = res.frame_delivery_u0u1_ms[10];
+
+    // Confirm naive Frame Span was fooled (`0.55 ms`), while `OneWayDelayEnvelope` recovered skew (+35 ppm),
+    // exact `+9.00 ms` queueing stall on packet 0, and exact `~9.48 ms` true U0+U1 playout delivery latency!
+    ULLC_CHECK(std::abs(stalled_naive_span_ms - 0.55) < 0.02);
+    ULLC_CHECK(std::abs(res.skew_ppm - 35.0) < 1.0);
+    ULLC_CHECK(std::abs(d_f90_first - 9.00) < 0.05);
+    ULLC_CHECK(D_f90_deliv > 9.40 && D_f90_deliv < 9.56);
+    ULLC_CHECK(std::abs(D_f10_norm - (103.0 * 0.04)) < 0.05);
+    std::printf("[PASS] T24: test_t24_one_way_delay_envelope_vs_compressed_burst_trap (naive_span=%.2f ms vs true d_0=%.2f ms, D_frm=%.2f ms, skew=%+.1f ppm)\n",
+                stalled_naive_span_ms, d_f90_first, D_f90_deliv, res.skew_ppm);
+}
+
 } // namespace
 
 int main() {
@@ -1582,6 +1721,8 @@ int main() {
     test_t20_gf256_cauchy_nonsingularity_and_simd_bit_exact();
     test_t21_ew_rlc_four_invariants_end_to_end();
     test_t22_connected_dscp_transport_and_ctrl_port();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3 & GATE M4 EW-RLC (T01..T22) TESTS PASSED\n");
+    test_t23_ew_rlc_over_192_rollover_and_causal_batch_heal();
+    test_t24_one_way_delay_envelope_vs_compressed_burst_trap();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3 & GATE M4 EW-RLC/OWD (T01..T24) TESTS PASSED\n");
     return 0;
 }

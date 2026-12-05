@@ -15,14 +15,14 @@ ullc-codec/
 ├── spec/
 │   └── ULLC_codec_architecture.md       # Normative architecture & Gate M1/M2/M3/M4 specification (v12.2)
 ├── bench_gpu/
-│   ├── shaders/                         # Pyr4(±64px), FineME, bit-exact ExactOBMC(T17), E-DCT, dual probe, t_q[0] & recon
-│   └── host/                            # Metal/Vulkan Gate M2 & NEON Gate M3/M4 (SoA rANS4 + Cauchy EW-RLC) benchmarks
-├── lab/                                 # Gate M1 raw capture/replay + Gate M4 ConnectedDscpTransport Burst Probe (Topo A/B)
+│   ├── shaders/                         # Wave-polymorphic (Mali 16w + Adreno 64w) Pyr4, FineME, ExactOBMC(T17), E-DCT, probe
+│   └── host/                            # Metal/Vulkan Gate M2 & NEON/SSSE3 Gate M3/M4 (SoA rANS4 + O(e) Cauchy EW-RLC)
+├── lab/                                 # Gate M1 capture/replay + Gate M4 ConnectedDscpTransport & OneWayDelayEnvelope (T24)
 └── libullc/
     ├── include/ullc/                    # Public C++20 headers (types, rans4, gf256_ew_rlc, udp_transport, tx_pacer, ...)
     ├── src/normative/                   # Int-only (-fno-fast-math -ffp-contract=off): edct8x8..rans4 + gf256_ew_rlc (7/7)
     ├── src/encoder/                     # Dual-probe anti-inflation Δ* solver + 30f hysteresis, 4-DOF OIS & H5 whip gate
-    └── tests/                           # Deterministic normative T01..T22 (OBMC shear, Cauchy EW-RLC, Connected UDP)
+    └── tests/                           # Deterministic normative T01..T24 (ARM64 == x86_64 bit-exact, >192 FEC rollover, OWD)
 ```
 
 ## Quick Build & Verification

@@ -42,14 +42,17 @@ target_include_directories(ullc_normative PUBLIC
   $<INSTALL_INTERFACE:include>
 )
 
-if(MSVC)
-  target_compile_options(ullc_normative PRIVATE /W4 /WX /fp:strict /permissive-)
-else()
-  target_compile_options(ullc_normative PRIVATE
-    -Wall -Wextra -Wconversion -Werror
-    -fno-fast-math -ffp-contract=off
-  )
-endif()
+    if(MSVC)
+      target_compile_options(ullc_normative PRIVATE /W4 /WX /fp:strict /permissive-)
+    else()
+      target_compile_options(ullc_normative PRIVATE
+        -Wall -Wextra -Wconversion -Werror
+        -fno-fast-math -ffp-contract=off
+      )
+      if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" OR CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
+        target_compile_options(ullc_normative PRIVATE -mssse3)
+      endif()
+    endif()
 
 # ==============================================================================
 # 2. Full Codec & Rate-Control Library (libullc)
@@ -200,7 +203,7 @@ if(UNIX)
     lab/burst_probe_rx.cpp
   )
   target_compile_options(ullc_burst_probe_rx PRIVATE -Wall -Wextra -Werror)
-  target_link_libraries(ullc_burst_probe_rx PRIVATE Threads::Threads)
+  target_link_libraries(ullc_burst_probe_rx PRIVATE ullc Threads::Threads)
 
   if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
     add_test(
