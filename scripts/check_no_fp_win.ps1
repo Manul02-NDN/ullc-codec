@@ -10,15 +10,10 @@ $llvmObjdump = Get-Command "llvm-objdump.exe" -ErrorAction SilentlyContinue
 $dumpbin     = Get-Command "dumpbin.exe" -ErrorAction SilentlyContinue
 
 if (-not $dumpbin -and -not $llvmObjdump) {
-    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) {
-        $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if ($vsPath) {
-            $cand = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue |
-                    Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
-            if ($cand) { $dumpbin = $cand.FullName }
-        }
-    }
+    $cands = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Microsoft Visual Studio","${env:ProgramFiles}\Microsoft Visual Studio" -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue |
+             Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+             Select-Object -First 1
+    if ($cands) { $dumpbin = $cands.FullName }
 }
 
 if (-not $dumpbin -and -not $llvmObjdump) {
@@ -44,9 +39,11 @@ foreach ($obj in $objs) {
     }
 
     $hits = @()
+    $hasPshufb = $false
     foreach ($line in $asm) {
         if ($line -match '^\s*[0-9A-Fa-f]+:\s+(\S+.*)$') {
             $ins = $Matches[1]
+            if ($ins -match '\bpshufb\b') { $hasPshufb = $true }
             if ($ins -match $fpRegex) {
                 $hits += $line.Trim()
             }
@@ -58,7 +55,11 @@ foreach ($obj in $objs) {
         $hits | Select-Object -First 10 | ForEach-Object { Write-Host "  $_" }
         exit 1
     }
-    Write-Host "[PASS] Zero FP instructions in $($obj.Name)"
+    if ($obj.Name -match "gf256_ew_rlc") {
+        Write-Host "[PASS] Zero FP instructions in $($obj.Name) (SSSE3 pshufb verified=$hasPshufb)"
+    } else {
+        Write-Host "[PASS] Zero FP instructions in $($obj.Name)"
+    }
     $checked++
 }
 

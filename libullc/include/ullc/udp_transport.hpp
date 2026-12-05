@@ -361,6 +361,11 @@ public:
             return false;
         }
 
+        QOS_VERSION qver{1, 0};
+        if (::QOSCreateHandle(&qver, &qos_handle_) != TRUE) {
+            qos_handle_ = nullptr;
+        }
+
         slots_.resize(kPoolSize);
         for (size_t i = 0u; i < kPoolSize; ++i) {
             post_slot(i);
@@ -369,6 +374,17 @@ public:
     }
 
     void close() noexcept {
+        if (qos_handle_ != nullptr) {
+            for (const auto& pf : qos_flows_) {
+                if (pf.flow_id != 0 && sock_ != INVALID_SOCKET) {
+                    (void)::QOSRemoveSocketFromFlow(qos_handle_, sock_, pf.flow_id, 0);
+                }
+            }
+            ::QOSCloseHandle(qos_handle_);
+            qos_handle_ = nullptr;
+        }
+        qos_flows_.clear();
+        qos2_flow_ok_ = false;
         if (sock_ != INVALID_SOCKET) {
             ::closesocket(sock_);
             sock_ = INVALID_SOCKET;
@@ -429,9 +445,42 @@ public:
         }
     }
 
+    // Sends duplex `C(t) / NACK` directly from the bound `:listen_port` socket (matching the camera's `connect()` 4-tuple!)
+    // while tagging the outbound `(cam_ip, ctrl_port)` flow via Windows `QoS2` `QOSTrafficTypeControl` (`CS6 / AC_VO`)!
+    bool send_ctrl_cs6(const sockaddr_in& peer_ctrl_addr, const uint8_t* data, size_t len) noexcept {
+        if (sock_ == INVALID_SOCKET) return false;
+        ensure_qos2_flow(peer_ctrl_addr);
+        const int rc = ::sendto(sock_, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+                                reinterpret_cast<const sockaddr*>(&peer_ctrl_addr), sizeof(peer_ctrl_addr));
+        return rc == static_cast<int>(len);
+    }
+
     bool has_recvtos() const noexcept { return has_recvtos_; }
+    bool qos2_active() const noexcept { return qos_handle_ != nullptr && qos2_flow_ok_; }
 
 private:
+    struct PeerFlow {
+        uint32_t   ipv4_be = 0u;
+        uint16_t   port_be = 0u;
+        QOS_FLOWID flow_id = 0;
+    };
+
+    void ensure_qos2_flow(const sockaddr_in& dst) noexcept {
+        if (!qos_handle_) return;
+        for (const auto& pf : qos_flows_) {
+            if (pf.ipv4_be == dst.sin_addr.s_addr && pf.port_be == dst.sin_port) return;
+        }
+        if (qos_flows_.size() >= 16u) return;
+        QOS_FLOWID fid = 0;
+        sockaddr_in copy = dst;
+        if (::QOSAddSocketToFlow(qos_handle_, sock_, reinterpret_cast<PSOCKADDR>(&copy),
+                                 QOSTrafficTypeControl, QOS_NON_ADAPTIVE_FLOW, &fid) == TRUE) {
+            qos2_flow_ok_ = true;
+            DWORD dscp_val = 48;
+            (void)::QOSSetFlow(qos_handle_, fid, QOSSetOutgoingDSCPValue, sizeof(dscp_val), &dscp_val, 0, nullptr);
+            qos_flows_.push_back({dst.sin_addr.s_addr, dst.sin_port, fid});
+        }
+    }
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4324)
@@ -469,11 +518,14 @@ private:
         (void)fn_wsarecvmsg_(sock_, &sl.msg, &recvd, &sl.ov, nullptr);
     }
 
-    SOCKET           sock_          = INVALID_SOCKET;
-    HANDLE           iocp_          = nullptr;
-    LPFN_WSARECVMSG  fn_wsarecvmsg_ = nullptr;
-    bool             has_recvtos_   = false;
-    std::vector<Slot> slots_{};
+    SOCKET                sock_          = INVALID_SOCKET;
+    HANDLE                iocp_          = nullptr;
+    LPFN_WSARECVMSG       fn_wsarecvmsg_ = nullptr;
+    bool                  has_recvtos_   = false;
+    HANDLE                qos_handle_    = nullptr;
+    bool                  qos2_flow_ok_  = false;
+    std::vector<PeerFlow> qos_flows_{};
+    std::vector<Slot>     slots_{};
 };
 #endif // defined(_WIN32)
 

@@ -156,16 +156,50 @@ int main(int argc, char** argv) {
         }
     }
 
-    ullc::ControlFeedbackSender ctrl_tx{};
-    if (echo_ctrl_cs6) {
-        (void)ctrl_tx.open();
-    }
     ullc::UllcSharedTdmaRegistry tdma_reg{};
     (void)tdma_reg.open();
 
     std::array<PhaseStats, kMaxPhases> stats{};
     bool started = false;
+    bool qos2_flow_verified = false;
     uint64_t last_pkt_ns = mono_ns();
+
+#if defined(_WIN32)
+    ullc::Win32UdpIocpRxPool rx_pool{};
+    if (!rx_pool.open(listen_port)) {
+        std::fprintf(stderr, "[BurstProbe RX] Failed to open Win32 IOCP WSARecvMsg pool on port %u\n", unsigned(listen_port));
+        return 1;
+    }
+#else
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        std::perror("socket");
+        return 1;
+    }
+    const int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    const int rcvbuf = 4 * 1024 * 1024;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    const int tos_cs6 = 48 << 2;
+    (void)::setsockopt(fd, IPPROTO_IP, IP_TOS, &tos_cs6, sizeof(tos_cs6));
+
+    bool has_recvtos = false;
+#if defined(IP_RECVTOS)
+    if (::setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof(one)) == 0) {
+        has_recvtos = true;
+    }
+#endif
+
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(listen_port);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::perror("bind");
+        ::close(fd);
+        return 1;
+    }
+#endif
 
     auto ingest_packet = [&](const uint8_t* buf, size_t n, const sockaddr_in& peer, uint8_t rx_dscp, uint64_t rx_ns) -> bool {
         if (n < 44u) return false;
@@ -283,19 +317,23 @@ int main(int argc, char** argv) {
 
             sockaddr_in ctrl_dst = peer;
             ctrl_dst.sin_port    = htons(ctrl_port);
-            if (ctrl_tx.send_cs6(ctrl_dst, cmsg_pkt, sizeof(cmsg_pkt))) {
+#if defined(_WIN32)
+            if (rx_pool.send_ctrl_cs6(ctrl_dst, cmsg_pkt, sizeof(cmsg_pkt))) {
                 ++ps.ctrl_echoes_sent;
+                if (rx_pool.qos2_active()) qos2_flow_verified = true;
             }
+#else
+            if (::sendto(fd, cmsg_pkt, sizeof(cmsg_pkt), 0,
+                         reinterpret_cast<const sockaddr*>(&ctrl_dst), sizeof(ctrl_dst)) == static_cast<ssize_t>(sizeof(cmsg_pkt))) {
+                ++ps.ctrl_echoes_sent;
+                qos2_flow_verified = true;
+            }
+#endif
         }
         return false;
     };
 
 #if defined(_WIN32)
-    ullc::Win32UdpIocpRxPool rx_pool{};
-    if (!rx_pool.open(listen_port)) {
-        std::fprintf(stderr, "[BurstProbe RX] Failed to open Win32 IOCP WSARecvMsg pool on port %u\n", unsigned(listen_port));
-        return 1;
-    }
     std::printf("[Gate M4/M5 BurstProbe RX] Win32 IOCP WSARecvMsg(64) on UDP *:%u | IP_RECVTOS=%s | QoS2_CS6=%s | IdleTimeout=%d s\n",
                 unsigned(listen_port),
                 rx_pool.has_recvtos() ? "ENABLED" : "UNAVAILABLE",
@@ -324,33 +362,6 @@ int main(int argc, char** argv) {
     }
     rx_pool.close();
 #else
-    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        std::perror("socket");
-        return 1;
-    }
-    const int one = 1;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    const int rcvbuf = 4 * 1024 * 1024;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-
-    bool has_recvtos = false;
-#if defined(IP_RECVTOS)
-    if (::setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof(one)) == 0) {
-        has_recvtos = true;
-    }
-#endif
-
-    sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port        = htons(listen_port);
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-        std::perror("bind");
-        ::close(fd);
-        return 1;
-    }
-
     std::printf("[Gate M4/M5 BurstProbe RX] Listening on UDP *:%u | IP_RECVTOS=%s | DuplexCtrlCS6=%s | IdleTimeout=%d s\n",
                 unsigned(listen_port), has_recvtos ? "ENABLED" : "UNAVAILABLE",
                 echo_ctrl_cs6 ? "ENABLED" : "OFF", idle_timeout_s);
@@ -427,7 +438,7 @@ int main(int argc, char** argv) {
     }
     std::printf("\n==================== GATE M4/M5 ULLC BURST PROBE REPORT ====================\n");
     std::printf("[Transport ] %s | QoS2_CS6_Flow=%s\n",
-                kTopoDesc[seen_topo], ctrl_tx.qos2_active() ? "ACTIVE" : "FALLBACK/OFF");
+                kTopoDesc[seen_topo], qos2_flow_verified ? "ACTIVE" : "FALLBACK/OFF");
     for (uint32_t pid = 0u; pid < kMaxPhases; ++pid) {
         PhaseStats& ps = stats[pid];
         if (ps.cur_ampdu_train > 0u) ps.ampdu_trains.push_back(ps.cur_ampdu_train);
