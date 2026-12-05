@@ -29,26 +29,36 @@ enum class TallyState : uint8_t {
 };
 
 enum class DscpProfile : uint8_t {
-    SafeAmpdu        = 0, // Default production: Repair/Ctrl->CS6(VO), ON-AIR U0+U1->CS4(VI, full A-MPDU!), U2->CS0(BE)
-    ExperimentalVoU0 = 1, // Gate M4 Burst Probe A/B test: ON-AIR U0->CS6(VO), U1->CS4(VI), U2->CS0(BE)
-    FlatCs4          = 2  // Gate M4 Burst Probe baseline: all ON-AIR video sublayers -> CS4(VI)
+    SafeAmpdu        = 0, // Default production: NACK/Ctrl->CS6(VO), ON-AIR U0+U1+ProactiveFEC->CS4(VI, 1 A-MPDU!), U2->CS0(BE)
+    ExperimentalVoU0 = 1, // Gate M4 Burst Probe A/B test: ON-AIR U0+ProactiveFEC->CS6(VO), U1->CS4(VI), U2->CS0(BE)
+    FlatCs4          = 2  // Gate M4 Burst Probe baseline: all ON-AIR video & proactive FEC -> CS4(VI)
 };
 
-// 2D `(Sublayer, Tally, UrgentRepair)` -> DiffServ DSCP codepoint (Gate M4 EDCA anti-inversion & A-MPDU policy):
-//   1) `PreviewOffAir` cameras NEVER exceed CS4 (`U0 -> CS4`, `U1 -> CS1(8)`, `U2 -> CS0(0)`), preventing 3 preview
+enum class PacketRole : uint8_t {
+    VideoSublayer        = 0, // Normal U0 / U1 / U2 video sublayer datagram
+    ProactiveFecParity   = 1, // Scheduled in-batch / sliding GF(2^8) RLC parity (stays in CS4 behind U0+U1 in SafeAmpdu!)
+    UrgentNackRetxOrCtrl = 2  // Reactive NACK-triggered repair or C(t) feedback control (<= 1-2%, CS6 AC_VO!)
+};
+
+// 2D `(Sublayer, Tally, PacketRole)` -> DiffServ DSCP codepoint (Gate M4 EDCA anti-inversion & A-MPDU policy):
+//   1) `PreviewOffAir` cameras NEVER exceed CS4 (`U0/Repair -> CS4`, `U1 -> CS1(8)`, `U2 -> CS0(0)`), preventing 3 preview
 //      streams from preempting the `ProgramOnAir` camera's main `U1` sublayer!
-//   2) In `SafeAmpdu` default mode, `CS6 (AC_VO)` is reserved strictly for low-rate control/FEC repair (`<= 2-3%`),
-//      keeping `U0 + U1` inside `CS4 (AC_VI)` where Broadcom/Qualcomm Wi-Fi firmware preserves full A-MPDU aggregation!
-constexpr uint8_t select_wmm_dscp(SubbandLayer layer,
-                                  TallyState tally = TallyState::ProgramOnAir,
-                                  bool is_urgent_repair_or_ctrl = false,
-                                  DscpProfile profile = DscpProfile::SafeAmpdu) noexcept {
+//   2) Proactive FEC parity (`PacketRole::ProactiveFecParity`) shares `CS4 (AC_VI)` with `U0 + U1` in `SafeAmpdu` so parity
+//      packets are appended at the tail of the SAME `sendmmsg()` and SAME hardware `A-MPDU` instead of preempting their own
+//      source packets via `AC_VO`! `CS6 (AC_VO)` is reserved strictly for reactive NACK retransmissions & `C(t)` control.
+constexpr uint8_t select_wmm_dscp_role(SubbandLayer layer,
+                                       TallyState tally = TallyState::ProgramOnAir,
+                                       PacketRole role = PacketRole::VideoSublayer,
+                                       DscpProfile profile = DscpProfile::SafeAmpdu) noexcept {
     if (tally == TallyState::PreviewOffAir) {
-        if (is_urgent_repair_or_ctrl || layer == SubbandLayer::L0_Base) return 32u; // CS4 max for OFF-AIR!
-        if (layer == SubbandLayer::L1_Mid) return 8u;                               // CS1 (AC_BK)
-        return 0u;                                                                  // CS0 (AC_BE)
+        if (role != PacketRole::VideoSublayer || layer == SubbandLayer::L0_Base) return 32u; // CS4 max for OFF-AIR!
+        if (layer == SubbandLayer::L1_Mid) return 8u;                                        // CS1 (AC_BK)
+        return 0u;                                                                           // CS0 (AC_BE)
     }
-    if (is_urgent_repair_or_ctrl) return 48u; // CS6 (AC_VO) strictly for <=2-3% control & FEC repair
+    if (role == PacketRole::UrgentNackRetxOrCtrl) return 48u; // CS6 (AC_VO) strictly for reactive NACK retx & C(t)!
+    if (role == PacketRole::ProactiveFecParity) {
+        return (profile == DscpProfile::ExperimentalVoU0) ? 48u : 32u; // SafeAmpdu & FlatCs4 keep proactive FEC in CS4!
+    }
     if (profile == DscpProfile::FlatCs4) return 32u;
     if (profile == DscpProfile::ExperimentalVoU0) {
         if (layer == SubbandLayer::L0_Base) return 48u; // CS6
@@ -57,6 +67,16 @@ constexpr uint8_t select_wmm_dscp(SubbandLayer layer,
     }
     // SafeAmpdu default: U0 + U1 -> CS4 (AC_VI), U2 (L2) -> CS0 (AC_BE)
     return (layer == SubbandLayer::L2_Detail) ? 0u : 32u;
+}
+
+constexpr uint8_t select_wmm_dscp(SubbandLayer layer,
+                                  TallyState tally = TallyState::ProgramOnAir,
+                                  bool is_urgent_nack_or_ctrl = false,
+                                  DscpProfile profile = DscpProfile::SafeAmpdu) noexcept {
+    return select_wmm_dscp_role(
+        layer, tally,
+        is_urgent_nack_or_ctrl ? PacketRole::UrgentNackRetxOrCtrl : PacketRole::VideoSublayer,
+        profile);
 }
 
 // `flags` byte layout inside AlfPacketHeader (offset 19):
@@ -129,8 +149,9 @@ struct AlfPacket {
     SubbandLayer layer()           const noexcept { return unpack_alf_layer(bytes[19]); }
     bool         ref_excludes_l2() const noexcept { return unpack_alf_ref_excludes_l2(bytes[19]); }
     TallyState   tally()           const noexcept { return unpack_alf_tally(bytes[19]); }
-    uint8_t      dscp(DscpProfile prof = DscpProfile::SafeAmpdu, bool urgent_repair = false) const noexcept {
-        return select_wmm_dscp(layer(), tally(), urgent_repair, prof);
+    uint8_t dscp(DscpProfile prof = DscpProfile::SafeAmpdu,
+                 PacketRole role = PacketRole::VideoSublayer) const noexcept {
+        return select_wmm_dscp_role(layer(), tally(), role, prof);
     }
     uint8_t      batch()           const noexcept { return bytes[16]; }
 };

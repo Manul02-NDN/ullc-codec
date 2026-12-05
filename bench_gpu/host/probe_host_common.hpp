@@ -179,6 +179,21 @@ inline void reduce_probe_stripes(const uint32_t* stripes_ptr,
     }
 }
 
+inline void reduce_probe_stripes_dual(const uint32_t* stripes_ptr,
+                                      uint32_t num_active_stripes,
+                                      std::array<uint32_t, kProbeCount>& out_all_bits,
+                                      std::array<uint32_t, kProbeCount>& out_u0u1_bits) {
+    out_all_bits.fill(0u);
+    out_u0u1_bits.fill(0u);
+    for (uint32_t s = 0; s < num_active_stripes; ++s) {
+        const uint32_t* row = stripes_ptr + s * kStripeStrideU32;
+        for (size_t p = 0; p < kProbeCount; ++p) {
+            out_all_bits[p]  += row[p];
+            out_u0u1_bits[p] += row[6u + p];
+        }
+    }
+}
+
 // Verifies 0-LSB bit-exact parity between GPU shader `CoeffOut` and CPU `libullc::forward_edct8x8`
 inline int verify_gpu_edct_bit_exact(const int16_t* spatial_in, const int16_t* gpu_edct_out, uint32_t check_sbs = 256u) {
     const auto order = build_freq_order();

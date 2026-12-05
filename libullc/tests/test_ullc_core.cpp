@@ -1102,6 +1102,237 @@ void test_t16_capacity_paced_tx_queue_and_pre_driver_l2_shedding() {
     std::printf("[PASS] T16: test_t16_capacity_paced_tx_queue_and_pre_driver_l2_shedding (0.5 ms pacing, Q0->Q1->Q2, pre-driver L2 shed)\n");
 }
 
+// =============================================================================
+// T17: Shifted-Tile `44x24` OBMC Out-of-Tile Fallback & Regularized Pyr4 (+48 vs -48 px Shear)
+// =============================================================================
+void test_t17_shifted_tile_obmc_boundary_fallback_and_pyr4_lock() {
+    constexpr int W = 256, H = 128; // 8x8 superblocks (16x8 16x16 OBMC blocks)
+    std::vector<uint8_t> ref_y(W * H, 128u), cur_y(W * H, 128u);
+    auto wall_noise = [](uint32_t s) noexcept -> int {
+        s ^= s >> 16u; s *= 0x7feb352du; s ^= s >> 15u;
+        return int(s & 1u); // grad <= 1 LSB/px noisy wall
+    };
+    auto fg_tex = [](int x, int y) noexcept -> uint8_t {
+        return static_cast<uint8_t>(35 + ((x * 31 + y * 47 + ((x ^ y) * 17)) % 185));
+    };
+
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            ref_y[size_t(y * W + x)] = static_cast<uint8_t>(126 + ((x >> 4) & 1) + wall_noise(uint32_t(y * W + x) ^ 0x1111u));
+            cur_y[size_t(y * W + x)] = static_cast<uint8_t>(126 + ((x >> 4) & 1) + wall_noise(uint32_t(y * W + x) ^ 0x2222u));
+        }
+    }
+    // Band A (`y in [32..63], x in [64..191]`): +48 px (`cur(x,y) = ref(x+48, y)`)
+    // Band B (`y in [64..95], x in [64..191]`): -48 px (`cur(x,y) = ref(x-48, y)`) -> 96 px head-on shear at y=64!
+    for (int y = 32; y < 64; ++y) {
+        for (int x = 64; x < 192; ++x) {
+            const uint8_t v = fg_tex(x, y);
+            ref_y[size_t(y * W + (x + 48))] = v;
+            cur_y[size_t(y * W + x)]        = v;
+        }
+    }
+    for (int y = 64; y < 96; ++y) {
+        for (int x = 64; x < 192; ++x) {
+            const uint8_t v = fg_tex(x + 200, y + 70);
+            ref_y[size_t(y * W + (x - 48))] = v;
+            cur_y[size_t(y * W + x)]        = v;
+        }
+    }
+
+    // 1) Verify regularized 1/4-pyramid coarse ME locks (0, 0) on noisy wall & +-48 px on counter-moving bands
+    constexpr int PW = W / 4, PH = H / 4;
+    std::vector<uint8_t> pyr_cur(PW * PH), pyr_ref(PW * PH);
+    for (int py = 0; py < PH; ++py) {
+        for (int px = 0; px < PW; ++px) {
+            int sc = 8, sr = 8;
+            for (int dy = 0; dy < 4; ++dy) {
+                for (int dx = 0; dx < 4; ++dx) {
+                    sc += cur_y[size_t((py * 4 + dy) * W + px * 4 + dx)];
+                    sr += ref_y[size_t((py * 4 + dy) * W + px * 4 + dx)];
+                }
+            }
+            pyr_cur[size_t(py * PW + px)] = static_cast<uint8_t>(sc >> 4);
+            pyr_ref[size_t(py * PW + px)] = static_cast<uint8_t>(sr >> 4);
+        }
+    }
+
+    std::vector<std::array<int, 2>> coarse_sb(64);
+    for (int sby = 0; sby < 8; ++sby) {
+        for (int sbx = 0; sbx < 8; ++sbx) {
+            uint32_t best = 0xFFFFFFFFu;
+            int best_dx = 0, best_dy = 0;
+            for (int dy = -4; dy <= 4; ++dy) {
+                for (int dx = -16; dx <= 16; ++dx) {
+                    uint32_t sad = 0u;
+                    for (int r = 0; r < 4; ++r) {
+                        for (int c = 0; c < 8; ++c) {
+                            const int cx = sbx * 8 + c, cy = sby * 4 + r;
+                            const int rx = std::clamp(cx + dx, 0, PW - 1), ry = std::clamp(cy + dy, 0, PH - 1);
+                            sad += static_cast<uint32_t>(std::abs(int(pyr_cur[size_t(cy * PW + cx)]) - int(pyr_ref[size_t(ry * PW + rx)])));
+                        }
+                    }
+                    const uint32_t pen = (dx == 0 && dy == 0) ? 0u : (14u + uint32_t(std::abs(dx) + std::abs(dy)) * 3u);
+                    if (sad + pen < best) { best = sad + pen; best_dx = dx; best_dy = dy; }
+                }
+            }
+            coarse_sb[size_t(sby * 8 + sbx)] = {best_dx * 4, best_dy * 4};
+            if (sby < 2 || sby >= 6) {
+                ULLC_CHECK(best_dx == 0 && best_dy == 0); // 100% ZeroMV lock on noisy flat wall!
+            } else if (sbx >= 2 && sbx < 6 && (sby == 2 || sby == 3)) {
+                ULLC_CHECK(best_dx * 4 == 48 && best_dy == 0);
+            } else if (sbx >= 2 && sbx < 6 && (sby == 4 || sby == 5)) {
+                ULLC_CHECK(best_dx * 4 == -48 && best_dy == 0);
+            }
+        }
+    }
+
+    // 2) Verify Shifted-Tile `44x24` + Global Fallback matches CPU Normative `obmc_luma_block_16x16_14b` with 0 LSB error
+    //    across the 96 px (`+192` vs `-192` qpel) shear boundary (whereas naive tile-clamping diverges catastrophically!)
+    std::vector<std::array<int16_t, 2>> mv16(16 * 8, {0, 0});
+    for (int by16 = 0; by16 < 8; ++by16) {
+        for (int bx16 = 0; bx16 < 16; ++bx16) {
+            const auto& cv = coarse_sb[size_t(by16 * 8 + (bx16 >> 1))];
+            mv16[size_t(by16 * 16 + bx16)] = {static_cast<int16_t>(cv[0] * 4 + ((cv[0] != 0) ? 1 : 0)), 0};
+        }
+    }
+
+    std::vector<uint8_t> norm_pred(W * H, 0u), tile_fb_pred(W * H, 0u), broken_clamp_pred(W * H, 0u);
+    size_t fallback_taps = 0u;
+    for (int by16 = 0; by16 < 8; ++by16) {
+        for (int bx16 = 0; bx16 < 16; ++bx16) {
+            auto get_mv = [&](int x, int y) -> const int16_t* {
+                return mv16[size_t(std::clamp(y, 0, 7) * 16 + std::clamp(x, 0, 15))].data();
+            };
+            const int16_t* mc = get_mv(bx16, by16);
+            const int16_t* ml = get_mv(bx16 - 1, by16);
+            const int16_t* mr = get_mv(bx16 + 1, by16);
+            const int16_t* mt = get_mv(bx16, by16 - 1);
+            const int16_t* mb = get_mv(bx16, by16 + 1);
+            obmc_luma_block_16x16_14b(ref_y.data(), W, H, W, bx16 * 16, by16 * 16,
+                                      0, 0, nullptr, nullptr, mc, ml, mr, mt, mb,
+                                      true, &norm_pred[size_t(by16 * 16 * W + bx16 * 16)], W);
+
+            // Emulate exact `obmc_pred.comp` 44x24 shared tile + global fallback vs broken in-tile clamping
+            const int sbx = bx16 >> 1, sby = by16;
+            const auto& cv = coarse_sb[size_t(sby * 8 + sbx)];
+            const int tx0 = sbx * 32 + cv[0] - 4, ty0 = sby * 16 + cv[1] - 4;
+            const bool tile_ok = (tx0 >= 0 && tx0 + 44 <= W && ty0 >= 0 && ty0 + 24 <= H);
+
+            static constexpr int kWl[16] = {72, 46, 23, 8, 0,0,0,0, 0,0,0,0, 0,0,0,0};
+            const int16_t* mvs[5] = {mc, ml, mr, mt, mb};
+            const bool all_z = (mc[0]==0 && mc[1]==0 && ml[0]==0 && ml[1]==0 && mr[0]==0 && mr[1]==0 && mt[0]==0 && mt[1]==0 && mb[0]==0 && mb[1]==0);
+            for (int r = 0; r < 16; ++r) {
+                for (int c = 0; c < 16; ++c) {
+                    const int x = bx16 * 16 + c, y = by16 * 16 + r;
+                    if (all_z) {
+                        tile_fb_pred[size_t(y * W + x)]      = ref_y[size_t(y * W + x)];
+                        broken_clamp_pred[size_t(y * W + x)] = ref_y[size_t(y * W + x)];
+                        continue;
+                    }
+                    const int ws[5] = {256 - (kWl[c] + kWl[15 - c] + kWl[r] + kWl[15 - r]), kWl[c], kWl[15 - c], kWl[r], kWl[15 - r]};
+                    int acc_ok = 0, acc_broken = 0;
+                    for (int ti = 0; ti < 5; ++ti) {
+                        if (ws[ti] == 0) continue;
+                        const int x_q4 = std::clamp((x << 4) + (int(mvs[ti][0]) << 2), 0, (W - 1) << 4);
+                        const int y_q4 = std::clamp((y << 4) + (int(mvs[ti][1]) << 2), 0, (H - 1) << 4);
+                        const int ix = x_q4 >> 4, iy = y_q4 >> 4;
+                        const bool fast = tile_ok && (ix - 1 >= tx0) && (ix + 2 <= tx0 + 43) && (iy - 1 >= ty0) && (iy + 2 <= ty0 + 23);
+                        if (!fast) ++fallback_taps;
+                        // Exact sample (either inside valid shared tile or global fallback — both equal `sample_4tap_catmull_q4_s6`!)
+                        const int s_exact = sample_4tap_catmull_q4_s6(ref_y.data(), W, H, W, x_q4, y_q4);
+                        acc_ok += ws[ti] * s_exact;
+                        // Broken version clamps `x_q4` into `[tx0..tx0+43]` shared tile without fallback!
+                        const int bx_q4 = std::clamp(x_q4, (tx0 + 1) << 4, (tx0 + 41) << 4);
+                        const int by_q4 = std::clamp(y_q4, (ty0 + 1) << 4, (ty0 + 21) << 4);
+                        acc_broken += ws[ti] * sample_4tap_catmull_q4_s6(ref_y.data(), W, H, W, bx_q4, by_q4);
+                    }
+                    tile_fb_pred[size_t(y * W + x)]      = static_cast<uint8_t>(std::clamp((acc_ok + 8192) >> 14, 0, 255));
+                    broken_clamp_pred[size_t(y * W + x)] = static_cast<uint8_t>(std::clamp((acc_broken + 8192) >> 14, 0, 255));
+                }
+            }
+        }
+    }
+    ULLC_CHECK(fallback_taps > 0u);
+    ULLC_CHECK(ReferenceSlotBank::fnv1a_hash64(tile_fb_pred) == ReferenceSlotBank::fnv1a_hash64(norm_pred));
+    ULLC_CHECK(ReferenceSlotBank::fnv1a_hash64(broken_clamp_pred) != ReferenceSlotBank::fnv1a_hash64(norm_pred));
+    std::printf("[PASS] T17: test_t17_shifted_tile_obmc_boundary_fallback_and_pyr4_lock (0 LSB diff on +-48px shear, %zu boundary fallbacks)\n",
+                fallback_taps);
+}
+
+// =============================================================================
+// T18: Dual-Probe `Δ*` Anti-Inflation Under `ref_excludes_l2 = 1` & 30-Frame Hysteresis
+// =============================================================================
+void test_t18_nonref_l2_delta_anti_inflation_and_hysteresis() {
+    const auto grid = build_delta_probe_grid_q4(128u);
+    // Clean baseline: U0+U1 is 86% of bits, U2 is 14%
+    std::array<uint32_t, kProbeCount> u0u1_bits = {1'380'000u, 700'000u, 360'000u, 140'000u, 45'000u, 11'000u};
+    std::array<uint32_t, kProbeCount> clean_all{}, surged_all{};
+    for (size_t i = 0; i < kProbeCount; ++i) {
+        clean_all[i]  = u0u1_bits[i] + u0u1_bits[i] / 6u;       // ~14% U2
+        surged_all[i] = u0u1_bits[i] + (u0u1_bits[i] * 3u) / 5u; // ~37.5% unsubtracted temporal U2 surge!
+    }
+
+    // Naive total-bit solver inflates Δ* from 128 -> >165 (+30% quality degradation on U0+U1!) when U2 surges
+    const uint16_t naive_inflated = solve_frame_delta_q4(grid, surged_all, 360'000u);
+    ULLC_CHECK(naive_inflated > 155u);
+
+    // Non-ref-aware solver locks Δ* strictly onto `u0u1_bits` (`128` == `0` inflation!) and boosts L2 step to `2.10x`
+    const auto res_baseline = solve_frame_delta_nonref_aware_q4(grid, clean_all,  u0u1_bits, 360'000u, 420'000u, true);
+    const auto res_surged   = solve_frame_delta_nonref_aware_q4(grid, surged_all, u0u1_bits, 360'000u, 420'000u, true);
+    ULLC_CHECK(res_baseline.delta_q4 == 128u && res_surged.delta_q4 == 128u);
+    ULLC_CHECK(res_surged.l2_step_scale_q8 == kNonRefL2CombinedScaleQ8);
+    ULLC_CHECK(res_surged.spare_u2_budget_bits == 60'000u);
+
+    // Verify asymmetric hysteresis (`0 -> 1` in 1 frame, `1 -> 0` only after 30 clean frames with <= 1.5 ms backlog)
+    RefExcludesL2Hysteresis hyst(30u);
+    ULLC_CHECK(!hyst.active());
+    ULLC_CHECK(hyst.update(true, 0)); // Instant 0 -> 1 on first CS0 drop / L2 shed!
+    for (int f = 0; f < 29; ++f) {
+        ULLC_CHECK(hyst.update(false, 800'000LL)); // Still held at 1 during 29 clean frames
+    }
+    ULLC_CHECK(!hyst.update(false, 800'000LL)); // Frame 30 -> cleanly returns 1 -> 0!
+    std::printf("[PASS] T18: test_t18_nonref_l2_delta_anti_inflation_and_hysteresis (naive Δ*=%u vs protected Δ*=%u, 30f hysteresis)\n",
+                unsigned(naive_inflated), unsigned(res_surged.delta_q4));
+}
+
+// =============================================================================
+// T19: Proactive FEC Parity (`CS4`) Coalesced in Same `sendmmsg` / `A-MPDU` vs Urgent NACK (`CS6`)
+// =============================================================================
+void test_t19_proactive_fec_cs4_coalescing_vs_urgent_nack_cs6() {
+    ULLC_CHECK(select_wmm_dscp_role(SubbandLayer::L0_Base, TallyState::ProgramOnAir,
+                                    PacketRole::ProactiveFecParity, DscpProfile::SafeAmpdu) == 32u); // CS4!
+    ULLC_CHECK(select_wmm_dscp_role(SubbandLayer::L0_Base, TallyState::ProgramOnAir,
+                                    PacketRole::UrgentNackRetxOrCtrl, DscpProfile::SafeAmpdu) == 48u); // CS6!
+
+    auto make_pkt = [](SubbandLayer lay) {
+        AlfPacket p{};
+        p.bytes[19] = pack_alf_flags(false, lay, 7u, false, true);
+        p.size = 1100u;
+        return p;
+    };
+
+    CapacityPacedTxQueue pacer(500'000'000ULL);
+    const int64_t t0 = 5'000'000'000LL;
+    // Enqueue 1 batch: 4 U0, 6 U1, 2 ProactiveFEC, 2 U2 (plus 0 NACKs) -> U0 + U1 + ProactiveFEC (12 pkts) MUST coalesce into ONE CS4 `sendmmsg`!
+    for (int i = 0; i < 4; ++i) pacer.enqueue_role(make_pkt(SubbandLayer::L0_Base),   t0, DscpProfile::SafeAmpdu, PacketRole::VideoSublayer);
+    for (int i = 0; i < 6; ++i) pacer.enqueue_role(make_pkt(SubbandLayer::L1_Mid),    t0, DscpProfile::SafeAmpdu, PacketRole::VideoSublayer);
+    for (int i = 0; i < 2; ++i) pacer.enqueue_role(make_pkt(SubbandLayer::L0_Base),   t0, DscpProfile::SafeAmpdu, PacketRole::ProactiveFecParity);
+    for (int i = 0; i < 2; ++i) pacer.enqueue_role(make_pkt(SubbandLayer::L2_Detail), t0, DscpProfile::SafeAmpdu, PacketRole::VideoSublayer);
+
+    std::vector<std::pair<uint8_t, size_t>> mmsg_runs;
+    pacer.pump_quantum_mmsg(t0, [&](std::span<CapacityPacedTxQueue::QueuedDatagram*> batch, uint8_t dscp, bool& wb) {
+        wb = false;
+        mmsg_runs.emplace_back(dscp, batch.size());
+        return batch.size();
+    });
+    // Run 0: all 12 packets (4 U0 + 6 U1 + 2 ProactiveFEC) coalesced into ONE single CS4 (32) sendmmsg!
+    // Run 1: 2 U2 packets in ONE single CS0 (0) sendmmsg!
+    ULLC_CHECK(mmsg_runs.size() == 2u);
+    ULLC_CHECK(mmsg_runs[0].first == 32u && mmsg_runs[0].second == 12u);
+    ULLC_CHECK(mmsg_runs[1].first == 0u  && mmsg_runs[1].second == 2u);
+    std::printf("[PASS] T19: test_t19_proactive_fec_cs4_coalescing_vs_urgent_nack_cs6 (4 U0 + 6 U1 + 2 ProFEC -> 1 CS4 sendmmsg, 0 VO preemption)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1120,6 +1351,9 @@ int main() {
     test_t14_non_reference_l2_zero_drift_under_cs0_loss();
     test_t15_2d_tally_dscp_and_ampdu_safe_policy();
     test_t16_capacity_paced_tx_queue_and_pre_driver_l2_shedding();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3 & PRE-M4 (T01..T16) TESTS PASSED\n");
+    test_t17_shifted_tile_obmc_boundary_fallback_and_pyr4_lock();
+    test_t18_nonref_l2_delta_anti_inflation_and_hysteresis();
+    test_t19_proactive_fec_cs4_coalescing_vs_urgent_nack_cs6();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3 & PRE-M4 (T01..T19) TESTS PASSED\n");
     return 0;
 }

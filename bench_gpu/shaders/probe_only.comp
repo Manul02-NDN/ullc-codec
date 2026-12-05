@@ -34,6 +34,9 @@ layout(set = 0, binding = 3, std140) uniform ProbeParams {
 shared uint s_rans_lut[64];
 shared uint s_cluster_bits_q8[4][6];
 shared uint s_cluster_nz_mask[4][6];
+// Dual-accumulator for Gate M4 `ref_excludes_l2 = 1` (0 VGPR arrays! Accumulates `R_{U0+U1}(Δ)` in shared memory!)
+shared uint s_u0u1_bits_q8[4][6];
+shared uint s_u0u1_nz_mask[4][6];
 
 int unpack_lo_i16(int p) { return (p << 16) >> 16; }
 int unpack_hi_i16(int p) { return p >> 16; }
@@ -75,6 +78,11 @@ void main() {
 
     uint tid = gl_LocalInvocationID.x;
     s_rans_lut[tid] = u_rans_lut[tid >> 2u][tid & 3u];
+    if (tid < 24u) {
+        uint ci = tid / 6u, pi = tid % 6u;
+        s_u0u1_bits_q8[ci][pi] = 0u;
+        s_u0u1_nz_mask[ci][pi] = 0u;
+    }
     barrier();
 
     uint hw_lane      = gl_SubgroupInvocationID;
@@ -121,12 +129,22 @@ void main() {
             uint a1 = (mag_c1 == 0u) ? 0u : min((mag_c1 * inv_d + xi_q16) >> 16u, 32767u);
 
             if (subgroupAll((a0 | a1) == 0u)) {
-                if (sub_lane == 0u) for (uint rem = p; rem < 6u; ++rem) cluster_bits_q8[rem] += 256u;
+                if (sub_lane == 0u) {
+                    for (uint rem = p; rem < 6u; ++rem) {
+                        cluster_bits_q8[rem] += 256u;
+                        if (lay != 2u) s_u0u1_bits_q8[cluster_id][rem] += 256u;
+                    }
+                }
                 break;
             }
             uint sum_a = subgroupClusteredAdd(a0 + a1, 16u);
             if (sum_a == 0u) {
-                if (sub_lane == 0u) for (uint rem = p; rem < 6u; ++rem) cluster_bits_q8[rem] += 256u;
+                if (sub_lane == 0u) {
+                    for (uint rem = p; rem < 6u; ++rem) {
+                        cluster_bits_q8[rem] += 256u;
+                        if (lay != 2u) s_u0u1_bits_q8[cluster_id][rem] += 256u;
+                    }
+                }
                 break;
             }
 
@@ -167,8 +185,10 @@ void main() {
                     total_grp_q8 = 256u;
                 } else {
                     cluster_nz[p] = 1u;
+                    if (lay != 2u) s_u0u1_nz_mask[cluster_id][p] = 1u;
                 }
                 cluster_bits_q8[p] += total_grp_q8;
+                if (lay != 2u) s_u0u1_bits_q8[cluster_id][p] += total_grp_q8;
             }
         }
     }
@@ -190,5 +210,16 @@ void main() {
                                 + s_cluster_bits_q8[2][tid] + s_cluster_bits_q8[3][tid]);
         uint stripe_base = (wg & stripe_mask) * 16u;
         atomicAdd(global_probe_stripes[stripe_base + tid], ((wg_bits_q8 + 128u) >> 8u) << sub_shift);
+    } else if (tid < 12u) {
+        // Slots [6..11] in the EXACT SAME 64B cache line accumulate `R_{U0+U1}(Δ_p)` for `ref_excludes_l2 = 1`!
+        uint p = tid - 6u;
+        uint any_nz = s_u0u1_nz_mask[0][p] | s_u0u1_nz_mask[1][p]
+                    | s_u0u1_nz_mask[2][p] | s_u0u1_nz_mask[3][p];
+        uint wg_u0u1_q8 = (any_nz == 0u)
+                        ? 256u
+                        : (256u + s_u0u1_bits_q8[0][p] + s_u0u1_bits_q8[1][p]
+                                + s_u0u1_bits_q8[2][p] + s_u0u1_bits_q8[3][p]);
+        uint stripe_base = (wg & stripe_mask) * 16u;
+        atomicAdd(global_probe_stripes[stripe_base + tid], ((wg_u0u1_q8 + 128u) >> 8u) << sub_shift);
     }
 }

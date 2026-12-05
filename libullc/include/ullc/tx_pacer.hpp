@@ -58,18 +58,35 @@ public:
         return dropped;
     }
 
-    void enqueue(const AlfPacket& pkt, int64_t now_ns,
-                 DscpProfile prof = DscpProfile::SafeAmpdu,
-                 bool urgent_repair = false) {
+    void enqueue_role(const AlfPacket& pkt, int64_t now_ns,
+                      DscpProfile prof = DscpProfile::SafeAmpdu,
+                      PacketRole role = PacketRole::VideoSublayer) {
         if (empty()) {
             // Reset pacing clock on idle -> active transition so an idle gap never accumulates a giant burst credit!
             last_pump_ns_ = now_ns - quantum_ns_;
             credit_bytes_ = 0u;
         }
         const SubbandLayer lay = pkt.layer();
-        const size_t q_idx = (urgent_repair || lay == SubbandLayer::L0_Base) ? 0u
-                           : ((lay == SubbandLayer::L1_Mid) ? 1u : 2u);
-        q_[q_idx].push_back(QueuedDatagram{pkt, pkt.dscp(prof, urgent_repair), now_ns});
+        // Priority routing:
+        //   - Q0: Urgent NACK/Ctrl (`CS6`) & `U0_Base`
+        //   - Q1: `U1_Main` followed by `ProactiveFecParity` (shares `CS4` with U0+U1 in SafeAmpdu -> 1 sendmmsg / 1 A-MPDU!)
+        //   - Q2: `U2_Detail (L2)` (`CS0`, sheddable in user space before socket!)
+        size_t q_idx = 2u;
+        if (role == PacketRole::UrgentNackRetxOrCtrl) {
+            q_idx = 0u;
+        } else if (role == PacketRole::ProactiveFecParity) {
+            q_idx = 1u;
+        } else {
+            q_idx = (lay == SubbandLayer::L0_Base) ? 0u : ((lay == SubbandLayer::L1_Mid) ? 1u : 2u);
+        }
+        q_[q_idx].push_back(QueuedDatagram{pkt, pkt.dscp(prof, role), now_ns});
+    }
+
+    void enqueue(const AlfPacket& pkt, int64_t now_ns,
+                 DscpProfile prof = DscpProfile::SafeAmpdu,
+                 bool urgent_nack_or_ctrl = false) {
+        enqueue_role(pkt, now_ns, prof,
+                     urgent_nack_or_ctrl ? PacketRole::UrgentNackRetxOrCtrl : PacketRole::VideoSublayer);
     }
 
     // Drains up to one `0.5 ms` capacity quantum (with up to `4 * quantum_ns` OS timer-slack catchup cap) via `send_fn`.

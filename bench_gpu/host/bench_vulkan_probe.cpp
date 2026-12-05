@@ -282,11 +282,14 @@ int main(int argc, char** argv) {
     // Staging + true DEVICE_LOCAL GPU buffers (preferring non-HOST_COHERENT cached/local memory on UMA/Mali!)
     BufferAlloc stg_in{}, dev_in{}, dev_out{}, stg_out{}, dev_probe{}, read_probe{}, coh_probe{}, buf_param{};
     ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_coh, 0, stg_in));
-    ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_in));
     ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_out));
-    ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_coh, 0, stg_out));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                host_coh, 0, stg_out));
 
     // Fast DEVICE_LOCAL 32-stripe atomic target + 2 KB host-visible readback vs legacy HOST_COHERENT 1-line target
     ULLC_VK_CHECK(create_buffer(dev, mem_props, probe_bytes,
@@ -339,18 +342,21 @@ int main(int argc, char** argv) {
     };
 
     VkShaderModule shader_mod = VK_NULL_HANDLE, mod_edct = VK_NULL_HANDLE, mod_probe = VK_NULL_HANDLE;
-    VkShaderModule mod_pyr4 = VK_NULL_HANDLE, mod_me = VK_NULL_HANDLE, mod_qbatch = VK_NULL_HANDLE, mod_recon = VK_NULL_HANDLE;
+    VkShaderModule mod_pyr4 = VK_NULL_HANDLE, mod_me = VK_NULL_HANDLE, mod_obmc = VK_NULL_HANDLE;
+    VkShaderModule mod_qbatch = VK_NULL_HANDLE, mod_recon = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE, pipe_edct = VK_NULL_HANDLE, pipe_probe = VK_NULL_HANDLE;
-    VkPipeline pipe_pyr4 = VK_NULL_HANDLE, pipe_me = VK_NULL_HANDLE, pipe_qbatch = VK_NULL_HANDLE, pipe_recon = VK_NULL_HANDLE;
+    VkPipeline pipe_pyr4 = VK_NULL_HANDLE, pipe_me = VK_NULL_HANDLE, pipe_obmc = VK_NULL_HANDLE;
+    VkPipeline pipe_qbatch = VK_NULL_HANDLE, pipe_recon = VK_NULL_HANDLE;
     ULLC_VK_CHECK(make_pipe(ullc::kObmcFdctProbeSpv,    ullc::kObmcFdctProbeSpvWordCount,    shader_mod, pipeline));
     ULLC_VK_CHECK(make_pipe(ullc::kEdctOnlySpv,         ullc::kEdctOnlySpvWordCount,         mod_edct,   pipe_edct));
     ULLC_VK_CHECK(make_pipe(ullc::kProbeOnlySpv,        ullc::kProbeOnlySpvWordCount,        mod_probe,  pipe_probe));
     ULLC_VK_CHECK(make_pipe(ullc::kPyr4CoarseMeSpv,     ullc::kPyr4CoarseMeSpvWordCount,     mod_pyr4,   pipe_pyr4));
     ULLC_VK_CHECK(make_pipe(ullc::kMeObmcSpv,           ullc::kMeObmcSpvWordCount,           mod_me,     pipe_me));
+    ULLC_VK_CHECK(make_pipe(ullc::kObmcPredSpv,         ullc::kObmcPredSpvWordCount,         mod_obmc,   pipe_obmc));
     ULLC_VK_CHECK(make_pipe(ullc::kQuantBatchSpv,       ullc::kQuantBatchSpvWordCount,       mod_qbatch, pipe_qbatch));
     ULLC_VK_CHECK(make_pipe(ullc::kSlotReconDeblockSpv, ullc::kSlotReconDeblockSpvWordCount, mod_recon,  pipe_recon));
 
-    BufferAlloc dev_frame_bank{}, dev_pyr_scratch{}, dev_mv_scratch{};
+    BufferAlloc dev_frame_bank{}, dev_pyr_scratch{}, dev_mv_scratch{}, stg_mv{};
     ULLC_VK_CHECK(create_buffer(dev, mem_props, coeff_bytes,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_frame_bank));
@@ -358,8 +364,9 @@ int main(int argc, char** argv) {
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_pyr_scratch));
     ULLC_VK_CHECK(create_buffer(dev, mem_props, 98304u,
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dev_mv_scratch));
+    ULLC_VK_CHECK(create_buffer(dev, mem_props, 98304u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_coh, 0, stg_mv));
 
     VkDescriptorPoolSize pool_sizes[2]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 15}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 5}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 5, 2, pool_sizes};
@@ -434,7 +441,7 @@ int main(int argc, char** argv) {
 
     VkQueryPool qpool = VK_NULL_HANDLE;
     if (has_gpu_timestamps) {
-        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 6, 0};
+        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 8, 0};
         ULLC_VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &qpool));
     }
 
@@ -679,8 +686,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::array<uint32_t, ullc::kProbeCount> measured_bits{};
-    reduce_probe_stripes(static_cast<const uint32_t*>(read_probe.mapped), kProbeStripes, measured_bits);
+    std::array<uint32_t, ullc::kProbeCount> measured_bits{}, measured_u0u1_bits{};
+    reduce_probe_stripes_dual(static_cast<const uint32_t*>(read_probe.mapped), kProbeStripes, measured_bits, measured_u0u1_bits);
 
     if (measured_bits[5] == 0u || measured_bits[0] <= measured_bits[5]) return 1;
     for (size_t p = 1; p < ullc::kProbeCount; ++p) {
@@ -694,9 +701,11 @@ int main(int argc, char** argv) {
     std::printf("[Verify E-DCT ] GPU vs CPU normative forward_edct8x8 max_abs_diff = %d LSB (BIT-EXACT)\n", max_edct_err);
     std::printf("[Grid Δ_px    ] [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f]\n",
                 grid_q4[0]/16.0, grid_q4[1]/16.0, grid_q4[2]/16.0, grid_q4[3]/16.0, grid_q4[4]/16.0, grid_q4[5]/16.0);
-    std::printf("[Probe 1080p  ] R(Δ) bits = [%u, %u, %u, %u, %u, %u] -> Δ*(30M)=%.2f px (CPU solve %.2f us)\n",
+    std::printf("[Probe 1080p  ] R_all=[%u, %u, %u, %u, %u, %u] | R_U0U1=[%u, %u, %u, %u, %u, %u] -> Δ*(30M)=%.2f px (%.2f us)\n",
                 measured_bits[0], measured_bits[1], measured_bits[2],
                 measured_bits[3], measured_bits[4], measured_bits[5],
+                measured_u0u1_bits[0], measured_u0u1_bits[1], measured_u0u1_bits[2],
+                measured_u0u1_bits[3], measured_u0u1_bits[4], measured_u0u1_bits[5],
                 solved_30m_q4 / 16.0, solve_us);
     std::printf("[Split 4080+%3u (1/%u)] GPU P50=%.1f us (EDCT=%.1f + Prb=%.1f) P95=%.1f us (clk=%.0f MHz) | Fence P50=%.1f us P95=%.1f us\n",
                 kTotalSb >> active_sub_shift, 1u << active_sub_shift,
@@ -705,14 +714,100 @@ int main(int argc, char** argv) {
                 percentile_us(fence_us, 50.0), percentile_us(fence_us, 95.0));
 
     if (!smoke_only && has_gpu_timestamps) {
-        // Measure ALL remaining hardware terms of T_ULLC_TX on live GPU silicon (`me_obmc`, `t_q[0]`, and `t_recon_tail`!):
-        // Seed `dev_frame_bank` with textured YUV420 data + quarter-pel shifted reference, then run 60 warm dispatches.
+        // Construct T17 Stress Scene in `stg_out` -> `dev_frame_bank` (`1920x1088` Cur + Ref YUV420 = 6,266,880 B):
+        //   - Background (~75% of frame): smooth noisy wall (`grad <= 1 LSB/px` + sensor read noise) -> tests Pyr4 (0,0) lock!
+        //   - Band A (`x in [320..959], y in [256..511]`): sharp textured panel moving `+48 px` (`cur(x,y) = ref(x+48, y-8)`)!
+        //   - Band B (`x in [320..959], y in [512..767]` & `x in [960..1279], y in [384..639]`): counter-moving `-48 px`
+        //     (`cur(x,y) = ref(x-48, y+8)`), creating 96 px (`384 qpel`!) head-on shear across horizontal & vertical OBMC edges!
+        constexpr int W = 1920, H = 1088;
+        constexpr size_t kYuvBytes = static_cast<size_t>(W) * H * 3u / 2u; // 3,133,440 B
+        auto* fb_bytes = static_cast<uint8_t*>(stg_out.mapped);
+        uint8_t* cur_yuv = fb_bytes;
+        uint8_t* ref_yuv = fb_bytes + kYuvBytes;
+        std::memset(fb_bytes, 128, coeff_bytes);
+
+        // Non-periodic multi-scale object texture (unique global correspondence across [-64..+64] with zero periodic sin aliases!)
+        auto tex_pattern = [](int x, int y) noexcept -> uint8_t {
+            auto cell_h = [](int cx, int cy) noexcept -> int {
+                uint32_t h = uint32_t(cx * 374761393 + cy * 668265263) ^ 0x5BF03635u;
+                h = (h ^ (h >> 13u)) * 1274126177u;
+                return int((h >> 24u) & 0x7Fu); // [0..127]
+            };
+            // Bilinearly interpolated 32px aperiodic low-frequency field + 8px mid octave + 1px fine detail
+            const int gx = x >> 5, fx = x & 31, gy = y >> 5, fy = y & 31;
+            const int c00 = cell_h(gx, gy),     c10 = cell_h(gx + 1, gy);
+            const int c01 = cell_h(gx, gy + 1), c11 = cell_h(gx + 1, gy + 1);
+            const int low = ((32 - fx) * (32 - fy) * c00 + fx * (32 - fy) * c10
+                           + (32 - fx) * fy * c01        + fx * fy * c11 + 512) >> 10;
+            const int mx = x >> 3, mfx = x & 7, my = y >> 3, mfy = y & 7;
+            const int mid = (((8 - mfx) * (8 - mfy) * cell_h(mx + 99, my) + mfx * (8 - mfy) * cell_h(mx + 100, my)
+                            + (8 - mfx) * mfy * cell_h(mx + 99, my + 1)   + mfx * mfy * cell_h(mx + 100, my + 1)) >> 8) - 32;
+            const int fine = (cell_h(x + 777, y + 333) >> 3) - 8;
+            return static_cast<uint8_t>(std::clamp(56 + low + mid + fine, 16, 239));
+        };
+        auto wall_base = [](int x, int y) noexcept -> int {
+            return 126 + ((x >> 5) & 1) + ((y >> 5) & 1); // grad <= 1 LSB / 32 px!
+        };
+        auto hash_noise1 = [](uint32_t s) noexcept -> int {
+            s ^= s >> 16u; s *= 0x7feb352du; s ^= s >> 15u;
+            return static_cast<int>(s & 1u); // 0 or +1 LSB sensor read noise
+        };
+
+        // 1) Build Ref frame: noisy flat wall + Band A source at `[320+48 .. 959+48, 256-8 .. 511-8]`
+        //    + Band B source at `[320-48 .. 959-48, 512+8 .. 767+8]` & `[960-48 .. 1279-48, 384+8 .. 639+8]`
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                ref_yuv[y * W + x] = static_cast<uint8_t>(wall_base(x, y) + hash_noise1(uint32_t(y * W + x) ^ 0xA5A5u));
+            }
+        }
+        for (int y = 256; y < 512; ++y) {
+            for (int x = 320; x < 960; ++x) {
+                ref_yuv[(y - 8) * W + (x + 48)] = tex_pattern(x, y);
+            }
+        }
+        for (int y = 512; y < 768; ++y) {
+            for (int x = 320; x < 960; ++x) {
+                ref_yuv[(y + 8) * W + (x - 48)] = tex_pattern(x + 300, y + 100);
+            }
+        }
+        for (int y = 384; y < 640; ++y) {
+            for (int x = 1088; x < 1408; ++x) {
+                ref_yuv[(y + 8) * W + (x - 48)] = tex_pattern(x + 500, y + 200);
+            }
+        }
+
+        // 2) Build Cur frame: independent sensor noise on wall + translated Band A (+48,-8) & Band B (-48,+8)
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                cur_yuv[y * W + x] = static_cast<uint8_t>(wall_base(x, y) + hash_noise1(uint32_t(y * W + x) ^ 0x5A5Au));
+            }
+        }
+        for (int y = 256; y < 512; ++y) {
+            for (int x = 320; x < 960; ++x) {
+                cur_yuv[y * W + x] = tex_pattern(x, y);
+            }
+        }
+        for (int y = 512; y < 768; ++y) {
+            for (int x = 320; x < 960; ++x) {
+                cur_yuv[y * W + x] = tex_pattern(x + 300, y + 100);
+            }
+        }
+        for (int y = 384; y < 640; ++y) {
+            for (int x = 1088; x < 1408; ++x) {
+                cur_yuv[y * W + x] = tex_pattern(x + 500, y + 200);
+            }
+        }
+
+        // Save copies of Cur & Ref Luma on CPU for T17 bit-exact verification before `stg_out` gets reused by QuantOut!
+        std::vector<uint8_t> cpu_cur_y(cur_yuv, cur_yuv + static_cast<size_t>(W) * H);
+        std::vector<uint8_t> cpu_ref_y(ref_yuv, ref_yuv + static_cast<size_t>(W) * H);
+
         {
             ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
             ULLC_VK_CHECK(vkBeginCommandBuffer(cmds[2], &bi));
             VkBufferCopy cp{0, 0, coeff_bytes};
-            vkCmdCopyBuffer(cmds[2], stg_in.buf, dev_frame_bank.buf, 1, &cp);
+            vkCmdCopyBuffer(cmds[2], stg_out.buf, dev_frame_bank.buf, 1, &cp);
             ULLC_VK_CHECK(vkEndCommandBuffer(cmds[2]));
             ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
@@ -720,18 +815,148 @@ int main(int argc, char** argv) {
             ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         }
 
+        // Execute 1 T17 pass (`Pyr4 -> me_fine -> obmc_pred`) and copy back `dev_mv_scratch` + `dev_in` BEFORE `TailRecon` overwrites `dev_frame_bank`!
         fill_probe_params(*params, grid_q4, 31u | (2u << 8u));
+        {
+            ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
+            VkCommandBuffer c = cmds[2];
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            ULLC_VK_CHECK(vkBeginCommandBuffer(c, &bi));
+            VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_pyr4);
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[4], 0, nullptr);
+            vkCmdDispatch(c, 510u, 1, 1);
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+            vkCmdDispatch(c, 1020u, 1, 1);
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[2], 0, nullptr);
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_me);
+            vkCmdDispatch(c, kTotalSb, 1, 1);
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_obmc);
+            vkCmdDispatch(c, kTotalSb, 1, 1);
+
+            VkMemoryBarrier xfer_bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &xfer_bar, 0, nullptr, 0, nullptr);
+            VkBufferCopy cp_res{0, 0, coeff_bytes};
+            VkBufferCopy cp_mv{0, 0, 98304u};
+            vkCmdCopyBuffer(c, dev_in.buf, stg_out.buf, 1, &cp_res);
+            vkCmdCopyBuffer(c, dev_mv_scratch.buf, stg_mv.buf, 1, &cp_mv);
+            ULLC_VK_CHECK(vkEndCommandBuffer(c));
+            ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
+            ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+            ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+        }
+
+        // Verify T17 across ALL 2,088,960 pixels: GPU `obmc_pred.comp` vs CPU `ullc::obmc_luma_block_16x16_14b`!
+        {
+            const auto* gpu_res_pk = static_cast<const int32_t*>(stg_out.mapped);
+            const auto* gpu_mv_pk  = static_cast<const int32_t*>(stg_mv.mapped);
+            std::vector<uint8_t> gpu_pred_y(static_cast<size_t>(W) * H, 0u);
+            std::vector<uint8_t> cpu_pred_y(static_cast<size_t>(W) * H, 0u);
+
+            for (uint32_t sb = 0; sb < kTotalSb; ++sb) {
+                const int sbx = static_cast<int>(sb % kSbCols);
+                const int sby = static_cast<int>(sb / kSbCols);
+                const int32_t* sb_res = gpu_res_pk + static_cast<size_t>(sb) * 384u;
+                for (uint32_t pid = 0; pid < 256u; ++pid) {
+                    const uint32_t blk = pid >> 5u, ib = pid & 31u;
+                    const int bx = static_cast<int>(blk & 3u) * 8 + static_cast<int>((ib & 3u) * 2u);
+                    const int by = static_cast<int>(blk >> 2u) * 8 + static_cast<int>(ib >> 2u);
+                    const int x  = sbx * 32 + bx;
+                    const int y  = sby * 16 + by;
+                    const int32_t pk = sb_res[pid];
+                    const int r0 = (pk << 16) >> 16;
+                    const int r1 = pk >> 16;
+                    gpu_pred_y[size_t(y * W + x + 0)] = static_cast<uint8_t>(int(cpu_cur_y[size_t(y * W + x + 0)]) - r0);
+                    gpu_pred_y[size_t(y * W + x + 1)] = static_cast<uint8_t>(int(cpu_cur_y[size_t(y * W + x + 1)]) - r1);
+                }
+            }
+
+            auto unpack_mv16 = [&](int bx16, int by16, int16_t out_mv[2]) {
+                const int cbx = std::clamp(bx16, 0, 119);
+                const int cby = std::clamp(by16, 0, 67);
+                const int32_t pk = gpu_mv_pk[4080 + cby * 120 + cbx];
+                out_mv[0] = static_cast<int16_t>((pk << 16) >> 16);
+                out_mv[1] = static_cast<int16_t>(pk >> 16);
+            };
+
+            size_t wall_tot = 0u, wall_zero = 0u, fg_tot = 0u, fg_locked = 0u;
+            for (int by16 = 0; by16 < 68; ++by16) {
+                for (int bx16 = 0; bx16 < 120; ++bx16) {
+                    int16_t mc[2], ml[2], mr[2], mt[2], mb[2];
+                    unpack_mv16(bx16,     by16,     mc);
+                    unpack_mv16(bx16 - 1, by16,     ml);
+                    unpack_mv16(bx16 + 1, by16,     mr);
+                    unpack_mv16(bx16,     by16 - 1, mt);
+                    unpack_mv16(bx16,     by16 + 1, mb);
+                    ullc::obmc_luma_block_16x16_14b(
+                        cpu_ref_y.data(), W, H, W, bx16 * 16, by16 * 16,
+                        0, 0, nullptr, nullptr, mc, ml, mr, mt, mb,
+                        true, &cpu_pred_y[size_t(by16 * 16 * W + bx16 * 16)], W);
+
+                    const int x = bx16 * 16, y = by16 * 16;
+                    if (y < 160 || y >= 864) {
+                        ++wall_tot;
+                        if (mc[0] == 0 && mc[1] == 0) ++wall_zero;
+                    } else if (x >= 352 && x < 912 && y >= 288 && y < 480) {
+                        ++fg_tot;
+                        if (mc[0] == 192 && mc[1] == -32) ++fg_locked; // +48 px, -8 px!
+                    } else if (x >= 352 && x < 912 && y >= 544 && y < 736) {
+                        ++fg_tot;
+                        if (mc[0] == -192 && mc[1] == 32) ++fg_locked; // -48 px, +8 px!
+                    }
+                }
+            }
+
+            int max_obmc_diff = 0;
+            for (size_t i = 0; i < gpu_pred_y.size(); ++i) {
+                const int d = std::abs(int(gpu_pred_y[i]) - int(cpu_pred_y[i]));
+                if (d > max_obmc_diff) max_obmc_diff = d;
+            }
+            const uint64_t h_gpu = ullc::ReferenceSlotBank::fnv1a_hash64(gpu_pred_y);
+            const uint64_t h_cpu = ullc::ReferenceSlotBank::fnv1a_hash64(cpu_pred_y);
+            const double wall_pct = 100.0 * double(wall_zero) / double(std::max<size_t>(1u, wall_tot));
+            const double fg_pct   = 100.0 * double(fg_locked) / double(std::max<size_t>(1u, fg_tot));
+            std::printf("[Verify T17   ] +48/-48px Shear + NoisyWall: GPU==CPU OBMC max_diff=%d LSB (FNV1a=0x%016llX, wall ZeroMV=%.1f%%, +-48px lock=%.1f%%)\n",
+                        max_obmc_diff, static_cast<unsigned long long>(h_gpu), wall_pct, fg_pct);
+            if (max_obmc_diff != 0 || h_gpu != h_cpu || wall_pct < 99.0 || fg_pct < 95.0) {
+                std::fprintf(stderr, "[FAIL] T17 GPU vs CPU OBMC determinism check failed! diff=%d wall=%.1f%% fg=%.1f%%\n",
+                             max_obmc_diff, wall_pct, fg_pct);
+                return 1;
+            }
+        }
+
+        // Seed `dev_frame_bank` with real camera data (`stg_in`) + 35 ms settle pause for uniform GPU DVFS clock!
+        {
+            ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            ULLC_VK_CHECK(vkBeginCommandBuffer(cmds[2], &bi));
+            VkBufferCopy cp{0, 0, coeff_bytes};
+            vkCmdCopyBuffer(cmds[2], stg_in.buf, dev_frame_bank.buf, 1, &cp);
+            ULLC_VK_CHECK(vkEndCommandBuffer(cmds[2]));
+            VkSubmitInfo si_seed{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
+            ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
+            ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_seed, fence));
+            ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+            std::this_thread::sleep_for(std::chrono::milliseconds(35));
+        }
+
         ULLC_VK_CHECK(vkResetCommandBuffer(cmds[2], 0));
         {
             VkCommandBuffer c = cmds[2];
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
             ULLC_VK_CHECK(vkBeginCommandBuffer(c, &bi));
-            vkCmdResetQueryPool(c, qpool, 0, 6);
+            vkCmdResetQueryPool(c, qpool, 0, 7);
             VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
 
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 0);
-            // Stage 0a: 1/4-Scale (480x272) Box-Pyramid Downsample (510 WGs) + +-64 px Hierarchical Coarse ME (1020 WGs)
+            // Stage 0a: 1/4-Scale (480x272) Box-Pyramid Downsample (510 WGs) + Regularized +-64 px Coarse ME (1020 WGs)
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_pyr4);
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[4], 0, nullptr);
             vkCmdDispatch(c, 510u, 1, 1);
@@ -740,14 +965,20 @@ int main(int argc, char** argv) {
             vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
 
-            // Stage 0b: Center-Shifted 44x24 Shared-Tile Fine 1/4-pel ME + 5-Tap 14b Wiener OBMC (4080 WGs)
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_me);
+            // Stage 0b-Pass1: Decoupled Fine 1/4-pel ME + Global (0,0) Anchor Check (4080 WGs)
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[2], 0, nullptr);
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_me);
             vkCmdDispatch(c, kTotalSb, 1, 1);
             vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 2);
 
-            // Stage 1: Decoupled E-DCT (4080 WGs) + 1/4 Row-Stratified Latin Probe (1020 WGs)
+            // Stage 0b-Pass2: Bit-Exact Normative 5-Tap 14b Wiener OBMC with Global Boundary Fallback (4080 WGs)
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_obmc);
+            vkCmdDispatch(c, kTotalSb, 1, 1);
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 3);
+
+            // Stage 1: Decoupled E-DCT (4080 WGs) + 1/4 Row-Stratified Dual Latin Probe (1020 WGs)
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[0], 0, nullptr);
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
             vkCmdDispatch(c, kTotalSb, 1, 1);
@@ -755,42 +986,44 @@ int main(int argc, char** argv) {
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
             vkCmdDispatch(c, kTotalSb >> 2u, 1, 1);
             vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 3);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 4);
 
-            // Stage 2: Batch 0 Quantize+RDO (`540` WGs of B=8 -> HOST_VISIBLE RAM before Timeline Semaphore #1!)
+            // Stage 2: Batch 0 Quantize+RDO (`540` WGs of B=8)
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[3], 0, nullptr);
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_qbatch);
             vkCmdDispatch(c, 540u, 1, 1);
             vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 4);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 5);
 
-            // Stage 3: Optimistic Tail Slot Reconstruction (`batches 1..7` Quantize + Full-Frame 4080-WG Dequant + IDCT + Pred + Deblock8x8!)
+            // Stage 3: Optimistic Tail Slot Reconstruction (4080 WGs)
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon);
             vkCmdDispatch(c, kTotalSb, 1, 1);
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 5);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 6);
 
             ULLC_VK_CHECK(vkEndCommandBuffer(c));
         }
 
-        std::vector<double> py_v, me_v, ep_v, q0_v, rc_v, clk_v;
+        std::vector<double> py_v, mf_v, ob_v, ep_v, q0_v, rc_v, clk_v;
         VkSubmitInfo si_fp{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
         for (int it = 0; it < 60; ++it) {
             ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
             ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_fp, fence));
             ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
             if (it >= 10) {
-                uint64_t ts[6]{};
-                if (vkGetQueryPoolResults(dev, qpool, 0, 6, sizeof(ts), ts, sizeof(uint64_t),
+                uint64_t ts[7]{};
+                if (vkGetQueryPoolResults(dev, qpool, 0, 7, sizeof(ts), ts, sizeof(uint64_t),
                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
-                    ts[5] >= ts[0]) {
+                    ts[6] >= ts[0]) {
                     const double per = static_cast<double>(dp.limits.timestampPeriod) * 1e-3;
                     const double t_py = static_cast<double>(ts[1] - ts[0]) * per;
-                    const double t_me = static_cast<double>(ts[2] - ts[1]) * per;
-                    const double t_ep = static_cast<double>(ts[3] - ts[2]) * per;
-                    const double t_q0 = static_cast<double>(ts[4] - ts[3]) * per;
-                    const double t_rc = static_cast<double>(ts[5] - ts[4]) * per;
+                    const double t_mf = static_cast<double>(ts[2] - ts[1]) * per;
+                    const double t_ob = static_cast<double>(ts[3] - ts[2]) * per;
+                    const double t_ep = static_cast<double>(ts[4] - ts[3]) * per;
+                    const double t_q0 = static_cast<double>(ts[5] - ts[4]) * per;
+                    const double t_rc = static_cast<double>(ts[6] - ts[5]) * per;
                     py_v.push_back(t_py);
-                    me_v.push_back(t_me);
+                    mf_v.push_back(t_mf);
+                    ob_v.push_back(t_ob);
                     ep_v.push_back(t_ep);
                     q0_v.push_back(t_q0);
                     rc_v.push_back(t_rc);
@@ -800,14 +1033,16 @@ int main(int argc, char** argv) {
         }
         const double c_mhz = percentile_us(clk_v, 50.0);
         const double u_py  = percentile_us(py_v,  50.0);
-        const double u_me  = percentile_us(me_v,  50.0);
+        const double u_mf  = percentile_us(mf_v,  50.0);
+        const double u_ob  = percentile_us(ob_v,  50.0);
         const double u_ep  = percentile_us(ep_v,  50.0);
         const double u_q0  = percentile_us(q0_v,  50.0);
         const double u_rc  = percentile_us(rc_v,  50.0);
-        std::printf("[Full GPU Pipe] (clk=%.0f MHz) Pyr4(±64px)=%.1f us (%.3f Mc) | ShiftedME+OBMC=%.1f us (%.3f Mc) | EDCT+Prb=%.1f us (%.3f Mc) | t_q[0]=%.1f us (%.3f Mc) | TailRecon=%.1f us (%.3f Mc)\n",
+        std::printf("[Full GPU Pipe] (clk=%.0f MHz) Pyr4=%.1f us (%.3f Mc) | FineME=%.1f us (%.3f Mc) | ExactOBMC=%.1f us (%.3f Mc) | EDCT+Prb=%.1f us (%.3f Mc) | t_q[0]=%.1f us (%.3f Mc) | TailRecon=%.1f us (%.3f Mc)\n",
                     c_mhz,
                     u_py, u_py * c_mhz * 1e-6,
-                    u_me, u_me * c_mhz * 1e-6,
+                    u_mf, u_mf * c_mhz * 1e-6,
+                    u_ob, u_ob * c_mhz * 1e-6,
                     u_ep, u_ep * c_mhz * 1e-6,
                     u_q0, u_q0 * c_mhz * 1e-6,
                     u_rc, u_rc * c_mhz * 1e-6);
@@ -820,8 +1055,9 @@ int main(int argc, char** argv) {
             VkBufferCopy cp{0, 0, coeff_bytes};
             vkCmdCopyBuffer(cmds[2], stg_in.buf, dev_in.buf, 1, &cp);
             ULLC_VK_CHECK(vkEndCommandBuffer(cmds[2]));
+            VkSubmitInfo si_restore{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmds[2], 0, nullptr};
             ULLC_VK_CHECK(vkResetFences(dev, 1, &fence));
-            ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_fp, fence));
+            ULLC_VK_CHECK(vkQueueSubmit(queue, 1, &si_restore, fence));
             ULLC_VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         }
     }
@@ -970,6 +1206,7 @@ int main(int argc, char** argv) {
     vkDestroyDescriptorPool(dev, dpool, nullptr);
     vkDestroyPipeline(dev, pipe_recon, nullptr);
     vkDestroyPipeline(dev, pipe_qbatch, nullptr);
+    vkDestroyPipeline(dev, pipe_obmc, nullptr);
     vkDestroyPipeline(dev, pipe_me, nullptr);
     vkDestroyPipeline(dev, pipe_pyr4, nullptr);
     vkDestroyPipeline(dev, pipe_probe, nullptr);
@@ -977,6 +1214,7 @@ int main(int argc, char** argv) {
     vkDestroyPipeline(dev, pipeline, nullptr);
     vkDestroyShaderModule(dev, mod_recon, nullptr);
     vkDestroyShaderModule(dev, mod_qbatch, nullptr);
+    vkDestroyShaderModule(dev, mod_obmc, nullptr);
     vkDestroyShaderModule(dev, mod_me, nullptr);
     vkDestroyShaderModule(dev, mod_pyr4, nullptr);
     vkDestroyShaderModule(dev, mod_probe, nullptr);
@@ -984,6 +1222,7 @@ int main(int argc, char** argv) {
     vkDestroyShaderModule(dev, shader_mod, nullptr);
     vkDestroyPipelineLayout(dev, pipe_layout, nullptr);
     vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+    destroy_buffer(dev, stg_mv);
     destroy_buffer(dev, dev_mv_scratch);
     destroy_buffer(dev, dev_pyr_scratch);
     destroy_buffer(dev, dev_frame_bank);

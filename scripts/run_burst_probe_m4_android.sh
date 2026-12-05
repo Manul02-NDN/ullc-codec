@@ -8,15 +8,17 @@ set -euo pipefail
 MBPS="35"
 FRAMES="180"
 PORT="51220"
+TOPOLOGY="studio_eth"
 HOST_IP=""
 ADB_BIN="${ADB:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mbps)   MBPS="$2"; shift 2 ;;
-    --frames) FRAMES="$2"; shift 2 ;;
-    --port)   PORT="$2"; shift 2 ;;
-    --dst)    HOST_IP="$2"; shift 2 ;;
+    --mbps)     MBPS="$2"; shift 2 ;;
+    --frames)   FRAMES="$2"; shift 2 ;;
+    --port)     PORT="$2"; shift 2 ;;
+    --topology) TOPOLOGY="$2"; shift 2 ;;
+    --dst)      HOST_IP="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -67,5 +69,5 @@ fi
 RX_PID=$!
 sleep 0.3
 
-"$ADB_BIN" shell "/data/local/tmp/ullc_burst_probe_tx --dst '$HOST_IP' --port '$PORT' --mbps '$MBPS' --frames '$FRAMES'"
+"$ADB_BIN" shell "/data/local/tmp/ullc_burst_probe_tx --dst '$HOST_IP' --topology '$TOPOLOGY' --port '$PORT' --mbps '$MBPS' --frames '$FRAMES'"
 wait "$RX_PID"

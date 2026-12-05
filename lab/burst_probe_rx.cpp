@@ -46,11 +46,12 @@ struct FrameWindow {
 };
 
 struct PhaseStats {
-    size_t   rx_pkts_sub[4]{};   // 0=U0, 1=U1, 2=U2, 3=Repair
-    size_t   dscp_preserved[4]{};
-    size_t   dscp_bleached0[4]{};
-    uint8_t  last_rx_dscp[4]{};
-    uint8_t  last_tx_dscp[4]{};
+    size_t   rx_pkts_sub[5]{};   // 0=U0, 1=U1, 2=U2, 3=ProFEC(CS4), 4=NackCtrl(CS6)
+    size_t   dscp_preserved[5]{};
+    size_t   dscp_bleached0[5]{};
+    uint8_t  last_rx_dscp[5]{};
+    uint8_t  last_tx_dscp[5]{};
+    uint8_t  topo_code = 0u;
 
     uint64_t prev_rx_ns          = 0ull;
     uint32_t cur_ampdu_train     = 0u;
@@ -205,11 +206,13 @@ int main(int argc, char** argv) {
 
         const uint32_t frame_id = read_u32_le(buf +  8u);
         const uint16_t tot_f    = read_u16_le(buf + 14u);
-        const uint8_t  sub      = std::min<uint8_t>(3u, buf[16]);
+        const uint8_t  sub      = std::min<uint8_t>(4u, buf[16]);
         const uint8_t  tx_dscp  = buf[17];
+        const uint8_t  topo     = buf[18];
         const uint32_t seq      = read_u32_le(buf + 28u);
 
         PhaseStats& ps = stats[phase_id];
+        ps.topo_code = topo;
         ++ps.rx_pkts_sub[sub];
         ps.last_tx_dscp[sub] = tx_dscp;
         ps.last_rx_dscp[sub] = rx_dscp;
@@ -280,18 +283,30 @@ int main(int argc, char** argv) {
     static const char* kPhaseNames[kMaxPhases] = {
         "P0_FlatCS4_Paced",
         "P1_VoU0_CS6_CS4_CS0",
-        "P2_SafeAmpdu_Def",
-        "P3_Unpaced_BurstDump",
-        "P4_PreviewOffAir_Tally"
+        "P2_SafeAmpdu_ProFEC",
+        "P3_SingleSendto_Loop",
+        "P4_PreviewOffAir_4Sock"
+    };
+    static const char* kTopoDesc[4] = {
+        "LOOPBACK_KERNEL_ONLY (127.0.0.1 / lo — socket/syscall test ONLY; NOT over-the-air WMM/NAT!)",
+        "TOPOLOGY_A_STUDIO_ETH (Phone Wi-Fi -> Router -> PC Ethernet: 1.0x R airtime, canonical Gate M4)",
+        "TOPOLOGY_B_WIFI_RELAY (Phone Wi-Fi -> Router -> Laptop Wi-Fi: >=2.0x R airtime + AP AC_VI preemption)",
+        "LIVE_LAN_UNSPECIFIED  (Specify --topology studio_eth or wifi_relay for Gate M4 certification)"
     };
 
-    std::printf("\n==================== GATE M4 ULLC BURST PROBE RADIO REPORT ====================\n");
+    uint8_t seen_topo = 0u;
+    for (const auto& ps : stats) {
+        if (ps.rx_pkts_sub[0] > 0u) { seen_topo = std::min<uint8_t>(3u, ps.topo_code); break; }
+    }
+    std::printf("\n==================== GATE M4 ULLC BURST PROBE REPORT ====================\n");
+    std::printf("[Transport ] %s\n", kTopoDesc[seen_topo]);
     for (uint32_t pid = 0u; pid < kMaxPhases; ++pid) {
         PhaseStats& ps = stats[pid];
         if (ps.cur_ampdu_train > 0u) ps.ampdu_trains.push_back(ps.cur_ampdu_train);
         if (ps.cur_u0_train > 0u)    ps.u0_ampdu_trains.push_back(ps.cur_u0_train);
 
-        const size_t rx_tot = ps.rx_pkts_sub[0] + ps.rx_pkts_sub[1] + ps.rx_pkts_sub[2] + ps.rx_pkts_sub[3];
+        const size_t rx_tot = ps.rx_pkts_sub[0] + ps.rx_pkts_sub[1] + ps.rx_pkts_sub[2]
+                            + ps.rx_pkts_sub[3] + ps.rx_pkts_sub[4];
         if (rx_tot == 0u) continue;
 
         const size_t exp_tot = ps.has_seq ? static_cast<size_t>(ps.max_seq - ps.min_seq + 1u) : rx_tot;
@@ -318,8 +333,8 @@ int main(int argc, char** argv) {
                     mean_u32(ps.ampdu_trains), pct_u32(ps.ampdu_trains, 90.0),
                     mean_u32(ps.u0_ampdu_trains), pct_u32(ps.u0_ampdu_trains, 90.0));
         std::printf("  [DSCP Check ] ");
-        static const char* kSubLbl[4] = {"U0", "U1", "U2", "Rep"};
-        for (int s = 0; s < 4; ++s) {
+        static const char* kSubLbl[5] = {"U0", "U1", "U2", "ProFEC", "NackCtl"};
+        for (int s = 0; s < 5; ++s) {
             if (ps.rx_pkts_sub[s] == 0u) continue;
             const double keep = 100.0 * double(ps.dscp_preserved[s]) / double(ps.rx_pkts_sub[s]);
             std::printf("%s(tx=%u->rx=%u, keep=%.0f%%, n=%zu) ",

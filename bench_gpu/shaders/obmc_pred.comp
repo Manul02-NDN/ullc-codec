@@ -1,0 +1,320 @@
+#version 450
+
+// ULLC Gate M2/M4 Stage 0b-Pass2 — Bit-Exact Normative 5-Tap 14-bit Wiener OBMC (`T17`: GPU == CPU 0 LSB!)
+// Zero `OpVariable(Function)` stack arrays -> 100% Valhall warp occupancy!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer FrameBank {
+    uint yuv_words[];
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer ResidualOut {
+    int out_res_packed[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer MvScratch {
+    int mv_out_packed[];
+};
+
+layout(set = 0, binding = 3, std140) uniform ProbeParams {
+    uvec4 u_dims;
+    uvec4 u_inv_delta_y_q16[6];
+    uvec4 u_delta_y_q4[6];
+    uvec4 u_inv_delta_uv_q16[6];
+    uvec4 u_delta_uv_q4[6];
+    uvec4 u_xi_theta_q16;
+    vec4  u_lambda_fdct_y[2];
+    vec4  u_lambda_fdct_uv[2];
+    uvec4 u_rans_lut[16];
+    uvec4 u_pos_of_rank[4];
+};
+
+const uint kWidth      = 1920u;
+const uint kHeight     = 1088u;
+const uint kUPlaneOff  = 2088960u;
+const uint kVPlaneOff  = 2611200u;
+const uint kRefWordOff = 783360u;
+
+shared uint  s_ref_y[24 * 11];
+shared uint  s_cur_y[16 * 9];
+shared uint  s_ref_uv[2 * 14 * 6];
+shared int   s_taps[16][4];
+shared ivec2 s_mv5_q4[2][5]; // [sub=0..1][0=c, 1=l, 2=r, 3=t, 4=b]
+shared uint  s_all_zero[2];
+
+// Exact normative `kCatmull4TapQ6[16][4]` packed 4 signed int8 taps per uint32 word (0 Function arrays!)
+uint packed_catmull_row(uint ph) {
+    if (ph < 8u) {
+        if (ph < 4u) {
+            return (ph == 0u) ? 0x00004000u : ((ph == 1u) ? 0xFF053FFDu : ((ph == 2u) ? 0xFE083EFCu : 0xFE0C3BFBu));
+        }
+        return (ph == 4u) ? 0xFE0F38FBu : ((ph == 5u) ? 0xFD1434FBu : ((ph == 6u) ? 0xFD192FFBu : 0xFC1F2AFBu));
+    }
+    if (ph < 12u) {
+        return (ph == 8u) ? 0xFC2424FCu : ((ph == 9u) ? 0xFB2A1FFCu : ((ph == 10u) ? 0xFB2F19FDu : 0xFB3414FDu));
+    }
+    return (ph == 12u) ? 0xFB380FFEu : ((ph == 13u) ? 0xFB3B0CFEu : ((ph == 14u) ? 0xFC3E08FEu : 0xFD3F05FFu));
+}
+
+uint load_global_u8_4(uint base_word, int x4, int y, int w, int h) {
+    int cy = clamp(y, 0, h - 1);
+    int cx = clamp(x4, 0, w - 4);
+    uint byte_idx = uint(cy * w + cx);
+    return yuv_words[base_word + (byte_idx >> 2u)];
+}
+
+int global_ref_y_px(int x, int y) {
+    int cx = clamp(x, 0, int(kWidth) - 1);
+    int cy = clamp(y, 0, int(kHeight) - 1);
+    uint bidx = uint(cy * int(kWidth) + cx);
+    uint w = yuv_words[kRefWordOff + (bidx >> 2u)];
+    return int((w >> ((bidx & 3u) * 8u)) & 0xFFu);
+}
+
+int tile_ref_y_px(int lx, int ly) {
+    uint cx = uint(clamp(lx, 0, 43));
+    uint cy = uint(clamp(ly, 0, 23));
+    uint w  = s_ref_y[cy * 11u + (cx >> 2u)];
+    return int((w >> ((cx & 3u) * 8u)) & 0xFFu);
+}
+
+int cur_y_px(int lx, int ly) {
+    uint cx = uint(clamp(lx, 0, 31));
+    uint cy = uint(clamp(ly, 0, 15));
+    uint w  = s_cur_y[cy * 9u + (cx >> 2u)];
+    return int((w >> ((cx & 3u) * 8u)) & 0xFFu);
+}
+
+int ref_uv_px(uint plane, int lx_apron, int ly_apron) {
+    uint cx = uint(clamp(lx_apron, 0, 23));
+    uint cy = uint(clamp(ly_apron, 0, 13));
+    uint w  = s_ref_uv[(plane * 14u + cy) * 6u + (cx >> 2u)];
+    return int((w >> ((cx & 3u) * 8u)) & 0xFFu);
+}
+
+int global_ref_uv_px(uint plane, int x, int y) {
+    int cx = clamp(x, 0, 959);
+    int cy = clamp(y, 0, 543);
+    uint p_off = kRefWordOff + (((plane == 0u) ? kUPlaneOff : kVPlaneOff) >> 2u);
+    uint bidx  = uint(cy * 960 + cx);
+    uint w     = yuv_words[p_off + (bidx >> 2u)];
+    return int((w >> ((bidx & 3u) * 8u)) & 0xFFu);
+}
+
+int sample_luma_normative_q4_s6(int x_q4, int y_q4, int tile_x0, int tile_y0, bool tile_interior_ok) {
+    x_q4 = clamp(x_q4, 0, (int(kWidth) - 1) << 4);
+    y_q4 = clamp(y_q4, 0, (int(kHeight) - 1) << 4);
+    int ix = x_q4 >> 4, iy = y_q4 >> 4;
+    int fx = x_q4 & 15, fy = y_q4 & 15;
+
+    bool fast = tile_interior_ok
+             && (ix - 1 >= tile_x0) && (ix + 2 <= tile_x0 + 43)
+             && (iy - 1 >= tile_y0) && (iy + 2 <= tile_y0 + 23);
+
+    if (fx == 0 && fy == 0) {
+        return (fast ? tile_ref_y_px(ix - tile_x0, iy - tile_y0) : global_ref_y_px(ix, iy)) << 6;
+    }
+
+    int wx0 = s_taps[fx][0], wx1 = s_taps[fx][1], wx2 = s_taps[fx][2], wx3 = s_taps[fx][3];
+    if (fy == 0) {
+        if (fast) {
+            int tx = ix - tile_x0, ty = iy - tile_y0;
+            return wx0 * tile_ref_y_px(tx - 1, ty) + wx1 * tile_ref_y_px(tx, ty)
+                 + wx2 * tile_ref_y_px(tx + 1, ty) + wx3 * tile_ref_y_px(tx + 2, ty);
+        }
+        return wx0 * global_ref_y_px(ix - 1, iy) + wx1 * global_ref_y_px(ix, iy)
+             + wx2 * global_ref_y_px(ix + 1, iy) + wx3 * global_ref_y_px(ix + 2, iy);
+    }
+
+    int acc_y = 32;
+    for (int r = 0; r < 4; ++r) {
+        int rv;
+        if (fast) {
+            int tx = ix - tile_x0, ry = iy - tile_y0 - 1 + r;
+            rv = (fx == 0)
+               ? (tile_ref_y_px(tx, ry) << 6)
+               : (wx0 * tile_ref_y_px(tx - 1, ry) + wx1 * tile_ref_y_px(tx, ry)
+                + wx2 * tile_ref_y_px(tx + 1, ry) + wx3 * tile_ref_y_px(tx + 2, ry));
+        } else {
+            int ry = iy - 1 + r;
+            rv = (fx == 0)
+               ? (global_ref_y_px(ix, ry) << 6)
+               : (wx0 * global_ref_y_px(ix - 1, ry) + wx1 * global_ref_y_px(ix, ry)
+                + wx2 * global_ref_y_px(ix + 1, ry) + wx3 * global_ref_y_px(ix + 2, ry));
+        }
+        acc_y += s_taps[fy][r] * rv;
+    }
+    return acc_y >> 6;
+}
+
+int sample_uv_4tap_q4_s6(uint plane, int gx_q4, int gy_q4, int uv_tx0, int uv_ty0, bool uv_tile_ok) {
+    gx_q4 = clamp(gx_q4, 0, 959 << 4);
+    gy_q4 = clamp(gy_q4, 0, 543 << 4);
+    int ix = gx_q4 >> 4, iy = gy_q4 >> 4, fx = gx_q4 & 15, fy = gy_q4 & 15;
+    bool fast = uv_tile_ok
+             && (ix - 1 >= uv_tx0) && (ix + 2 <= uv_tx0 + 23)
+             && (iy - 1 >= uv_ty0) && (iy + 2 <= uv_ty0 + 13);
+    if (fx == 0 && fy == 0) {
+        return (fast ? ref_uv_px(plane, ix - uv_tx0, iy - uv_ty0) : global_ref_uv_px(plane, ix, iy)) << 6;
+    }
+    int wx0 = s_taps[fx][0], wx1 = s_taps[fx][1], wx2 = s_taps[fx][2], wx3 = s_taps[fx][3];
+    int acc_y = 32;
+    for (int r = 0; r < 4; ++r) {
+        int rv;
+        if (fast) {
+            int tx = ix - uv_tx0, ty = iy - uv_ty0 - 1 + r;
+            rv = wx0 * ref_uv_px(plane, tx - 1, ty) + wx1 * ref_uv_px(plane, tx, ty)
+               + wx2 * ref_uv_px(plane, tx + 1, ty) + wx3 * ref_uv_px(plane, tx + 2, ty);
+        } else {
+            int ry = iy - 1 + r;
+            rv = wx0 * global_ref_uv_px(plane, ix - 1, ry) + wx1 * global_ref_uv_px(plane, ix, ry)
+               + wx2 * global_ref_uv_px(plane, ix + 1, ry) + wx3 * global_ref_uv_px(plane, ix + 2, ry);
+        }
+        acc_y += s_taps[fy][r] * rv;
+    }
+    return clamp(acc_y >> 6, 0, 16320);
+}
+
+ivec2 load_mv16_q4(int bx16, int by16) {
+    int cbx = clamp(bx16, 0, 119);
+    int cby = clamp(by16, 0, 67);
+    int pk  = mv_out_packed[4080 + cby * 120 + cbx];
+    return ivec2(((pk << 16) >> 16) << 2, (pk >> 16) << 2);
+}
+
+uint pack_i16_pair(int lo, int hi) { return (uint(lo) & 0xFFFFu) | (uint(hi) << 16u); }
+
+void main() {
+    uint sb_idx = gl_WorkGroupID.x;
+    if (sb_idx >= u_dims.x * u_dims.y) return;
+
+    uint tid   = gl_LocalInvocationID.x;
+    int  sbx   = int(sb_idx % u_dims.x);
+    int  sby   = int(sb_idx / u_dims.x);
+    int  x0_sb = sbx * 32;
+    int  y0_sb = sby * 16;
+
+    int cmv = mv_out_packed[sb_idx];
+    int cvx = (cmv << 16) >> 16;
+    int cvy = cmv >> 16;
+
+    int  tile_x0 = x0_sb + cvx - 4;
+    int  tile_y0 = y0_sb + cvy - 4;
+    bool tile_ok = (tile_x0 >= 0) && (tile_x0 + 44 <= int(kWidth))
+                && (tile_y0 >= 0) && (tile_y0 + 24 <= int(kHeight));
+
+    int  uv_tx0 = sbx * 16 + (cvx >> 1) - 2;
+    int  uv_ty0 = sby * 8  + (cvy >> 1) - 3;
+    bool uv_ok  = (uv_tx0 >= 0) && (uv_tx0 + 24 <= 960)
+               && (uv_ty0 >= 0) && (uv_ty0 + 14 <= 544);
+
+    {
+        uint ph  = tid >> 2u;
+        uint tap = tid & 3u;
+        uint pw  = packed_catmull_row(ph);
+        int  sv  = (int(pw >> (tap * 8u)) << 24) >> 24;
+        s_taps[ph][tap] = sv;
+    }
+    if (tid < 2u) {
+        int bx16 = sbx * 2 + int(tid);
+        ivec2 mc = load_mv16_q4(bx16,     sby);
+        ivec2 ml = load_mv16_q4(bx16 - 1, sby);
+        ivec2 mr = load_mv16_q4(bx16 + 1, sby);
+        ivec2 mt = load_mv16_q4(bx16,     sby - 1);
+        ivec2 mb = load_mv16_q4(bx16,     sby + 1);
+        s_mv5_q4[tid][0] = mc;
+        s_mv5_q4[tid][1] = ml;
+        s_mv5_q4[tid][2] = mr;
+        s_mv5_q4[tid][3] = mt;
+        s_mv5_q4[tid][4] = mb;
+        s_all_zero[tid]  = ((mc == ivec2(0)) && (ml == ivec2(0)) && (mr == ivec2(0))
+                         && (mt == ivec2(0)) && (mb == ivec2(0))) ? 1u : 0u;
+    }
+    for (uint idx = tid; idx < 264u; idx += 64u) {
+        int ry = int(idx / 11u), rx4 = int(idx % 11u) * 4;
+        s_ref_y[idx] = load_global_u8_4(kRefWordOff, tile_x0 + rx4, tile_y0 + ry, int(kWidth), int(kHeight));
+    }
+    for (uint idx = tid; idx < 128u; idx += 64u) {
+        int ry = int(idx >> 3u), rx4 = int(idx & 7u) * 4;
+        s_cur_y[uint(ry) * 9u + (idx & 7u)] = load_global_u8_4(0u, x0_sb + rx4, y0_sb + ry, int(kWidth), int(kHeight));
+    }
+    for (uint idx = tid; idx < 168u; idx += 64u) {
+        uint pl = idx / 84u, rem = idx % 84u;
+        int  ry = int(rem / 6u), rx4 = int(rem % 6u) * 4;
+        uint p_off = kRefWordOff + (((pl == 0u) ? kUPlaneOff : kVPlaneOff) >> 2u);
+        s_ref_uv[idx] = load_global_u8_4(p_off, uv_tx0 + rx4, uv_ty0 + ry, 960, 544);
+    }
+    barrier();
+
+    uint base_out = sb_idx * 384u;
+    for (uint it = 0u; it < 4u; ++it) {
+        uint pair_id = it * 64u + tid;
+        uint blk     = pair_id >> 5u;
+        uint in_blk  = pair_id & 31u;
+        int  bx      = int(blk & 3u) * 8 + int((in_blk & 3u) * 2u);
+        int  by      = int(blk >> 2u) * 8 + int(in_blk >> 2u);
+        uint sub     = (bx >= 16) ? 1u : 0u;
+
+        int r0 = 0, r1 = 0;
+        for (int p = 0; p < 2; ++p) {
+            int x  = x0_sb + bx + p;
+            int y  = y0_sb + by;
+            int lx = (bx + p) & 15;
+            int ly = by;
+
+            int pred = 0;
+            if (s_all_zero[sub] != 0u) {
+                bool zero_in_tile = tile_ok && (x >= tile_x0) && (x <= tile_x0 + 43)
+                                 && (y >= tile_y0) && (y <= tile_y0 + 23);
+                pred = zero_in_tile ? tile_ref_y_px(x - tile_x0, y - tile_y0) : global_ref_y_px(x, y);
+            } else {
+                int wl = (lx == 0) ? 72 : ((lx == 1) ? 46 : ((lx == 2) ? 23 : ((lx == 3) ? 8 : 0)));
+                int wr = (lx == 15)? 72 : ((lx == 14)? 46 : ((lx == 13)? 23 : ((lx == 12)? 8 : 0)));
+                int wt = (ly == 0) ? 72 : ((ly == 1) ? 46 : ((ly == 2) ? 23 : ((ly == 3) ? 8 : 0)));
+                int wb = (ly == 15)? 72 : ((ly == 14)? 46 : ((ly == 13)? 23 : ((ly == 12)? 8 : 0)));
+                int wc = 256 - (wl + wr + wt + wb);
+
+                int gx_q4 = x << 4;
+                int gy_q4 = y << 4;
+                int acc   = 0;
+                for (int tap_i = 0; tap_i < 5; ++tap_i) {
+                    int w = (tap_i == 0) ? wc : ((tap_i == 1) ? wl : ((tap_i == 2) ? wr : ((tap_i == 3) ? wt : wb)));
+                    if (w != 0) {
+                        ivec2 mv = s_mv5_q4[sub][tap_i];
+                        acc += w * sample_luma_normative_q4_s6(gx_q4 + mv.x, gy_q4 + mv.y, tile_x0, tile_y0, tile_ok);
+                    }
+                }
+                pred = clamp((acc + 8192) >> 14, 0, 255);
+            }
+            int cur = cur_y_px(bx + p, by);
+            if (p == 0) r0 = cur - pred;
+            else        r1 = cur - pred;
+        }
+        out_res_packed[base_out + pair_id] = int(pack_i16_pair(r0, r1));
+    }
+
+    for (uint it = 0u; it < 2u; ++it) {
+        uint pair_id = it * 64u + tid;
+        uint cblk    = pair_id >> 5u;
+        uint in_blk  = pair_id & 31u;
+        uint pl      = (cblk >= 2u) ? 1u : 0u;
+        uint plane_w = ((pl == 1u) ? kVPlaneOff : kUPlaneOff) >> 2u;
+        uint sub     = cblk & 1u;
+        int  lx      = int(sub) * 8 + int((in_blk & 3u) * 2u);
+        int  ly      = int(in_blk >> 2u);
+
+        int dx_q4 = s_mv5_q4[sub][0].x >> 1;
+        int dy_q4 = s_mv5_q4[sub][0].y >> 1;
+        int gx0   = sbx * 16 + lx;
+        int gy0   = sby * 8  + ly;
+        int p0 = (sample_uv_4tap_q4_s6(pl, (gx0 << 4) + dx_q4,       (gy0 << 4) + dy_q4, uv_tx0, uv_ty0, uv_ok) + 32) >> 6;
+        int p1 = (sample_uv_4tap_q4_s6(pl, ((gx0 + 1) << 4) + dx_q4, (gy0 << 4) + dy_q4, uv_tx0, uv_ty0, uv_ok) + 32) >> 6;
+
+        uint c_byte = uint(gy0 * 960 + gx0);
+        uint cw     = yuv_words[plane_w + (c_byte >> 2u)];
+        uint sh     = (c_byte & 2u) * 8u;
+        int  u0     = int((cw >> sh) & 0xFFu);
+        int  u1     = int((cw >> (sh + 8u)) & 0xFFu);
+        out_res_packed[base_out + 256u + pair_id] = int(pack_i16_pair(u0 - p0, u1 - p1));
+    }
+}

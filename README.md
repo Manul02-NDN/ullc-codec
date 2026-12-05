@@ -15,14 +15,14 @@ ullc-codec/
 ├── spec/
 │   └── ULLC_codec_architecture.md       # Normative architecture & Gate M1/M2/M3/M4 specification (v12.2)
 ├── bench_gpu/
-│   ├── shaders/                         # Pyr4(±64px)+ShiftedME+OBMC, E-DCT, 15x68 probe, t_q[0] & slot recon+deblock
+│   ├── shaders/                         # Pyr4(±64px), FineME, bit-exact ExactOBMC(T17), E-DCT, dual probe, t_q[0] & recon
 │   └── host/                            # Metal/Vulkan Gate M2 & NEON Gate M3 (SoA U0/U1/U2 B=8 rANS4 + ALF) benchmarks
-├── lab/                                 # Gate M1 raw capture/replay + Gate M4 Burst Probe (burst_probe_tx / rx)
+├── lab/                                 # Gate M1 raw capture/replay + Gate M4 4-socket Burst Probe (Topology A / B)
 └── libullc/
     ├── include/ullc/                    # Public C++20 headers (types, rans4, tx_pacer, delta_solver, ois_observer, isp_ignition)
     ├── src/normative/                   # Int-only (-fno-fast-math -ffp-contract=off): edct8x8, dequant, slot_bank, interp_obmc, deblock8x8, rans4
-    ├── src/encoder/                     # CPU <5 us log-log Δ* solver, 4-DOF Virtual OIS Observer & H5 whip gate
-    └── tests/                           # Deterministic normative T01..T16 (OIS, T08/T09, ref_excludes_l2, Tally-DSCP, TX pacer)
+    ├── src/encoder/                     # Dual-probe anti-inflation Δ* solver + 30f hysteresis, 4-DOF OIS & H5 whip gate
+    └── tests/                           # Deterministic normative T01..T19 (T08/T09, T14..T19 OBMC shear, dual Δ*, ProFEC CS4)
 ```
 
 ## Quick Build & Verification
