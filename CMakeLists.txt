@@ -275,3 +275,19 @@ if(WIN32 AND ULLC_BUILD_D3D11_RECEIVER)
     add_test(NAME ullc_test_d3d11_m5 COMMAND ullc_test_d3d11_m5)
   endif()
 endif()
+
+# ==============================================================================
+# 8. Gate M5.4 Android Live Camera2 + Vulkan + 3T rANS4 + EW-RLC Transmitter
+# ==============================================================================
+if(ANDROID)
+  add_library(ullc_android_tx STATIC
+    libullc/src/transmitter/android_live_tx.cpp
+  )
+  add_library(ULLC::android_tx ALIAS ullc_android_tx)
+  set_target_properties(ullc_android_tx PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(ullc_android_tx PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libullc/include>
+  )
+  target_compile_options(ullc_android_tx PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(ullc_android_tx PUBLIC ullc vulkan android log)
+endif()
