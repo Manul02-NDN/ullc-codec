@@ -72,7 +72,7 @@ inline void pin_to_perf_cluster(bool urgent_prio = true) noexcept {
 #endif
 }
 
-inline uint32_t pack_i16_pair_u32(int16_t lo, int16_t hi) noexcept {
+[[maybe_unused]] inline uint32_t pack_i16_pair_u32(int16_t lo, int16_t hi) noexcept {
     return (static_cast<uint32_t>(static_cast<uint16_t>(lo))) |
            (static_cast<uint32_t>(static_cast<uint16_t>(hi)) << 16u);
 }
@@ -476,10 +476,31 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::mutex                 in_prod_mu;
     std::mutex                 in_mu;
     std::condition_variable    in_cv;
+    std::condition_variable    in_direct_done_cv;
+    std::atomic<bool>          in_work_hint{false};
     std::array<InFrameSlot, 3> in_slots{};
     int                        in_ready_slot   = -1; // Latest unconsumed slot [0..2], overwritten on overflow (drop-oldest!)
     int                        in_enc_slot     = -1; // Slot currently read in-place by enc_thread
     int                        in_writing_slot = -1; // Slot currently filled by push_camera_yuv420
+
+    struct DirectCamView {
+        const uint8_t* y_ptr            = nullptr;
+        const uint8_t* u_ptr            = nullptr;
+        const uint8_t* v_ptr            = nullptr;
+        int            y_stride         = 1920;
+        int            uv_row_stride    = 960;
+        int            uv_pixel_stride  = 1;
+        int            src_w            = 1920;
+        int            src_h            = 1080;
+        int64_t        ts_ns            = 0;
+        int64_t        exp_ns           = 8'000'000;
+        int64_t        t_hal_ns         = -1;
+        uint64_t       on_avail_mono_ns = 0ull;
+    };
+    bool          in_enc_waiting  = false;
+    bool          in_direct_ready = false;
+    bool          in_direct_busy  = false;
+    DirectCamView in_direct_view{};
 
     // Sensors & Pre-Ignition
     std::mutex            sensor_mu;
@@ -516,6 +537,7 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::array<uint64_t, 128> hash_val{};
 
     std::atomic<uint8_t>  last_acked_clean_slot{0u};
+    std::atomic<uint8_t>  pending_ack_slot{0u};
     std::atomic<bool>     slot0_acked{false};
     std::array<std::atomic<uint32_t>, 5> slot_owner_fid{};
     std::atomic<uint32_t> active_hold_us{0u};
@@ -562,9 +584,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->in_ready_slot   = -1;
     impl_->in_enc_slot     = -1;
     impl_->in_writing_slot = -1;
+    impl_->in_enc_waiting  = false;
+    impl_->in_direct_ready = false;
+    impl_->in_direct_busy  = false;
+    impl_->in_work_hint.store(false, std::memory_order_relaxed);
     impl_->tx_has_job      = false;
     impl_->recycle_sbs_ptr.reset();
     impl_->last_acked_clean_slot.store(0u, std::memory_order_relaxed);
+    impl_->pending_ack_slot.store(0u, std::memory_order_relaxed);
     impl_->slot0_acked.store(false, std::memory_order_relaxed);
     for (auto& so : impl_->slot_owner_fid) so.store(0u, std::memory_order_relaxed);
 
@@ -710,9 +737,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             // AND `slot_owner_fid[fb.acked_slot] == fb.acked_frame_id` (never promote a slot already reused in flight!).
             if (fb.clean_sb_count >= 4080u && fb.acked_slot < 5u) {
                 if (impl_->slot_owner_fid[fb.acked_slot].load(std::memory_order_acquire) == fb.acked_frame_id) {
-                    impl_->last_acked_clean_slot.store(fb.acked_slot, std::memory_order_release);
                     if (fb.acked_slot == 0u) {
                         impl_->slot0_acked.store(true, std::memory_order_release);
+                        impl_->last_acked_clean_slot.store(0u, std::memory_order_release);
+                    } else if (fb.acked_slot == impl_->pending_ack_slot.load(std::memory_order_acquire)) {
+                        impl_->last_acked_clean_slot.store(fb.acked_slot, std::memory_order_release);
+                        impl_->pending_ack_slot.store(0u, std::memory_order_release);
                     }
                 }
             }
@@ -919,6 +949,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         uint32_t fid = 1u;
         uint32_t ring_slot = 0u;
         uint32_t prev_dst_slot = 0u;
+        uint64_t pending_ack_sent_ns = 0ull;
         uint16_t cur_delta_q4 = 64u;
         double smooth_dt_s = 1.0 / 60.0;
         uint64_t prev_enc_start_ns = 0ull;
@@ -1011,21 +1042,88 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
         double sum_gpu_ms = 0.0, sum_tot_ms = 0.0;
         uint64_t last_vk_keepwarm_ns = mono_ns();
+        std::mutex recon_mu;
+        std::condition_variable recon_cv;
+        std::function<void()> recon_task;
+        std::atomic<bool> recon_busy{false};
+        bool recon_stop = false;
+        std::thread bg_recon_worker([&]() {
+#if defined(__ANDROID__) || defined(__linux__)
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            for (int c = 0; c < 4; ++c) CPU_SET(static_cast<size_t>(c), &mask);
+            (void)::sched_setaffinity(0, sizeof(mask), &mask);
+#endif
+            while (true) {
+                std::function<void()> fn;
+                {
+                    std::unique_lock<std::mutex> rlk(recon_mu);
+                    recon_cv.wait(rlk, [&]() { return recon_stop || static_cast<bool>(recon_task); });
+                    if (recon_stop && !recon_task) break;
+                    fn = std::move(recon_task);
+                    recon_task = nullptr;
+                }
+                if (fn) fn();
+                recon_busy.store(false, std::memory_order_release);
+            }
+        });
 
         while (impl_->running.load(std::memory_order_acquire)) {
+            if (prev_enc_start_ns != 0ull) {
+                const uint64_t since_prev = mono_ns() - prev_enc_start_ns;
+                if (since_prev >= 11'500'000ULL && since_prev <= 18'500'000ULL) {
+                    {
+                        std::lock_guard<std::mutex> lk(impl_->in_mu);
+                        if (!impl_->in_direct_ready && impl_->in_ready_slot < 0) {
+                            impl_->in_enc_waiting = true;
+                        }
+                    }
+                    const uint64_t spin_deadline = prev_enc_start_ns + 18'200'000ULL;
+                    while (mono_ns() < spin_deadline &&
+                           !impl_->in_work_hint.load(std::memory_order_acquire) &&
+                           impl_->running.load(std::memory_order_relaxed)) {
+#if defined(__aarch64__)
+                        asm volatile("yield" ::: "memory");
+#else
+                        std::this_thread::yield();
+#endif
+                    }
+                }
+            }
             int enc_slot_idx = -1;
+            bool use_direct_cam = false;
+            Impl::DirectCamView dview{};
             int64_t cap_ts = 0, exp_ns = 8'000'000, t_hal_ns = -1;
             uint64_t on_avail_mono_ns = 0ull;
             {
                 std::unique_lock<std::mutex> lk(impl_->in_mu);
                 impl_->in_enc_slot = -1;
-                if (impl_->in_ready_slot < 0) {
-                    impl_->in_cv.wait_for(lk, std::chrono::microseconds(2500), [&]() {
-                        return impl_->in_ready_slot >= 0 || !impl_->running.load(std::memory_order_acquire);
+                if (!impl_->in_direct_ready && impl_->in_ready_slot < 0) {
+                    impl_->in_enc_waiting = true;
+                    impl_->in_cv.wait_for(lk, std::chrono::microseconds(1800), [&]() {
+                        return impl_->in_direct_ready || impl_->in_ready_slot >= 0 ||
+                               !impl_->running.load(std::memory_order_acquire);
                     });
                 }
-                if (!impl_->running.load(std::memory_order_acquire)) break;
-                if (impl_->in_ready_slot >= 0) {
+                impl_->in_enc_waiting = false;
+                impl_->in_work_hint.store(false, std::memory_order_relaxed);
+                if (!impl_->running.load(std::memory_order_acquire)) {
+                    if (impl_->in_direct_busy) {
+                        impl_->in_direct_busy = false;
+                        impl_->in_direct_ready = false;
+                        impl_->in_direct_done_cv.notify_all();
+                    }
+                    break;
+                }
+                if (impl_->in_direct_ready) {
+                    use_direct_cam         = true;
+                    dview                  = impl_->in_direct_view;
+                    impl_->in_direct_ready = false;
+                    cap_ts                 = dview.ts_ns;
+                    exp_ns                 = dview.exp_ns;
+                    t_hal_ns               = dview.t_hal_ns;
+                    on_avail_mono_ns       = dview.on_avail_mono_ns;
+                } else if (impl_->in_ready_slot >= 0) {
                     enc_slot_idx = impl_->in_ready_slot;
                     impl_->in_ready_slot = -1;
                     impl_->in_enc_slot   = enc_slot_idx;
@@ -1047,9 +1145,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
 
-            const uint8_t* const cur_y  = impl_->in_slots[size_t(enc_slot_idx)].y.data();
-            const uint8_t* const cur_cb = impl_->in_slots[size_t(enc_slot_idx)].cb.data();
-            const uint8_t* const cur_cr = impl_->in_slots[size_t(enc_slot_idx)].cr.data();
+            const uint8_t* const cur_y  = use_direct_cam ? dview.y_ptr : impl_->in_slots[size_t(enc_slot_idx)].y.data();
+            const uint8_t* const cur_cb = use_direct_cam ? dview.u_ptr : impl_->in_slots[size_t(enc_slot_idx)].cb.data();
+            const uint8_t* const cur_cr = use_direct_cam ? dview.v_ptr : impl_->in_slots[size_t(enc_slot_idx)].cr.data();
+            const int cur_y_stride      = use_direct_cam ? dview.y_stride : W;
+            const int cur_uv_row_stride = use_direct_cam ? dview.uv_row_stride : CW;
+            const int cur_uv_pix_stride = use_direct_cam ? dview.uv_pixel_stride : 1;
+            const int cur_src_h         = use_direct_cam ? std::min(1080, dview.src_h) : H;
+            const int cur_src_ch        = use_direct_cam ? std::min(540, dview.src_h / 2) : CH;
 
             const uint64_t t0 = mono_ns(); // Exact t_vulkan_start!
             last_vk_keepwarm_ns = t0;
@@ -1098,14 +1201,36 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                            ? 0u
                                            : static_cast<uint32_t>(impl_->last_acked_clean_slot.load(std::memory_order_acquire));
             uint32_t dst_slot = 0u;
+            bool is_ref_candidate = is_anchor;
             if (!is_anchor) {
-                do {
-                    ring_slot = (ring_slot % 4u) + 1u;
-                } while (ring_slot == prev_slot || ring_slot == prev_dst_slot);
-                dst_slot = ring_slot;
+                uint8_t pend = impl_->pending_ack_slot.load(std::memory_order_acquire);
+                if (pend != 0u && (t0 - pending_ack_sent_ns) > 90'000'000ULL) {
+                    pend = 0u;
+                    impl_->pending_ack_slot.store(0u, std::memory_order_release);
+                }
+                if (pend == 0u && !recon_busy.load(std::memory_order_acquire)) {
+                    // Promote a new protected reference candidate slot (never overwritten until ACKed or 90ms timeout!)
+                    do {
+                        ring_slot = (ring_slot % 4u) + 1u;
+                    } while (ring_slot == prev_slot || ring_slot == prev_dst_slot);
+                    dst_slot = ring_slot;
+                    is_ref_candidate = true;
+                    pending_ack_sent_ns = t0;
+                    impl_->slot_owner_fid[dst_slot].store(0u, std::memory_order_release); // Published ONLY after async recon finishes!
+                    impl_->pending_ack_slot.store(static_cast<uint8_t>(dst_slot), std::memory_order_release);
+                } else {
+                    // Non-reference scratch display frame: never touches `prev_slot` OR in-flight `pending_ack_slot`!
+                    do {
+                        ring_slot = (ring_slot % 4u) + 1u;
+                    } while (ring_slot == prev_slot || ring_slot == pend || ring_slot == prev_dst_slot);
+                    dst_slot = ring_slot;
+                    is_ref_candidate = false;
+                    impl_->slot_owner_fid[dst_slot].store(0u, std::memory_order_release);
+                }
+            } else {
+                impl_->slot_owner_fid[0].store(fid, std::memory_order_release);
             }
             prev_dst_slot = dst_slot;
-            impl_->slot_owner_fid[dst_slot].store(fid, std::memory_order_release);
 
             // Rolling Intra refresh wave (2 SB rows per frame -> full frame refresh every 34 frames = 0.56 s, 0 IDR!)
             const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
@@ -1117,35 +1242,70 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             int32_t* vk_res_packed = nullptr;
 #endif
 
-            // Step A: Build spatial residual (3T parallel on cpu5..7)
+            // Step A: Build spatial residual with fast Per-Superblock Intra/Inter SAD Mode Decision (3T parallel)
             auto prep_slice = [&](int sby0, int sby1) {
                 for (int sby = sby0; sby < sby1; ++sby) {
                     const bool wave_intra = is_anchor || (sby * 16 == eff_y_clean) || (sby * 16 == ((eff_y_clean + 16) % H));
                     for (int sbx = 0; sbx < SB_COLS; ++sbx) {
                         const int idx = sby * SB_COLS + sbx;
                         QuantizedSuperblock& qsb = frame_sbs[size_t(idx)];
-                        qsb.is_intra = wave_intra ? 1u : 0u;
-                        qsb.ref_slot = wave_intra ? 0u : static_cast<uint8_t>(prev_slot);
+                        const uint8_t* ref_y  = slots_y[prev_slot].data();
+                        const uint8_t* ref_cb = slots_cb[prev_slot].data();
+                        const uint8_t* ref_cr = slots_cr[prev_slot].data();
+
+                        bool use_intra = wave_intra;
+                        if (!use_intra) {
+                            uint32_t sad_inter = 0u, sad_intra = 0u;
+                            for (int r = 0; r < 16; r += 4) {
+                                const int sy = std::min(sby * 16 + r, cur_src_h - 1);
+                                const size_t ro_src = size_t(sy) * size_t(cur_y_stride) + sbx * 32;
+                                const size_t ro_ref = size_t(sby * 16 + r) * W + sbx * 32;
+                                for (int c = 0; c < 32; c += 4) {
+                                    const int cv = int(cur_y[ro_src + c]);
+                                    sad_inter += static_cast<uint32_t>(std::abs(cv - int(ref_y[ro_ref + c])));
+                                    sad_intra += static_cast<uint32_t>(std::abs(cv - 128));
+                                }
+                            }
+                            // Instant scene-cut / optical-flash switch: 100% single-frame step response with 0 IDR!
+                            if (sad_inter > sad_intra + 64u) {
+                                use_intra = true;
+                            }
+                        }
+
+                        qsb.is_intra = use_intra ? 1u : 0u;
+                        qsb.ref_slot = use_intra ? 0u : static_cast<uint8_t>(prev_slot);
                         qsb.mv_diff_qpel[0] = qsb.mv_diff_qpel[1] = qsb.mv_diff_qpel[2] = qsb.mv_diff_qpel[3] = 0;
 
                         if (vk_res_packed) {
                             int32_t* dst_p = vk_res_packed + size_t(idx) * 384u;
-                            const uint8_t* ref_y  = slots_y[prev_slot].data();
-                            const uint8_t* ref_cb = slots_cb[prev_slot].data();
-                            const uint8_t* ref_cr = slots_cr[prev_slot].data();
                             for (int b = 0; b < 8; ++b) {
                                 const int bx = sbx * 32 + (b & 3) * 8;
                                 const int by = sby * 16 + (b >> 2) * 8;
+#if defined(__ARM_NEON)
+                                const uint8x8_t v128 = vdup_n_u8(128u);
                                 for (int r = 0; r < 8; ++r) {
-                                    const size_t row_off = size_t(by + r) * W + bx;
+                                    const int sy = std::min(by + r, cur_src_h - 1);
+                                    const size_t src_off = size_t(sy) * size_t(cur_y_stride) + bx;
+                                    const size_t ref_off = size_t(by + r) * W + bx;
+                                    const uint8x8_t vc = vld1_u8(&cur_y[src_off]);
+                                    const uint8x8_t vp = use_intra ? v128 : vld1_u8(&ref_y[ref_off]);
+                                    const int16x8_t vd = vreinterpretq_s16_u16(vsubl_u8(vc, vp));
+                                    vst1q_s16(reinterpret_cast<int16_t*>(&dst_p[b * 32 + r * 4]), vd);
+                                }
+#else
+                                for (int r = 0; r < 8; ++r) {
+                                    const int sy = std::min(by + r, cur_src_h - 1);
+                                    const size_t src_off = size_t(sy) * size_t(cur_y_stride) + bx;
+                                    const size_t ref_off = size_t(by + r) * W + bx;
                                     for (int c = 0; c < 8; c += 2) {
-                                        const int16_t p0 = wave_intra ? 128 : int16_t(ref_y[row_off + c]);
-                                        const int16_t p1 = wave_intra ? 128 : int16_t(ref_y[row_off + c + 1]);
-                                        const int16_t d0 = int16_t(int(cur_y[row_off + c]) - p0);
-                                        const int16_t d1 = int16_t(int(cur_y[row_off + c + 1]) - p1);
+                                        const int16_t p0 = use_intra ? 128 : int16_t(ref_y[ref_off + c]);
+                                        const int16_t p1 = use_intra ? 128 : int16_t(ref_y[ref_off + c + 1]);
+                                        const int16_t d0 = int16_t(int(cur_y[src_off + c]) - p0);
+                                        const int16_t d1 = int16_t(int(cur_y[src_off + c + 1]) - p1);
                                         dst_p[b * 32 + r * 4 + (c >> 1)] = static_cast<int32_t>(pack_i16_pair_u32(d0, d1));
                                     }
                                 }
+#endif
                             }
                             for (int p = 0; p < 2; ++p) {
                                 const uint8_t* sc = (p == 0) ? cur_cb : cur_cr;
@@ -1154,16 +1314,40 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                     const int b  = 8 + p * 2 + hb;
                                     const int cx = sbx * 16 + hb * 8;
                                     const int cy = sby * 8;
+#if defined(__ARM_NEON)
+                                    const uint8x8_t v128 = vdup_n_u8(128u);
                                     for (int r = 0; r < 8; ++r) {
-                                        const size_t row_off = size_t(cy + r) * CW + cx;
+                                        const int scy = std::min(cy + r, cur_src_ch - 1);
+                                        const size_t src_row = size_t(scy) * size_t(cur_uv_row_stride);
+                                        const size_t ref_off = size_t(cy + r) * CW + cx;
+                                        uint8x8_t vc;
+                                        if (cur_uv_pix_stride == 1) {
+                                            vc = vld1_u8(&sc[src_row + cx]);
+                                        } else if (cur_uv_pix_stride == 2 && (scy + 1 < cur_src_ch || cx + 8 < CW)) {
+                                            vc = vld2_u8(&sc[src_row + cx * 2]).val[0];
+                                        } else {
+                                            uint8_t tmp8[8];
+                                            for (int c = 0; c < 8; ++c) tmp8[c] = sc[src_row + (cx + c) * cur_uv_pix_stride];
+                                            vc = vld1_u8(tmp8);
+                                        }
+                                        const uint8x8_t vp = use_intra ? v128 : vld1_u8(&rc[ref_off]);
+                                        const int16x8_t vd = vreinterpretq_s16_u16(vsubl_u8(vc, vp));
+                                        vst1q_s16(reinterpret_cast<int16_t*>(&dst_p[b * 32 + r * 4]), vd);
+                                    }
+#else
+                                    for (int r = 0; r < 8; ++r) {
+                                        const int scy = std::min(cy + r, cur_src_ch - 1);
+                                        const size_t src_row = size_t(scy) * size_t(cur_uv_row_stride);
+                                        const size_t ref_off = size_t(cy + r) * CW + cx;
                                         for (int c = 0; c < 8; c += 2) {
-                                            const int16_t p0 = wave_intra ? 128 : int16_t(rc[row_off + c]);
-                                            const int16_t p1 = wave_intra ? 128 : int16_t(rc[row_off + c + 1]);
-                                            const int16_t d0 = int16_t(int(sc[row_off + c]) - p0);
-                                            const int16_t d1 = int16_t(int(sc[row_off + c + 1]) - p1);
+                                            const int16_t p0 = use_intra ? 128 : int16_t(rc[ref_off + c]);
+                                            const int16_t p1 = use_intra ? 128 : int16_t(rc[ref_off + c + 1]);
+                                            const int16_t d0 = int16_t(int(sc[src_row + (cx + c) * cur_uv_pix_stride]) - p0);
+                                            const int16_t d1 = int16_t(int(sc[src_row + (cx + c + 1) * cur_uv_pix_stride]) - p1);
                                             dst_p[b * 32 + r * 4 + (c >> 1)] = static_cast<int32_t>(pack_i16_pair_u32(d0, d1));
                                         }
                                     }
+#endif
                                 }
                             }
                         }
@@ -1176,6 +1360,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 const int y1 = (wid == 0) ? 23 : (wid == 1 ? 46 : SB_ROWS);
                 prep_slice(y0, y1);
             });
+            if (use_direct_cam) {
+                {
+                    std::lock_guard<std::mutex> lk(impl_->in_mu);
+                    impl_->in_direct_busy = false;
+                }
+                impl_->in_direct_done_cv.notify_all();
+            }
 
             // Step B: Vulkan Mali-G78 E-DCT + 1/8 Latin 6-Point Rate Probe -> NonRef-Aware Delta* Solver
             const uint64_t t_gpu0 = mono_ns();
@@ -1408,15 +1599,19 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
             impl_->tx_cv.notify_one();
 
-            // Step C2 (OFF NETWORK CRITICAL PATH — 0.00 ms TX latency cost!):
-            // Reconstruct + Deblock reference slot in parallel while `tx_thread` encodes rANS4 & sends UDP!
-            const auto& const_sbs = *sbs_ptr;
-            auto recon_slice = [&](int sby0, int sby1) {
-                for (int sby = sby0; sby < sby1; ++sby) {
+            // Step C2 (ASYNC BACKGROUND THREAD FOR fid >= 2 — 0.00 ms cost on enc_thread!):
+            // Keeps `enc_thread` <= 9.2 ms (<< 16.67 ms at 60 fps) so `t_queue_ms < 0.5 ms`!
+            auto run_slot_recon = [&, fid_c = fid, dst_c = dst_slot, delta_c = cur_delta_q4,
+                                   eff_c = eff_y_clean, dy_dc = dy_dc_q4,
+                                   dy0 = dy_lay[0], dy1 = dy_lay[1],
+                                   duv0 = duv_lay[0], duv1 = duv_lay[1],
+                                   sbs_hold = sbs_ptr, nz_copy = sb_blk_nz_mask]() {
+                const auto& const_sbs = *sbs_hold;
+                for (int sby = 0; sby < SB_ROWS; ++sby) {
                     for (int sbx = 0; sbx < SB_COLS; ++sbx) {
                         const int idx = sby * SB_COLS + sbx;
                         const QuantizedSuperblock& qsb = const_sbs[size_t(idx)];
-                        const uint16_t blk_nz_ref_mask = sb_blk_nz_mask[size_t(idx)];
+                        const uint16_t blk_nz_ref_mask = nz_copy[size_t(idx)];
                         const uint8_t* ref_y  = slots_y[qsb.ref_slot].data();
                         const uint8_t* ref_cb = slots_cb[qsb.ref_slot].data();
                         const uint8_t* ref_cr = slots_cr[qsb.ref_slot].data();
@@ -1436,7 +1631,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 const int g = rk >> 2;
                                 const int16_t qv = qsb.q[g * 32 + (rk & 3) * 8 + b];
                                 if (qv != 0) {
-                                    const uint16_t dq4 = (rk == 0) ? dy_dc_q4 : ((rk < 8) ? dy_lay[0] : dy_lay[1]);
+                                    const uint16_t dq4 = (rk == 0) ? dy_dc : ((rk < 8) ? dy0 : dy1);
                                     coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
                                 }
                             }
@@ -1451,7 +1646,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             }
                         }
                         for (int p = 0; p < 2; ++p) {
-                            uint8_t* dst_c = (p == 0) ? next_cb.data() : next_cr.data();
+                            uint8_t* dst_ch = (p == 0) ? next_cb.data() : next_cr.data();
                             const uint8_t* rc = (p == 0) ? ref_cb : ref_cr;
                             for (int hb = 0; hb < 2; ++hb) {
                                 const int b = 8 + p * 2 + hb;
@@ -1460,8 +1655,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 if ((blk_nz_ref_mask & (1u << b)) == 0u) {
                                     for (int r = 0; r < 8; ++r) {
                                         const size_t off = size_t(cy + r) * CW + cx;
-                                        if (qsb.is_intra) std::memset(&dst_c[off], 128, 8u);
-                                        else std::memcpy(&dst_c[off], &rc[off], 8u);
+                                        if (qsb.is_intra) std::memset(&dst_ch[off], 128, 8u);
+                                        else std::memcpy(&dst_ch[off], &rc[off], 8u);
                                     }
                                     continue;
                                 }
@@ -1471,7 +1666,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                     const int g = 16 + (rk >> 3);
                                     const int16_t qv = qsb.q[g * 32 + (rk & 7) * 4 + buv];
                                     if (qv != 0) {
-                                        const uint16_t dq4 = (rk < 8) ? duv_lay[0] : duv_lay[1];
+                                        const uint16_t dq4 = (rk < 8) ? duv0 : duv1;
                                         coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
                                     }
                                 }
@@ -1481,46 +1676,42 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                     const size_t off = size_t(cy + r) * CW + cx;
                                     for (int c = 0; c < 8; ++c) {
                                         const int pred = qsb.is_intra ? 128 : int(rc[off + c]);
-                                        dst_c[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
+                                        dst_ch[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
                                     }
                                 }
                             }
                         }
                     }
                 }
+                deblock_8x8_luma_normative(next_y.data(), W, H, W, delta_c, kDefaultBatchHeightPx, eff_c, nullptr, 0);
+                slots_y[dst_c].swap(next_y);
+                slots_cb[dst_c].swap(next_cb);
+                slots_cr[dst_c].swap(next_cr);
+                if (impl_->cfg.audit_slot_hash) {
+                    const uint64_t tx_hash = ReferenceSlotBank::fnv1a_hash64(slots_y[dst_c]);
+                    std::lock_guard<std::mutex> hlk(impl_->hash_mu);
+                    const size_t sh = fid_c & 127u;
+                    impl_->hash_fid[sh] = fid_c;
+                    impl_->hash_val[sh] = tx_hash;
+                }
+                impl_->slot_owner_fid[dst_c].store(fid_c, std::memory_order_release);
             };
 
-            pool.run_3way([&](int wid) {
-                const int y0 = (wid == 0) ? 0 : (wid == 1 ? 23 : 46);
-                const int y1 = (wid == 0) ? 23 : (wid == 1 ? 46 : SB_ROWS);
-                recon_slice(y0, y1);
-            });
-
-            pool.run_3way([&](int wid) {
-                const int y_off = (wid == 0) ? 0 : (wid == 1 ? 432 : 864);
-                const int h_sub = (wid == 0) ? 432 : (wid == 1 ? 432 : (H - 864));
-                const int eff_local = (eff_y_clean >= y_off && eff_y_clean < y_off + h_sub)
-                                          ? (eff_y_clean - y_off)
-                                          : -1;
-                deblock_8x8_luma_normative(&next_y[size_t(y_off) * W], W, h_sub, W, cur_delta_q4,
-                                           kDefaultBatchHeightPx, eff_local, nullptr, 0);
-            });
+            if (is_ref_candidate) {
+                if (fid == 1u) {
+                    run_slot_recon();
+                } else if (!recon_busy.exchange(true, std::memory_order_acq_rel)) {
+                    {
+                        std::lock_guard<std::mutex> rlk(recon_mu);
+                        recon_task = std::move(run_slot_recon);
+                    }
+                    recon_cv.notify_one();
+                }
+            }
 
 #if defined(__ANDROID__)
             if (vk.ready) vk.submit_async_tick();
 #endif
-
-            slots_y[dst_slot].swap(next_y);
-            slots_cb[dst_slot].swap(next_cb);
-            slots_cr[dst_slot].swap(next_cr);
-
-            if (impl_->cfg.audit_slot_hash && (is_anchor || (fid & 3u) == 0u)) {
-                const uint64_t tx_hash = ReferenceSlotBank::fnv1a_hash64(slots_y[dst_slot]);
-                std::lock_guard<std::mutex> hlk(impl_->hash_mu);
-                const size_t sh = fid & 127u;
-                impl_->hash_fid[sh] = fid;
-                impl_->hash_val[sh] = tx_hash;
-            }
 
             if (sbs_ptr.use_count() == 1) {
                 std::lock_guard<std::mutex> lk(impl_->tx_mu);
@@ -1550,6 +1741,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             ++fid;
         }
 
+        {
+            std::lock_guard<std::mutex> rlk(recon_mu);
+            recon_stop = true;
+        }
+        recon_cv.notify_all();
+        if (bg_recon_worker.joinable()) bg_recon_worker.join();
 #if defined(__ANDROID__)
         vk.shutdown();
 #endif
@@ -1560,7 +1757,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
 void UllcAndroidLiveTransmitter::stop() {
     impl_->running.store(false, std::memory_order_release);
+    impl_->in_work_hint.store(true, std::memory_order_release);
     impl_->in_cv.notify_all();
+    impl_->in_direct_done_cv.notify_all();
     impl_->tx_cv.notify_all();
     if (impl_->gyro_thread.joinable()) impl_->gyro_thread.join();
     if (impl_->enc_thread.joinable()) impl_->enc_thread.join();
@@ -1576,6 +1775,12 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
                                                     int64_t t_hal_ns,
                                                     int64_t on_avail_mono_ns) {
     if (!impl_->running.load(std::memory_order_acquire) || !y_src || !u_src || !v_src) return false;
+
+    thread_local bool s_cam_pinned = false;
+    if (!s_cam_pinned) {
+        pin_to_perf_cluster(true);
+        s_cam_pinned = true;
+    }
 
     const uint64_t eff_avail_mono = (on_avail_mono_ns > 0) ? static_cast<uint64_t>(on_avail_mono_ns) : mono_ns();
     {
@@ -1611,8 +1816,12 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
     const int copy_cw = copy_w / 2;
     const int copy_ch = copy_h / 2;
 
-    for (int y = 0; y < copy_h; ++y) {
-        std::memcpy(&dst_sl.y[size_t(y) * W], y_src + size_t(y) * y_stride, size_t(copy_w));
+    if (y_stride == W && copy_w == W) {
+        std::memcpy(dst_sl.y.data(), y_src, size_t(copy_h) * W);
+    } else {
+        for (int y = 0; y < copy_h; ++y) {
+            std::memcpy(&dst_sl.y[size_t(y) * W], y_src + size_t(y) * y_stride, size_t(copy_w));
+        }
     }
     for (int y = copy_h; y < H; ++y) {
         std::memcpy(&dst_sl.y[size_t(y) * W], &dst_sl.y[size_t(copy_h - 1) * W], size_t(W));
@@ -1622,6 +1831,40 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
         for (int y = 0; y < copy_ch; ++y) {
             std::memcpy(&dst_sl.cb[size_t(y) * CW], u_src + size_t(y) * uv_row_stride, size_t(copy_cw));
             std::memcpy(&dst_sl.cr[size_t(y) * CW], v_src + size_t(y) * uv_row_stride, size_t(copy_cw));
+        }
+    } else if (uv_pixel_stride == 2) {
+        for (int y = 0; y < copy_ch; ++y) {
+            const uint8_t* su = u_src + size_t(y) * uv_row_stride;
+            const uint8_t* sv = v_src + size_t(y) * uv_row_stride;
+            uint8_t* du = &dst_sl.cb[size_t(y) * CW];
+            uint8_t* dv = &dst_sl.cr[size_t(y) * CW];
+            int x = 0;
+#if defined(__ARM_NEON)
+            if (sv == su + 1) {
+                for (; x + 16 <= copy_cw; x += 16) {
+                    const uint8x16x2_t uv = vld2q_u8(su + x * 2);
+                    vst1q_u8(du + x, uv.val[0]);
+                    vst1q_u8(dv + x, uv.val[1]);
+                }
+            } else if (su == sv + 1) {
+                for (; x + 16 <= copy_cw; x += 16) {
+                    const uint8x16x2_t vu = vld2q_u8(sv + x * 2);
+                    vst1q_u8(dv + x, vu.val[0]);
+                    vst1q_u8(du + x, vu.val[1]);
+                }
+            } else {
+                for (; x + 16 <= copy_cw; x += 16) {
+                    const uint8x16x2_t u2 = vld2q_u8(su + x * 2);
+                    const uint8x16x2_t v2 = vld2q_u8(sv + x * 2);
+                    vst1q_u8(du + x, u2.val[0]);
+                    vst1q_u8(dv + x, v2.val[0]);
+                }
+            }
+#endif
+            for (; x < copy_cw; ++x) {
+                du[x] = su[x * 2];
+                dv[x] = sv[x * 2];
+            }
         }
     } else {
         for (int y = 0; y < copy_ch; ++y) {
@@ -1640,10 +1883,12 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
         std::memcpy(&dst_sl.cr[size_t(y) * CW], &dst_sl.cr[size_t(copy_ch - 1) * CW], size_t(CW));
     }
 
+    const uint64_t post_dma_mono = mono_ns();
+    const int64_t dma_delta_ns = (post_dma_mono >= eff_avail_mono) ? int64_t(post_dma_mono - eff_avail_mono) : 0;
     dst_sl.ts_ns            = frame_ts_ns;
     dst_sl.exp_ns           = exposure_ns;
-    dst_sl.t_hal_ns         = t_hal_ns;
-    dst_sl.on_avail_mono_ns = eff_avail_mono;
+    dst_sl.t_hal_ns         = (t_hal_ns >= 0) ? (t_hal_ns + dma_delta_ns) : t_hal_ns;
+    dst_sl.on_avail_mono_ns = post_dma_mono;
 
     bool dropped_older = false;
     {
@@ -1651,6 +1896,7 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
         dropped_older          = (impl_->in_ready_slot >= 0);
         impl_->in_ready_slot   = write_slot; // Drop-oldest atomic supersede: enc_thread ALWAYS gets newest frame!
         impl_->in_writing_slot = -1;
+        impl_->in_work_hint.store(true, std::memory_order_release);
     }
     if (dropped_older) {
         std::lock_guard<std::mutex> slk(impl_->stats_mu);

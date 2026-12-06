@@ -709,7 +709,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             uint16_t applied_hold = 0u;
             uint64_t echo_tx_ns   = 0ull;
         };
-        std::array<HelloMeta, 4> hello_ring{};
+        std::array<HelloMeta, 16> hello_ring{};
 
         bool     has_cur_frame      = false;
         uint32_t cur_frame_id       = 0u;
@@ -742,7 +742,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             uint32_t dst_slot = cur_is_anchor ? 0u : (((cur_frame_id - 1u) % 4u) + 1u);
             uint16_t eff_hold = cur_applied_hold;
             uint64_t eff_echo = cur_echo_tx_ns;
-            const auto& hm = hello_ring[cur_frame_id & 3u];
+            const auto& hm = hello_ring[cur_frame_id & 15u];
             if (hm.valid && hm.fid_lsb == static_cast<uint8_t>(cur_frame_id & 0xFFu)) {
                 dst_slot = cur_is_anchor ? 0u : static_cast<uint32_t>(hm.dst_slot % 5u);
                 eff_hold = hm.applied_hold;
@@ -993,7 +993,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         cur_echo_tx_ns       = static_cast<uint64_t>(read_u32_le(ptr + 12u)) |
                                                (static_cast<uint64_t>(read_u32_le(ptr + 16u)) << 32u);
                         if ((ptr[10] & 0x80u) != 0u) {
-                            auto& hm        = hello_ring[ptr[11] & 3u];
+                            auto& hm        = hello_ring[ptr[11] & 15u];
                             hm.valid        = true;
                             hm.fid_lsb      = ptr[11];
                             hm.dst_slot     = static_cast<uint8_t>(ptr[10] & 0x07u);
