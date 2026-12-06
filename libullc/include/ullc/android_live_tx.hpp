@@ -15,7 +15,7 @@
 namespace ullc {
 
 struct AndroidLiveTxConfig {
-    std::string dst_ipv4         = "192.168.50.10";
+    std::string dst_ipv4         = "127.0.0.1";
     uint16_t    dst_port         = 51480u;
     uint16_t    stream_id        = 1u;
     uint32_t    width            = 1920u;

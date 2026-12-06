@@ -1139,6 +1139,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #if defined(__ANDROID__)
             if (vk.ready) {
                 vk.flush_buf(vk.b_res_in);
+                if (is_anchor) cur_delta_q4 = std::max<uint16_t>(cur_delta_q4, 160u);
                 auto grid = build_delta_probe_grid_q4(cur_delta_q4);
                 auto* params = static_cast<bench::ProbeParamsHost*>(vk.b_params.mapped);
                 const uint32_t probe_w = 31u | (3u << 8u) | ((fid & 7u) << 16u); // 32 stripes + 1/8 Latin sub_shift=3
