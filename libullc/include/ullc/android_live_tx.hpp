@@ -51,6 +51,14 @@ struct AndroidLiveTxStats {
     double   avg_total_enc_ms     = 0.0;
     double   avg_bitrate_mbps     = 0.0;
     double   rtt_p50_ms           = 0.0;
+    double   t_hal_p50_ms         = 0.0; // t_onImageAvailable - (t_sensor_sof + t_exposure)
+    double   t_hal_p95_ms         = 0.0;
+    double   t_hal_max_ms         = 0.0;
+    double   t_queue_p50_ms       = 0.0; // t_vulkan_start - t_onImageAvailable
+    double   t_queue_p95_ms       = 0.0;
+    double   t_queue_max_ms       = 0.0;
+    double   sensor_fps           = 0.0; // Measured hardware sensor delivery rate from delta(t_sensor_sof)
+    double   last_exposure_ms     = 0.0;
     bool     vulkan_active        = false;
     std::string gpu_name{};
 };
@@ -66,13 +74,15 @@ public:
     bool start(const AndroidLiveTxConfig& cfg);
     void stop();
 
-    // Non-blocking Camera2 YUV_420_888 ingress (returns in < 0.5 ms so Camera2 never stalls)
+    // Non-blocking Camera2 YUV_420_888 ingress (drop-oldest single-slot mailbox; never builds standing backlog!)
     bool push_camera_yuv420(const uint8_t* y_src, int y_stride,
                             const uint8_t* u_src, const uint8_t* v_src,
                             int uv_row_stride, int uv_pixel_stride,
                             int src_w, int src_h,
                             int64_t frame_ts_ns,
-                            int64_t exposure_ns);
+                            int64_t exposure_ns,
+                            int64_t t_hal_ns = -1,
+                            int64_t on_avail_mono_ns = 0);
 
     void push_ois_shift(int64_t ts_ns, float shift_x_px, float shift_y_px);
 

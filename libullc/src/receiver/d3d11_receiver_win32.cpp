@@ -167,6 +167,7 @@ struct UllcD3d11ReceiverEngine::Impl {
     UllcStreamOwnerMutex     owner_mutex_{};
     UllcSharedFrameRing      shm_ring_{};
     UllcSharedTdmaRegistry   tdma_reg_{};
+    HANDLE                   frame_event_ = nullptr;
     std::atomic<bool>        running_{false};
     std::atomic<uint8_t>     local_obs_tally_{0u};
     std::thread              rx_thread_;
@@ -670,6 +671,15 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
     if (!impl_->owner_mutex_.open(cfg.stream_id, cfg.shm_tag_suffix.c_str())) return false;
     if (!impl_->shm_ring_.open(cfg.stream_id, cfg.shm_tag_suffix.c_str())) return false;
 
+    wchar_t ev_name[128]{};
+    if (cfg.shm_tag_suffix.empty()) {
+        std::swprintf(ev_name, 128, L"Local\\LanVidUllcFrameEvent_%u", unsigned(cfg.stream_id));
+    } else {
+        std::swprintf(ev_name, 128, L"Local\\LanVidUllcFrameEvent_%u_%hs",
+                      unsigned(cfg.stream_id), cfg.shm_tag_suffix.c_str());
+    }
+    impl_->frame_event_ = ::CreateEventW(nullptr, FALSE, FALSE, ev_name);
+
     {
         std::lock_guard<std::mutex> lk(impl_->stats_mu_);
         impl_->stats_              = UllcD3d11ReceiverStats{};
@@ -782,6 +792,9 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 pub.total_sbs          = static_cast<uint16_t>(total_sb);
                 pub.flags              = (cur_is_anchor ? 1u : 0u) | (cur_ref_excl_l2 ? 2u : 0u);
                 impl_->shm_ring_.publish_gpu_frame(pub, now_ns);
+                if (impl_->frame_event_ != nullptr) {
+                    ::SetEvent(impl_->frame_event_);
+                }
 
                 uint64_t slot_hash = 0ull;
                 if (impl_->cfg_.compute_slot_hash && clean_cnt == total_sb) {
@@ -823,6 +836,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 {
                     std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                     ++impl_->stats_.frames_reconstructed;
+                    if (impl_->frame_event_ != nullptr) ++impl_->stats_.frame_event_signals;
                     if (sent_c) ++impl_->stats_.ctrl_cs6_sent;
                     impl_->stats_.qos2_cs6_active     = rx_pool.qos2_active();
                     impl_->stats_.last_gpu_recon_us   = gpu_us;
@@ -1069,8 +1083,15 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 void UllcD3d11ReceiverEngine::stop() {
     if (!impl_) return;
     impl_->running_.store(false, std::memory_order_release);
+    if (impl_->frame_event_ != nullptr) {
+        ::SetEvent(impl_->frame_event_);
+    }
     if (impl_->rx_thread_.joinable()) {
         impl_->rx_thread_.join();
+    }
+    if (impl_->frame_event_ != nullptr) {
+        ::CloseHandle(impl_->frame_event_);
+        impl_->frame_event_ = nullptr;
     }
 }
 
@@ -1084,6 +1105,19 @@ void UllcD3d11ReceiverEngine::set_obs_tally_state(uint8_t obs_level) noexcept {
 bool UllcD3d11ReceiverEngine::acquire_latest_shared_frame(uint64_t min_seq_exclusive,
                                                           UllcSharedGpuSlot& out_slot) const noexcept {
     return impl_->shm_ring_.acquire_latest_gpu_frame(min_seq_exclusive, out_slot);
+}
+
+bool UllcD3d11ReceiverEngine::wait_for_shared_frame(uint64_t min_seq_exclusive,
+                                                    uint32_t timeout_ms) const noexcept {
+    const UllcShmRingLayout* hdr = impl_->shm_ring_.raw_header();
+    if (hdr && hdr->published_seq.load(std::memory_order_acquire) > min_seq_exclusive) {
+        return true;
+    }
+    if (impl_->frame_event_ != nullptr && timeout_ms > 0u) {
+        (void)::WaitForSingleObject(impl_->frame_event_, static_cast<DWORD>(timeout_ms));
+    }
+    hdr = impl_->shm_ring_.raw_header();
+    return hdr && hdr->published_seq.load(std::memory_order_acquire) > min_seq_exclusive;
 }
 
 uint64_t UllcD3d11ReceiverEngine::adapter_luid() const noexcept {

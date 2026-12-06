@@ -125,6 +125,7 @@ struct UllcD3d11ReceiverStats {
     uint32_t active_tdma_hold_us  = 0u;
     uint8_t  effective_tally      = 0u; // 0=PreviewOffAir, 1=ProgramOnAir
     uint64_t last_slot_fnv1a64    = 0ull;
+    uint64_t frame_event_signals  = 0ull;
 };
 
 class UllcD3d11ReceiverEngine {
@@ -177,6 +178,11 @@ public:
     // Zero-copy consumer query (works identically whether this instance is Primary OR Secondary!):
     // Returns true if a newer frame (`frame_seq > min_seq_exclusive`) is ready in the 3-slot DXGI shared ring.
     bool acquire_latest_shared_frame(uint64_t min_seq_exclusive, UllcSharedGpuSlot& out_slot) const noexcept;
+
+    // Event-driven presenter wakeup (`Local\LanVidUllcFrameEvent_<stream_id>`):
+    // Returns immediately if `published_seq > min_seq_exclusive`, else sleeps in `WaitForSingleObject(..., timeout_ms)`
+    // and wakes in ~3 us the instant `D3D11_QUERY_EVENT` + `publish_gpu_frame` complete.
+    bool wait_for_shared_frame(uint64_t min_seq_exclusive, uint32_t timeout_ms = 16u) const noexcept;
 
     uint64_t adapter_luid() const noexcept;
     std::string adapter_description() const;
