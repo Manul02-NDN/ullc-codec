@@ -180,6 +180,7 @@ struct UllcD3d11ReceiverEngine::Impl {
     std::atomic<bool>        has_pending_ext_epoch_{false};
     std::atomic<uint8_t>     cam_thermal_level_{0u};
     std::atomic<uint32_t>    cam_t_hal_p50_us_{42860u};
+    std::atomic<uint16_t>    camera_ctrl_port_{0u};
     std::thread              rx_thread_;
 
     mutable std::mutex       stats_mu_;
@@ -929,6 +930,23 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             impl_->shm_ring_.publish_live_stats(ls);
         };
 
+        auto resolve_pinned_ctrl_port = [&]() noexcept -> uint16_t {
+            uint16_t p = impl_->camera_ctrl_port_.load(std::memory_order_relaxed);
+            if (p == 0u) {
+                if (const UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+                    p = rh->camera_ctrl_port.load(std::memory_order_acquire);
+                }
+            }
+            return p;
+        };
+
+        auto apply_pinned_ctrl_port = [&](sockaddr_in& peer) noexcept {
+            const uint16_t pinned = resolve_pinned_ctrl_port();
+            if (pinned != 0u) {
+                peer.sin_port = htons(pinned);
+            }
+        };
+
         auto check_and_send_urgent_tally_c = [&](uint64_t now_ns) {
             const uint32_t cur_useq = impl_->shm_ring_.urgent_tally_seq();
             const auto assign = impl_->tdma_reg_.compute_assignment(impl_->cfg_.stream_id, now_ns);
@@ -938,6 +956,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             }
             last_urgent_tally_seq = cur_useq;
             if (have_peer && sock_open && (cur_air == 1u || cur_air != last_sent_tally_air)) {
+                apply_pinned_ctrl_port(ctrl_peer);
                 UllcCtrlFeedbackWire fb{};
                 fb.acked_frame_id   = last_finalized_fid;
                 fb.stream_id        = impl_->cfg_.stream_id;
@@ -974,7 +993,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             uint64_t eff_echo = cur_echo_tx_ns;
             const auto& hm = hello_ring[cur_frame_id & 15u];
             if (hm.valid && hm.fid_lsb == static_cast<uint8_t>(cur_frame_id & 0xFFu)) {
-                dst_slot = cur_is_anchor ? 0u : static_cast<uint32_t>(hm.dst_slot % 5u);
+                dst_slot = static_cast<uint32_t>(hm.dst_slot % 5u);
                 eff_hold = hm.applied_hold;
                 eff_echo = hm.echo_tx_ns;
             }
@@ -1056,13 +1075,14 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 
                 bool sent_c = false;
                 if (have_peer && sock_open) {
+                    apply_pinned_ctrl_port(ctrl_peer);
                     UllcCtrlFeedbackWire fb{};
                     fb.acked_frame_id   = cur_frame_id;
                     fb.stream_id        = impl_->cfg_.stream_id;
                     fb.acked_slot       = static_cast<uint8_t>(dst_slot);
                     fb.tally_on_air     = cur_air;
                     fb.clean_sb_count   = clean_cnt;
-                    fb.lost_l2_pkts     = static_cast<uint8_t>(std::min<uint16_t>(255u, missing_l2_cnt));
+                    fb.lost_l2_pkts     = missing_l2_cnt;
                     fb.tx_hold_delay_us = assign.tx_hold_delay_us;
                     fb.echo_tx_ns       = eff_echo;
                     fb.rx_slot_fnv1a64  = slot_hash;
@@ -1150,9 +1170,18 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 ++cur_l2_rx_cnt;
             }
 
+            const uint16_t sb_start_hdr  = read_u16_le(dgram.data() + 8u);
+            const uint16_t sb_count_hdr  = read_u16_le(dgram.data() + 10u);
+            const uint8_t  inactive_bits = static_cast<uint8_t>((~cur_active_layers) & 0x7u);
             const uint64_t d0 = mono_qpc_ns();
-            (void)decode_alf_packet_rans4(dgram, 8u, cur_sbs, nullptr, 0, &rx_trk);
+            const bool dec_ok = decode_alf_packet_rans4(dgram, 8u, cur_sbs, nullptr, 0, &rx_trk);
             const double dec_us = static_cast<double>(mono_qpc_ns() - d0) * 1e-3;
+            if (dec_ok && inactive_bits != 0u) {
+                const uint32_t sb_end = std::min<uint32_t>(total_sb, uint32_t(sb_start_hdr) + uint32_t(sb_count_hdr));
+                for (uint32_t sb = sb_start_hdr; sb < sb_end; ++sb) {
+                    rx_trk.sb_layer_rx_mask[sb] = static_cast<uint8_t>(rx_trk.sb_layer_rx_mask[sb] | inactive_bits);
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                 impl_->stats_.last_rans_dec_us = dec_us;
@@ -1328,11 +1357,22 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         }
                         ctrl_peer = batch[i].peer;
                         if (cport != 0u) ctrl_peer.sin_port = htons(cport);
+                        apply_pinned_ctrl_port(ctrl_peer);
                         have_peer = true;
                     } else if (magic == kAlfMagicVer && len <= kAlfMaxDatagramBytes) {
-                        if (!have_peer) {
-                            ctrl_peer = batch[i].peer; // Single-socket Android `ConnectedDscpTransport` uses `peer` directly!
-                            have_peer = true;
+                        // Gate M6 §2.3: Never allow U2 (CS0) or U1 (CS1) source ports on 4-socket Darwin TX
+                        // to hijack `ctrl_peer`! If LVSP supplied `camera_ctrl_port`, force `sin_port` to it;
+                        // in signalless mode, only seed `ctrl_peer` from `SubbandLayer::L0_Base` (`fd_cs4`).
+                        if (!have_peer && len >= kAlfHeaderBytes) {
+                            const uint16_t pinned = resolve_pinned_ctrl_port();
+                            if (pinned != 0u) {
+                                ctrl_peer          = batch[i].peer;
+                                ctrl_peer.sin_port = htons(pinned);
+                                have_peer          = true;
+                            } else if (unpack_alf_layer(ptr[19]) == SubbandLayer::L0_Base) {
+                                ctrl_peer = batch[i].peer;
+                                have_peer = true;
+                            }
                         }
                         {
                             std::lock_guard<std::mutex> lk(impl_->stats_mu_);
@@ -1360,6 +1400,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     } else if (magic == kEwRlcMagicVer && len <= kEwRlcMaxWireBytes) {
                         if (!have_peer) {
                             ctrl_peer = batch[i].peer;
+                            apply_pinned_ctrl_port(ctrl_peer);
                             have_peer = true;
                         }
                         {
@@ -1443,10 +1484,12 @@ bool UllcD3d11ReceiverEngine::stop_and_check_last_consumer() {
             if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
                 rh->lvsp_confirmed_tx_frames.store(0ull, std::memory_order_relaxed);
                 rh->lvsp_session_start_ns.store(0ull, std::memory_order_relaxed);
+                rh->camera_ctrl_port.store(0u, std::memory_order_relaxed);
             }
         }
     }
     impl_->bound_port_atomic_.store(0u, std::memory_order_relaxed);
+    impl_->camera_ctrl_port_.store(0u, std::memory_order_relaxed);
     return was_last;
 }
 
@@ -1490,6 +1533,17 @@ void UllcD3d11ReceiverEngine::notify_lvsp_camera_tx_frames(uint64_t tx_frames_se
         if (rh->lvsp_session_start_ns.load(std::memory_order_relaxed) == 0ull) {
             rh->lvsp_session_start_ns.store(mono_qpc_ns(), std::memory_order_release);
         }
+    }
+}
+
+void UllcD3d11ReceiverEngine::notify_camera_ctrl_port(uint16_t canonical_ctrl_port) noexcept {
+    impl_->camera_ctrl_port_.store(canonical_ctrl_port, std::memory_order_release);
+    if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+        rh->camera_ctrl_port.store(canonical_ctrl_port, std::memory_order_release);
+    }
+    std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);
+    if (impl_->active_rx_pool_ != nullptr) {
+        impl_->active_rx_pool_->wake();
     }
 }
 

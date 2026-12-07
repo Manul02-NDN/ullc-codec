@@ -101,14 +101,43 @@ public:
     void apply_ack_mask(int slot, std::span<const uint8_t> bitmask_le) noexcept;
     void invalidate_slot(int slot) noexcept;
 
-    // Bit-exact 64-bit FNV-1a digest over reconstructed planar YUV buffer of a slot
+    // Gate M6 §2.1 Normative AWDL Radio-Excursion Immunity — Clean Slot Pinning (`T31`):
+    //   1) `is_slot_fully_clean_confirmed(slot)` is true iff all superblocks in `slot` are `CleanConfirmed`.
+    //   2) When `last_confirmed_slot_` is the sole remaining `CleanConfirmed` slot (or the latest confirmed anchor),
+    //      `select_write_slot()` pins it against overwrite so up to 100+ consecutive unacknowledged frames during
+    //      an iOS `awdl0` off-channel excursion cycle purely through the remaining 4 slots (`{0..4} \ {pinned}`).
+    //   3) Upon exit from blackout / receiver loss report, the encoder immediately references `last_confirmed_slot()`
+    //      with temporal MV distance `cur_fid - slot_frame_id(last_confirmed_slot())` -> 1-frame recovery, 0 IDR!
+    bool is_slot_fully_clean_confirmed(int slot) const noexcept;
+    int  count_clean_confirmed_slots() const noexcept;
+    int  last_confirmed_slot() const noexcept { return last_confirmed_slot_; }
+    int  pinned_clean_slot() const noexcept;
+    uint32_t slot_frame_id(int slot) const noexcept;
+    uint16_t slot_hash16(int slot) const noexcept;
+
+    void record_encoded_slot(int slot, uint32_t frame_id, uint16_t fnv1a_hash16 = 0u) noexcept;
+    bool confirm_slot_ack(int slot,
+                          uint32_t acked_frame_id,
+                          std::span<const uint8_t> ack_slot_mask = {},
+                          uint16_t rx_fnv1a_hash16 = 0u,
+                          bool verify_hash16 = false) noexcept;
+    int  select_write_slot(int& rr_cursor, int active_ref_slot = -1) const noexcept;
+
+    // Bit-exact 64-bit FNV-1a digest over reconstructed planar YUV buffer of a slot (+ 16-bit fold for C(t) ACK)
     static uint64_t fnv1a_hash64(std::span<const uint8_t> bytes) noexcept;
+    static constexpr uint16_t fold_fnv1a_hash16(uint64_t h64) noexcept {
+        const uint64_t x = h64 ^ (h64 >> 32u);
+        return static_cast<uint16_t>((x ^ (x >> 16u)) & 0xFFFFu);
+    }
 
 private:
     int width_   = 0;
     int height_  = 0;
     int sb_cols_ = 0;
     int sb_rows_ = 0;
+    int last_confirmed_slot_ = -1;
+    std::array<uint32_t, kReferenceSlotCount> slot_frame_id_{};
+    std::array<uint16_t, kReferenceSlotCount> slot_hash16_{};
     std::array<SuperblockCleanState, kReferenceSlotCount * 8192> states_{};
 };
 

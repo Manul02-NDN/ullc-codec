@@ -1,7 +1,9 @@
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "ullc/d3d11_receiver.hpp"
@@ -15,13 +17,14 @@
 #include "ullc/types.hpp"
 #include "ullc/udp_transport.hpp"
 
-#define ULLC_CHECK(cond)                                                                     \
-    do {                                                                                     \
-        if (!(cond)) {                                                                       \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
-            std::exit(1);                                                                    \
-        }                                                                                    \
-    } while (0)
+inline void ullc_check_impl(bool ok, const char* file, int line, const char* expr) {
+    if (!ok) {
+        std::fprintf(stderr, "[FAIL] %s:%d: %s\n", file, line, expr);
+        std::exit(1);
+    }
+}
+
+#define ULLC_CHECK(cond) ullc_check_impl(static_cast<bool>(cond), __FILE__, __LINE__, #cond)
 
 namespace {
 
@@ -2184,6 +2187,358 @@ void test_t29_multi_consumer_refcount_and_sub_ms_tally_promotion() {
                 promo_ms);
 }
 
+// =============================================================================
+// T31: Gate M6 §2 — 60-Frame (& 100-Frame) Two-Way AWDL Radio Blackout Immunity
+// via Clean Slot Pinning + 1-Frame Zero-IDR Recovery + Darwin Paired WMM Audit
+// =============================================================================
+void test_t31_awdl_60frame_blackout_clean_slot_pinning_and_darwin_wmm() {
+    constexpr int W = 192, H = 96, SB_COLS = W / 32, SB_ROWS = H / 16, N_SB = SB_COLS * SB_ROWS;
+    constexpr uint16_t DELTA_Q4 = 88u;
+
+    static constexpr uint8_t kZigZagPos[64] = {
+         0,  1,  8, 16,  9,  2,  3, 10,
+        17, 24, 32, 25, 18, 11,  4,  5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13,  6,  7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63
+    };
+    uint8_t rank_of_pos[64]{};
+    for (uint8_t k = 0u; k < 64u; ++k) rank_of_pos[kZigZagPos[k]] = k;
+
+    std::array<std::vector<uint8_t>, kReferenceSlotCount> enc_slots;
+    std::array<std::vector<uint8_t>, kReferenceSlotCount> dec_slots;
+    for (int s = 0; s < kReferenceSlotCount; ++s) {
+        enc_slots[size_t(s)].assign(size_t(W * H), 128u);
+        dec_slots[size_t(s)].assign(size_t(W * H), 128u);
+    }
+    ReferenceSlotBank enc_bank(W, H), dec_bank(W, H);
+    for (int s = 0; s < kReferenceSlotCount; ++s) {
+        enc_bank.invalidate_slot(s);
+        dec_bank.invalidate_slot(s);
+    }
+
+    auto synth_camera_frame = [&](uint32_t fid, std::vector<uint8_t>& out_y) {
+        out_y.resize(size_t(W * H));
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int sx = x + int(fid);
+                const int sy = y + int(fid / 2u);
+                const int body = ((sx * 9 + sy * 7) % 108) + 64;
+                const int edge = (((sx / 6 + sy / 6) & 1) ? 22 : -22) + (((sx ^ sy) & 1) ? 9 : -9);
+                out_y[size_t(y * W + x)] = static_cast<uint8_t>(std::clamp(body + edge, 16, 239));
+            }
+        }
+    };
+
+    auto encode_frame_into_slot = [&](uint32_t fid, bool is_intra, int ref_slot, int write_slot,
+                                      int16_t base_mvx_qpel, int16_t base_mvy_qpel,
+                                      std::vector<AlfPacket>& out_wire) -> uint64_t {
+        std::vector<uint8_t> cam_y;
+        synth_camera_frame(fid, cam_y);
+
+        int16_t mv_qpel[2] = {0, 0};
+        if (!is_intra && ref_slot >= 0) {
+            const int cur_dist = std::max(1, int(fid) - int(enc_bank.slot_frame_id(ref_slot)));
+            mv_qpel[0] = std::clamp<int16_t>(scale_mvp_temporal_qpel(base_mvx_qpel, cur_dist, 1), -256, 256);
+            mv_qpel[1] = std::clamp<int16_t>(scale_mvp_temporal_qpel(base_mvy_qpel, cur_dist, 1), -128, 128);
+        }
+
+        std::vector<QuantizedSuperblock> enc_sbs(N_SB);
+        std::vector<uint8_t>& dst_y = enc_slots[size_t(write_slot)];
+        const std::vector<uint8_t>& ref_y = enc_slots[size_t(std::max(0, ref_slot))];
+
+        for (int sby = 0; sby < SB_ROWS; ++sby) {
+            for (int sbx = 0; sbx < SB_COLS; ++sbx) {
+                const int sb_id = sby * SB_COLS + sbx;
+                QuantizedSuperblock& qsb = enc_sbs[size_t(sb_id)];
+                qsb.is_intra = is_intra ? 1u : 0u;
+                qsb.ref_slot = is_intra ? 0u : static_cast<uint8_t>(ref_slot);
+                qsb.mv_diff_qpel[0] = mv_qpel[0];
+                qsb.mv_diff_qpel[1] = mv_qpel[1];
+                qsb.mv_diff_qpel[2] = 0;
+                qsb.mv_diff_qpel[3] = 0;
+
+                uint8_t pred[16 * 32]{};
+                if (!is_intra) {
+                    for (int sub = 0; sub < 2; ++sub) {
+                        obmc_luma_block_16x16_14b(ref_y.data(), W, H, W, sbx * 32 + sub * 16, sby * 16,
+                                                  0, 0, nullptr, nullptr,
+                                                  mv_qpel, mv_qpel, mv_qpel, mv_qpel, mv_qpel,
+                                                  false, pred + sub * 16, 32);
+                    }
+                }
+                for (int by = 0; by < 2; ++by) {
+                    for (int bx = 0; bx < 4; ++bx) {
+                        const int blk = by * 4 + bx;
+                        int16_t res[64], coeff[64], rc_ref[64], rec_ref[64];
+                        for (int r = 0; r < 8; ++r) {
+                            for (int c = 0; c < 8; ++c) {
+                                const int y  = sby * 16 + by * 8 + r;
+                                const int x  = sbx * 32 + bx * 8 + c;
+                                const int pr = is_intra ? 128 : int(pred[(by * 8 + r) * 32 + (bx * 8 + c)]);
+                                res[r * 8 + c] = static_cast<int16_t>(int(cam_y[size_t(y * W + x)]) - pr);
+                            }
+                        }
+                        forward_edct8x8(res, coeff, 8);
+                        const uint16_t dq4 = static_cast<uint16_t>(DELTA_Q4 * 32u);
+                        for (int pos = 0; pos < 64; ++pos) {
+                            const uint8_t rk = rank_of_pos[pos];
+                            const uint32_t g = rk >> 2u;
+                            const uint32_t lane = (uint32_t(rk & 3u) << 3u) | uint32_t(blk);
+                            const int16_t qv = quantize_deadzone_q4(coeff[pos], dq4, 14418u);
+                            qsb.q[g * 32u + lane] = qv;
+                            rc_ref[pos] = (g >= 8u) ? int16_t(0) : dequantize_centroid_q4(qv, dq4);
+                        }
+                        inverse_edct8x8(rc_ref, rec_ref, 8);
+                        for (int r = 0; r < 8; ++r) {
+                            for (int c = 0; c < 8; ++c) {
+                                const int y  = sby * 16 + by * 8 + r;
+                                const int x  = sbx * 32 + bx * 8 + c;
+                                const int pr = is_intra ? 128 : int(pred[(by * 8 + r) * 32 + (bx * 8 + c)]);
+                                dst_y[size_t(y * W + x)] = static_cast<uint8_t>(std::clamp(pr + int(rec_ref[r * 8 + c]), 0, 255));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const uint64_t pre_dummy = 0ull;
+        (void)pre_dummy;
+        enc_bank.record_encoded_slot(write_slot, fid, 0u);
+        deblock_8x8_luma_normative(dst_y.data(), W, H, W, DELTA_Q4, H, H, &enc_bank, write_slot);
+        const uint64_t h64 = ReferenceSlotBank::fnv1a_hash64(dst_y);
+        enc_bank.record_encoded_slot(write_slot, fid, ReferenceSlotBank::fold_fnv1a_hash16(h64));
+
+        out_wire.clear();
+        const uint8_t flags = kAlfInFlagRefExcludesL2 | (is_intra ? kAlfInFlagAnchor : 0u);
+        for (int b = 0; b < 2; ++b) {
+            encode_batch_rans4_alf(
+                std::span<const QuantizedSuperblock>(&enc_sbs[size_t(b * 18)], 18u),
+                fid, uint8_t(b), uint16_t(b * 18), DELTA_Q4, H, flags, 8u, out_wire);
+        }
+        return h64;
+    };
+
+    auto decode_frame_into_slot = [&](int write_slot, const std::vector<AlfPacket>& wire,
+                                      std::vector<uint8_t>& out_ack_mask, uint32_t& out_intra_sbs) -> uint64_t {
+        std::vector<QuantizedSuperblock> dec_sbs(N_SB);
+        dec_bank.invalidate_slot(write_slot);
+        AlfFrameRxTracker rx_trk{};
+        for (const auto& p : wire) {
+            ULLC_CHECK(decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, dec_sbs, &dec_bank, write_slot, &rx_trk));
+        }
+
+        out_intra_sbs = 0u;
+        std::vector<uint8_t>& dst_y = dec_slots[size_t(write_slot)];
+        for (int sby = 0; sby < SB_ROWS; ++sby) {
+            for (int sbx = 0; sbx < SB_COLS; ++sbx) {
+                const int sb_id = sby * SB_COLS + sbx;
+                ULLC_CHECK(dec_bank.state(write_slot, sb_id) == SuperblockCleanState::CleanConfirmed);
+                const QuantizedSuperblock& qsb = dec_sbs[size_t(sb_id)];
+                if (qsb.is_intra != 0u) ++out_intra_sbs;
+                const std::vector<uint8_t>& ref_y = dec_slots[size_t(qsb.ref_slot % kReferenceSlotCount)];
+                const int16_t mv_qpel[2] = {qsb.mv_diff_qpel[0], qsb.mv_diff_qpel[1]};
+                uint8_t pred[16 * 32]{};
+                if (!qsb.is_intra) {
+                    for (int sub = 0; sub < 2; ++sub) {
+                        obmc_luma_block_16x16_14b(ref_y.data(), W, H, W, sbx * 32 + sub * 16, sby * 16,
+                                                  0, 0, nullptr, nullptr,
+                                                  mv_qpel, mv_qpel, mv_qpel, mv_qpel, mv_qpel,
+                                                  false, pred + sub * 16, 32);
+                    }
+                }
+                for (int by = 0; by < 2; ++by) {
+                    for (int bx = 0; bx < 4; ++bx) {
+                        const int blk = by * 4 + bx;
+                        int16_t rc_ref[64], rec_ref[64];
+                        const uint16_t dq4 = static_cast<uint16_t>(DELTA_Q4 * 32u);
+                        for (int pos = 0; pos < 64; ++pos) {
+                            const uint8_t rk = rank_of_pos[pos];
+                            const uint32_t g = rk >> 2u;
+                            const uint32_t lane = (uint32_t(rk & 3u) << 3u) | uint32_t(blk);
+                            rc_ref[pos] = (g >= 8u) ? int16_t(0) : dequantize_centroid_q4(qsb.q[g * 32u + lane], dq4);
+                        }
+                        inverse_edct8x8(rc_ref, rec_ref, 8);
+                        for (int r = 0; r < 8; ++r) {
+                            for (int c = 0; c < 8; ++c) {
+                                const int y  = sby * 16 + by * 8 + r;
+                                const int x  = sbx * 32 + bx * 8 + c;
+                                const int pr = qsb.is_intra ? 128 : int(pred[(by * 8 + r) * 32 + (bx * 8 + c)]);
+                                dst_y[size_t(y * W + x)] = static_cast<uint8_t>(std::clamp(pr + int(rec_ref[r * 8 + c]), 0, 255));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        deblock_8x8_luma_normative(dst_y.data(), W, H, W, DELTA_Q4, H, H, &dec_bank, write_slot);
+
+        out_ack_mask.assign((N_SB + 7) / 8, 0u);
+        for (int sb = 0; sb < N_SB; ++sb) {
+            if (dec_bank.state(write_slot, sb) == SuperblockCleanState::CleanConfirmed) {
+                out_ack_mask[size_t(sb >> 3)] |= static_cast<uint8_t>(1u << (sb & 7));
+            }
+        }
+        return ReferenceSlotBank::fnv1a_hash64(dst_y);
+    };
+
+    int rr_cursor = -1;
+    std::vector<AlfPacket> wire;
+    std::vector<uint8_t> ack_mask;
+    uint32_t rx_intra_sbs = 0u;
+
+    // 1) Frame 1 (Anchor) -> Slot 0, confirmed via C(t)
+    const int s_f1 = enc_bank.select_write_slot(rr_cursor);
+    ULLC_CHECK(s_f1 == 0);
+    const uint64_t h_tx1 = encode_frame_into_slot(1u, /*is_intra=*/true, -1, s_f1, 0, 0, wire);
+    const uint64_t h_rx1 = decode_frame_into_slot(s_f1, wire, ack_mask, rx_intra_sbs);
+    ULLC_CHECK(h_tx1 == h_rx1 && rx_intra_sbs == uint32_t(N_SB));
+    ULLC_CHECK(enc_bank.confirm_slot_ack(s_f1, 1u, ack_mask, ReferenceSlotBank::fold_fnv1a_hash16(h_rx1), true));
+    ULLC_CHECK(enc_bank.pinned_clean_slot() == 0 && enc_bank.count_clean_confirmed_slots() == 1);
+
+    // 2) Frame 2 (Inter, ref=0) -> Slot 1, confirmed via C(t) -> Slot 1 becomes latest CleanConfirmed anchor!
+    const int s_f2 = enc_bank.select_write_slot(rr_cursor, enc_bank.pinned_clean_slot());
+    ULLC_CHECK(s_f2 == 1);
+    const uint64_t h_tx2 = encode_frame_into_slot(2u, /*is_intra=*/false, 0, s_f2, -4, -2, wire);
+    const uint64_t h_rx2 = decode_frame_into_slot(s_f2, wire, ack_mask, rx_intra_sbs);
+    ULLC_CHECK(h_tx2 == h_rx2 && rx_intra_sbs == 0u);
+    ULLC_CHECK(enc_bank.confirm_slot_ack(s_f2, 2u, ack_mask, ReferenceSlotBank::fold_fnv1a_hash16(h_rx2), true));
+    ULLC_CHECK(enc_bank.pinned_clean_slot() == 1 && enc_bank.last_confirmed_slot() == 1);
+
+    // 3) 60 consecutive frames (`fid = 3..62`, 1.00 s @ 60 fps) of TOTAL TWO-WAY `awdl0` RADIO BLACKOUT!
+    //    All forward video packets and all reverse C(t) packets are lost in the air.
+    //    `enc_bank` MUST cycle through `{2, 3, 4, 0}` and NEVER overwrite pinned Slot 1 (`fid = 2`)!
+    std::array<uint32_t, kReferenceSlotCount> blackout_writes{};
+    for (uint32_t fid = 3u; fid <= 62u; ++fid) {
+        const int ref_slot   = enc_bank.pinned_clean_slot();
+        ULLC_CHECK(ref_slot == 1);
+        const int write_slot = enc_bank.select_write_slot(rr_cursor, ref_slot);
+        ULLC_CHECK(write_slot != 1); // Pinned CleanConfirmed slot MUST NEVER be touched!
+        ++blackout_writes[size_t(write_slot)];
+        (void)encode_frame_into_slot(fid, /*is_intra=*/false, ref_slot, write_slot, -4, -2, wire);
+        ULLC_CHECK(enc_bank.pinned_clean_slot() == 1);
+        ULLC_CHECK(enc_bank.count_clean_confirmed_slots() == ((fid < 6u) ? 2 : 1));
+        ULLC_CHECK(enc_bank.slot_frame_id(1) == 2u);
+    }
+    ULLC_CHECK(blackout_writes[1] == 0u);
+    ULLC_CHECK(blackout_writes[0] == 15u && blackout_writes[2] == 15u &&
+               blackout_writes[3] == 15u && blackout_writes[4] == 15u);
+
+    // 4) Frame 63: VERY FIRST frame delivered after exiting the 60-frame AWDL blackout!
+    //    References pinned Slot 1 (`fid = 2`, temporal span `d = 61` frames) with 0 Intra/IDR SBs ->
+    //    MUST reconstruct with 0 Dirty SBs and 100% bit-exact 64-bit FNV-1a parity on the first frame!
+    const int ref_f63 = enc_bank.pinned_clean_slot();
+    ULLC_CHECK(ref_f63 == 1);
+    const int s_f63 = enc_bank.select_write_slot(rr_cursor, ref_f63);
+    ULLC_CHECK(s_f63 != 1);
+    const uint64_t h_tx63 = encode_frame_into_slot(63u, /*is_intra=*/false, ref_f63, s_f63, -4, -2, wire);
+    const uint64_t h_rx63 = decode_frame_into_slot(s_f63, wire, ack_mask, rx_intra_sbs);
+    ULLC_CHECK(rx_intra_sbs == 0u); // Strictly 0 IDR!
+    ULLC_CHECK(dec_bank.is_slot_fully_clean_confirmed(s_f63)); // 0 Dirty SBs!
+    ULLC_CHECK(h_tx63 == h_rx63); // Exact 0 LSB / 64-bit FNV-1a parity on Frame 63!
+
+    // Confirm corrupted hash16 is rejected safely without unpinning Slot 1, then confirm real C(t) ACK!
+    const uint16_t good_h16 = ReferenceSlotBank::fold_fnv1a_hash16(h_rx63);
+    // Verify 100-frame blackout immunity (`fid = 64..163`) after confirming Frame 63:
+    ULLC_CHECK(enc_bank.confirm_slot_ack(s_f63, 63u, ack_mask, good_h16, true));
+    ULLC_CHECK(enc_bank.pinned_clean_slot() == s_f63 && enc_bank.slot_frame_id(s_f63) == 63u);
+
+    for (uint32_t fid = 64u; fid <= 163u; ++fid) {
+        const int ws = enc_bank.select_write_slot(rr_cursor, s_f63);
+        ULLC_CHECK(ws != s_f63);
+        enc_bank.record_encoded_slot(ws, fid, 0x1234u);
+    }
+    ULLC_CHECK(enc_bank.pinned_clean_slot() == s_f63 && enc_bank.count_clean_confirmed_slots() == 1);
+
+    // Verify hash mismatch rejection on an unconfirmed slot preserves `s_f63` pinned!
+    const int bad_slot = (s_f63 + 1) % kReferenceSlotCount;
+    const uint32_t bad_fid = enc_bank.slot_frame_id(bad_slot);
+    ULLC_CHECK(!enc_bank.confirm_slot_ack(bad_slot, bad_fid, ack_mask, static_cast<uint16_t>(~0x1234u), true));
+    ULLC_CHECK(enc_bank.pinned_clean_slot() == s_f63);
+
+    // 5) Part B: Darwin 4-Socket Paired WMM (`SO_NET_SERVICE_TYPE` + `IP_TOS`) & Dual-Socket `C(t)` Poll
+    const NativeSocket pc_fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    ULLC_CHECK(pc_fd != kInvalidNativeSocket);
+    sockaddr_in pc_addr{};
+    pc_addr.sin_family      = AF_INET;
+    pc_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    pc_addr.sin_port        = 0;
+    ULLC_CHECK(::bind(pc_fd, reinterpret_cast<const sockaddr*>(&pc_addr), sizeof(pc_addr)) == 0);
+#if defined(_WIN32)
+    int pc_len = sizeof(pc_addr);
+#else
+    socklen_t pc_len = sizeof(pc_addr);
+#endif
+    ULLC_CHECK(::getsockname(pc_fd, reinterpret_cast<sockaddr*>(&pc_addr), &pc_len) == 0);
+    const uint16_t pc_port = ntohs(pc_addr.sin_port);
+
+    FixedDscpSocketBank darwin_tx{};
+    ULLC_CHECK(darwin_tx.open_connected("127.0.0.1", pc_port));
+    ULLC_CHECK(darwin_tx.canonical_ctrl_port() != 0u && darwin_tx.cs4_video_port() != 0u);
+    if constexpr (!FixedDscpSocketBank::uses_unified_cmsg_socket()) {
+        ULLC_CHECK(darwin_tx.canonical_ctrl_port() != darwin_tx.cs4_video_port());
+    }
+
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+    static constexpr std::array<int, 4> kExpectedSvc = {
+        NET_SERVICE_TYPE_BE, NET_SERVICE_TYPE_BK, NET_SERVICE_TYPE_VI, NET_SERVICE_TYPE_VO
+    };
+    static constexpr std::array<int, 4> kExpectedDscp = {0, 8, 32, 48};
+    for (size_t i = 0; i < 4u; ++i) {
+        const NativeSocket sfd = darwin_tx.socket_fd_by_index(i);
+        ULLC_CHECK(sfd != kInvalidNativeSocket);
+        int svc = -1, tos = -1;
+        socklen_t opt_len = sizeof(int);
+        ULLC_CHECK(::getsockopt(sfd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svc, &opt_len) == 0);
+        ULLC_CHECK(svc == kExpectedSvc[i]);
+        opt_len = sizeof(int);
+        ULLC_CHECK(::getsockopt(sfd, IPPROTO_IP, IP_TOS, &tos, &opt_len) == 0);
+        ULLC_CHECK(((tos >> 2) & 0x3F) == kExpectedDscp[i]);
+    }
+#endif
+
+    // Verify dual non-blocking `try_recv_ctrl` receives `C(t)` on BOTH `fd_cs6` (`canonical_ctrl_port`, LVSP mode)
+    // AND `fd_cs4` (`cs4_video_port`, signalless `U0_Base` fallback mode)!
+    for (int route = 0; route < 2; ++route) {
+        const uint16_t dst_cport = (route == 0) ? darwin_tx.canonical_ctrl_port() : darwin_tx.cs4_video_port();
+        sockaddr_in dst_c{};
+        dst_c.sin_family      = AF_INET;
+        dst_c.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst_c.sin_port        = htons(dst_cport);
+
+        UllcCtrlFeedbackWire fb_out{};
+        fb_out.acked_frame_id = 63u + uint32_t(route);
+        fb_out.stream_id      = 777u;
+        fb_out.acked_slot     = static_cast<uint8_t>(s_f63);
+        fb_out.tally_on_air   = 1u;
+        fb_out.clean_sb_count = N_SB;
+        uint8_t wire_c[48]{};
+        serialize_ctrl_feedback(fb_out, wire_c);
+        ULLC_CHECK(::sendto(pc_fd, reinterpret_cast<const char*>(wire_c), sizeof(wire_c), 0,
+                            reinterpret_cast<const sockaddr*>(&dst_c), sizeof(dst_c)) == 48);
+
+        uint8_t rx_buf[64]{};
+        uint8_t rx_dscp = 0xFFu;
+        size_t got = 0u;
+        for (int spin = 0; spin < 80 && got == 0u; ++spin) {
+            got = darwin_tx.try_recv_ctrl(rx_buf, sizeof(rx_buf), rx_dscp);
+            if (got == 0u) std::this_thread::sleep_for(std::chrono::microseconds(250));
+        }
+        ULLC_CHECK(got == 48u);
+        UllcCtrlFeedbackWire fb_in{};
+        ULLC_CHECK(parse_ctrl_feedback(rx_buf, got, fb_in));
+        ULLC_CHECK(fb_in.acked_frame_id == 63u + uint32_t(route) && fb_in.acked_slot == uint8_t(s_f63));
+    }
+
+    darwin_tx.close_all();
+    close_native_socket(pc_fd);
+    std::printf("[PASS] T31: test_t31_awdl_60frame_blackout_clean_slot_pinning_and_darwin_wmm (60f & 100f blackout pinned=OK, 1st-frame FNV-1a=0x%016llx, 0 IDR, Darwin WMM+dual C(t)=OK)\n",
+                static_cast<unsigned long long>(h_rx63));
+}
+
 } // namespace
 
 int main() {
@@ -2215,6 +2570,7 @@ int main() {
     test_t27_dynamic_epoch_and_720p_resolution_handover();
     test_t28_zero_reconfig_bound_port_handover();
     test_t29_multi_consumer_refcount_and_sub_ms_tally_promotion();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5 & GATE M5.2 (T01..T29) TESTS PASSED\n");
+    test_t31_awdl_60frame_blackout_clean_slot_pinning_and_darwin_wmm();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5, GATE M5.2 & GATE M6 (T01..T31) TESTS PASSED\n");
     return 0;
 }

@@ -142,7 +142,7 @@ if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT IOS)
   )
   target_link_libraries(ullc_tests PRIVATE ullc)
   if(MSVC)
-    target_compile_options(ullc_tests PRIVATE /W4 /WX /wd4324)
+    target_compile_options(ullc_tests PRIVATE /W4 /WX /wd4324 /wd4127)
   else()
     target_compile_options(ullc_tests PRIVATE -Wall -Wextra -Werror)
   endif()
@@ -267,7 +267,7 @@ if(WIN32 AND ULLC_BUILD_D3D11_RECEIVER)
       bench_gpu/host/test_d3d11_receiver_m5.cpp
     )
     if(MSVC)
-      target_compile_options(ullc_test_d3d11_m5 PRIVATE /W4 /WX /wd4324 /permissive-)
+      target_compile_options(ullc_test_d3d11_m5 PRIVATE /W4 /WX /wd4324 /wd4127 /permissive-)
     else()
       target_compile_options(ullc_test_d3d11_m5 PRIVATE -Wall -Wextra -Werror)
     endif()
@@ -301,4 +301,67 @@ elseif(UNIX AND NOT IOS)
   )
   target_compile_options(ullc_android_tx PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(ullc_android_tx PUBLIC ullc Threads::Threads)
+endif()
+
+# ==============================================================================
+# 9. Gate M6 Apple Metal MSL 2.4 Live Encoder (`ullc_metal_encoder`) & Test T30
+# ==============================================================================
+if(APPLE)
+  set(_ULLC_METAL_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/libullc/src/metal/ullc_encoder_v12_2.metal")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ULLC_METAL_SHADER_SRC}")
+  file(READ "${_ULLC_METAL_SHADER_SRC}" _ULLC_MSL_BODY)
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/ullc_encoder_v12_2_msl.inc"
+       "R\"ULLCMSL(\n${_ULLC_MSL_BODY}\n)ULLCMSL\"\n")
+
+  add_library(ullc_metal_encoder STATIC
+    libullc/src/metal/ullc_metal_encoder.mm
+  )
+  add_library(ULLC::metal_encoder ALIAS ullc_metal_encoder)
+  set_target_properties(ullc_metal_encoder PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(ullc_metal_encoder
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libullc/include>
+    PRIVATE
+      "${CMAKE_CURRENT_BINARY_DIR}/generated"
+  )
+  target_compile_options(ullc_metal_encoder PRIVATE -fobjc-arc -Wall -Wextra -Werror)
+  target_link_libraries(ullc_metal_encoder PUBLIC
+    ullc
+    "-framework Metal"
+    "-framework CoreVideo"
+    "-framework Foundation"
+  )
+
+  add_library(ullc_ios_tx STATIC
+    libullc/src/transmitter/ios_live_tx.mm
+  )
+  add_library(ULLC::ios_tx ALIAS ullc_ios_tx)
+  set_target_properties(ullc_ios_tx PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(ullc_ios_tx PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libullc/include>
+  )
+  target_compile_options(ullc_ios_tx PRIVATE -fobjc-arc -Wall -Wextra -Werror)
+  set(_ULLC_IOS_TX_LIBS
+    ullc_metal_encoder
+    "-framework CoreMedia"
+    "-framework CoreVideo"
+    "-framework Foundation"
+  )
+  if(IOS)
+    list(APPEND _ULLC_IOS_TX_LIBS "-framework CoreMotion")
+  endif()
+  target_link_libraries(ullc_ios_tx PUBLIC ${_ULLC_IOS_TX_LIBS})
+
+  if(ULLC_BUILD_TESTS AND NOT IOS)
+    add_executable(ullc_test_metal_m6
+      bench_gpu/host/test_metal_encoder_m6.mm
+    )
+    target_compile_options(ullc_test_metal_m6 PRIVATE -fobjc-arc -Wall -Wextra -Werror)
+    target_link_libraries(ullc_test_metal_m6 PRIVATE ullc_ios_tx)
+    add_test(
+      NAME ullc_test_metal_m6
+      COMMAND ullc_test_metal_m6 --shader "${_ULLC_METAL_SHADER_SRC}" --full-selftest
+    )
+  endif()
 endif()

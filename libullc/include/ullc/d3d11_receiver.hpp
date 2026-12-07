@@ -202,6 +202,10 @@ public:
     // Updates camera's confirmed transmitted frame count from LVSP control channel for Firewall / AP-Isolation detection
     void notify_lvsp_camera_tx_frames(uint64_t tx_frames_sent) noexcept;
 
+    // Gate M6 §2.3: Pins reverse `QoS2 CS6 C(t)` routing to the camera's canonical control port (`LVSP_ULLC_START_ACK`)
+    // so 4-socket Darwin `FixedDscpSocketBank` U2 (CS0) / U1 (CS1) source ports can never hijack `ctrl_peer`!
+    void notify_camera_ctrl_port(uint16_t canonical_ctrl_port) noexcept;
+
     bool is_primary() const noexcept;
     uint16_t bound_udp_port() const noexcept;
     uint32_t ring_generation() const noexcept;

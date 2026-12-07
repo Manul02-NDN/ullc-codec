@@ -608,6 +608,21 @@ public:
                 }
             }
 #else
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+            // Gate M6 §2.2: Public XNU `SO_NET_SERVICE_TYPE` + BSD `IP_TOS` paired WMM classification
+            // for AppleBCMWLANCore (App Store safe, zero private `sendmsg_x` SPI!):
+            //   fds_[0]: NET_SERVICE_TYPE_BE + DSCP 0  (CS0) — non-reference U2
+            //   fds_[1]: NET_SERVICE_TYPE_BK + DSCP 8  (CS1) — background U1 in PreviewOffAir
+            //   fds_[2]: NET_SERVICE_TYPE_VI + DSCP 32 (CS4) — main video U0 + U1 + ProactiveFEC
+            //   fds_[3]: NET_SERVICE_TYPE_VO + DSCP 48 (CS6) — canonical_ctrl_port() for C(t) & NACK
+            static constexpr std::array<int, 4> kAppleNetSvc = {
+                NET_SERVICE_TYPE_BE,
+                NET_SERVICE_TYPE_BK,
+                NET_SERVICE_TYPE_VI,
+                NET_SERVICE_TYPE_VO
+            };
+            (void)::setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &kAppleNetSvc[i], sizeof(kAppleNetSvc[i]));
+#endif
             const int tos = static_cast<int>(kDscp[i]) << 2;
             (void)::setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 #endif
@@ -619,6 +634,7 @@ public:
             fds_[i] = fd;
         }
         enable_recvtos_on_ctrl(fds_[3]);
+        enable_recvtos_on_ctrl(fds_[2]);
         ctrl_port_ = query_local_port(fds_[3]);
         return true;
 #endif
@@ -645,7 +661,15 @@ public:
     }
 
     NativeSocket canonical_ctrl_fd()   const noexcept { return fds_[3]; }
+    NativeSocket socket_fd_by_index(size_t idx) const noexcept { return (idx < 4u) ? fds_[idx] : kInvalidNativeSocket; }
     uint16_t     canonical_ctrl_port() const noexcept { return ctrl_port_; }
+    uint16_t     cs4_video_port()      const noexcept {
+#if defined(__linux__)
+        return ctrl_port_;
+#else
+        return query_local_port(fds_[2]);
+#endif
+    }
     int          actual_sndbuf_bytes() const noexcept { return actual_sndbuf_; }
     size_t       syscalls_made()       const noexcept { return syscalls_; }
 
@@ -705,36 +729,49 @@ public:
 #endif
     }
 
-    // Non-blocking poll for incoming `C(t) / NACK` feedback datagram on `canonical_ctrl_fd()`, extracting `rx_dscp`.
+    // Non-blocking poll for incoming `C(t) / NACK` feedback datagram:
+    //   - Polls `fds_[3]` (`canonical_ctrl_fd()`, `CS6 / VO`) first.
+    //   - On 4-socket Darwin (`__APPLE__`), also non-blockingly polls `fds_[2]` (`fd_cs4`, `CS4 / VI`) so
+    //     signalless receivers locking onto `U0_Base` source port deliver `C(t)` with 100% reliability!
     size_t try_recv_ctrl(uint8_t* out_buf, size_t cap, uint8_t& out_rx_dscp) noexcept {
         out_rx_dscp = 0u;
-        const NativeSocket fd = fds_[3];
-        if (fd == kInvalidNativeSocket) return 0u;
 #if defined(_WIN32)
-        const int rc = ::recv(fd, reinterpret_cast<char*>(out_buf), static_cast<int>(cap), 0);
-        return (rc > 0) ? static_cast<size_t>(rc) : 0u;
-#else
-        iovec iov{out_buf, cap};
-        alignas(8) uint8_t cbuf[128]{};
-        msghdr msg{};
-        msg.msg_iov        = &iov;
-        msg.msg_iovlen     = 1;
-        msg.msg_control    = cbuf;
-        msg.msg_controllen = sizeof(cbuf);
-        const ssize_t rc = ::recvmsg(fd, &msg, MSG_DONTWAIT);
-        if (rc <= 0) return 0u;
-        for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
-#if defined(IP_RECVTOS)
-            if (cm->cmsg_level == IPPROTO_IP && (cm->cmsg_type == IP_RECVTOS
-#if defined(IP_TOS)
-                || cm->cmsg_type == IP_TOS
-#endif
-            )) {
-                out_rx_dscp = static_cast<uint8_t>((*reinterpret_cast<const uint8_t*>(CMSG_DATA(cm))) >> 2u);
-            }
-#endif
+        const std::array<NativeSocket, 2> poll_fds = {fds_[3], fds_[2]};
+        for (NativeSocket fd : poll_fds) {
+            if (fd == kInvalidNativeSocket) continue;
+            const int rc = ::recv(fd, reinterpret_cast<char*>(out_buf), static_cast<int>(cap), 0);
+            if (rc > 0) return static_cast<size_t>(rc);
         }
-        return static_cast<size_t>(rc);
+        return 0u;
+#else
+        const std::array<NativeSocket, 2> poll_fds = {fds_[3], fds_[2]};
+        const size_t n_poll = uses_unified_cmsg_socket() ? 1u : 2u;
+        for (size_t k = 0u; k < n_poll; ++k) {
+            const NativeSocket fd = poll_fds[k];
+            if (fd == kInvalidNativeSocket) continue;
+            iovec iov{out_buf, cap};
+            alignas(8) uint8_t cbuf[128]{};
+            msghdr msg{};
+            msg.msg_iov        = &iov;
+            msg.msg_iovlen     = 1;
+            msg.msg_control    = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+            const ssize_t rc = ::recvmsg(fd, &msg, MSG_DONTWAIT);
+            if (rc <= 0) continue;
+            for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
+#if defined(IP_RECVTOS)
+                if (cm->cmsg_level == IPPROTO_IP && (cm->cmsg_type == IP_RECVTOS
+#if defined(IP_TOS)
+                    || cm->cmsg_type == IP_TOS
+#endif
+                )) {
+                    out_rx_dscp = static_cast<uint8_t>((*reinterpret_cast<const uint8_t*>(CMSG_DATA(cm))) >> 2u);
+                }
+#endif
+            }
+            return static_cast<size_t>(rc);
+        }
+        return 0u;
 #endif
     }
 
@@ -854,6 +891,9 @@ private:
     std::array<QOS_FLOWID, 4>   qos_flows_{0, 0, 0, 0};
 #endif
 };
+
+// Canonical 4-socket Darwin/Win32 DSCP bank alias (`BE/BK/VI/VO` + `IP_TOS` on `__APPLE__`)
+using FixedDscpSocketBank = ConnectedDscpTransport;
 
 // Clock-Drift-Compensated Sliding Lower-Envelope One-Way Queueing Delay Estimator (`Audit §3`, `T24`):
 class OneWayDelayEnvelope {

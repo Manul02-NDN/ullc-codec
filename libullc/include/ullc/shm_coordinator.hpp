@@ -258,6 +258,8 @@ struct alignas(64) UllcShmRingLayout {
     std::array<std::atomic<uint32_t>, kMaxConsumers> consumer_pids{}; // Refcounted live PIDs (`LVSP_ULLC_STOP` sent iff drops to 0!)
     std::atomic<uint64_t> lvsp_confirmed_tx_frames{0ull};  // Updated by LVSP control loop for Firewall/AP-Isolation detector
     std::atomic<uint64_t> lvsp_session_start_ns{0ull};
+    std::atomic<uint16_t> camera_ctrl_port{0u};            // Gate M6 §2.3: Canonical Darwin/Android camera control port from LVSP
+    uint16_t              reserved_ctrl_pad   = 0u;
 
     std::array<UllcSharedGpuSlot, kSlotCount> slots{};
 
