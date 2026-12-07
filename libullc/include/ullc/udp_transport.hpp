@@ -321,7 +321,7 @@ public:
     Win32UdpIocpRxPool& operator=(const Win32UdpIocpRxPool&) = delete;
     ~Win32UdpIocpRxPool() { close(); }
 
-    bool open(uint16_t listen_port, int rcvbuf_bytes = 4 * 1024 * 1024) noexcept {
+    bool open(uint16_t listen_port, int rcvbuf_bytes = 4 * 1024 * 1024, bool exclusive_port = false) noexcept {
         close();
         ensure_winsock_initialized();
 
@@ -331,7 +331,13 @@ public:
         disable_win32_udp_connreset(sock_);
 
         const BOOL one = TRUE;
-        (void)::setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        if (exclusive_port) {
+#ifdef SO_EXCLUSIVEADDRUSE
+            (void)::setsockopt(sock_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
+#endif
+        } else {
+            (void)::setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        }
         (void)::setsockopt(sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf_bytes), sizeof(rcvbuf_bytes));
         if (::setsockopt(sock_, IPPROTO_IP, IP_RECVTOS, reinterpret_cast<const char*>(&one), sizeof(one)) == 0) {
             has_recvtos_ = true;
@@ -453,6 +459,12 @@ public:
         const int rc = ::sendto(sock_, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
                                 reinterpret_cast<const sockaddr*>(&peer_ctrl_addr), sizeof(peer_ctrl_addr));
         return rc == static_cast<int>(len);
+    }
+
+    void wake() noexcept {
+        if (iocp_ != nullptr) {
+            (void)::PostQueuedCompletionStatus(iocp_, 0, 0, nullptr);
+        }
     }
 
     bool has_recvtos() const noexcept { return has_recvtos_; }

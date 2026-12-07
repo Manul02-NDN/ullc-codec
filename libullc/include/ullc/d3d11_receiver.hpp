@@ -98,34 +98,49 @@ inline bool parse_ctrl_feedback(const uint8_t* b, size_t len, UllcCtrlFeedbackWi
 #if defined(_WIN32)
 
 struct UllcD3d11ReceiverConfig {
-    uint16_t    listen_port          = 51230u;
+    uint16_t    listen_port          = 0u;     // 0 = Auto-allocate free port from Windows Firewall pool `51220..51235`!
     uint16_t    stream_id            = 1u;
     uint32_t    width                = 1920u;
     uint32_t    visible_height       = 1080u;
-    uint64_t    obs_required_luid    = 0ull;  // Set by `obs-lanvid` from `gs_get_device_obj()` AdapterLuid!
-    bool        is_obs_host          = false; // True when running inside `obs64.exe`
+    uint64_t    obs_required_luid    = 0ull;   // Set by `obs-lanvid` from `gs_get_device_obj()` AdapterLuid!
+    bool        is_obs_host          = false;  // True when running inside `obs64.exe`
     uint32_t    rans_worker_threads  = 4u;
-    bool        compute_slot_hash    = false; // Readback 64-bit FNV-1a for live audit mode
+    bool        compute_slot_hash    = false;  // Readback 64-bit FNV-1a for live audit mode
     std::string shm_tag_suffix{};
 };
 
 struct UllcD3d11ReceiverStats {
-    bool     is_primary           = false;
-    uint32_t takeover_events      = 0u;
-    double   last_takeover_ms     = 0.0;
-    uint64_t adapter_luid         = 0ull;
-    uint64_t rx_packets           = 0ull;
-    uint64_t fec_recovered_pkts   = 0ull;
-    uint64_t frames_reconstructed = 0ull;
-    uint64_t ctrl_cs6_sent        = 0ull;
-    bool     qos2_cs6_active      = false;
-    double   last_gpu_recon_us    = 0.0;
-    double   last_rans_dec_us     = 0.0;
-    uint32_t last_clean_sbs       = 0u;
-    uint32_t active_tdma_hold_us  = 0u;
-    uint8_t  effective_tally      = 0u; // 0=PreviewOffAir, 1=ProgramOnAir
-    uint64_t last_slot_fnv1a64    = 0ull;
-    uint64_t frame_event_signals  = 0ull;
+    bool     is_primary                    = false;
+    uint16_t bound_udp_port                = 0u;
+    uint32_t active_consumers              = 0u;
+    uint32_t ring_generation               = 1u;
+    uint32_t frame_width                   = 1920u;
+    uint32_t frame_height                  = 1080u;
+    uint8_t  epoch_id                      = 0u;
+    uint8_t  thermal_level                 = 0u;
+    bool     firewall_or_isolation_blocked = false;
+    uint32_t takeover_events               = 0u;
+    double   last_takeover_ms              = 0.0;
+    uint64_t adapter_luid                  = 0ull;
+    uint64_t rx_packets                    = 0ull;
+    uint64_t fec_recovered_pkts            = 0ull;
+    uint64_t frames_reconstructed          = 0ull;
+    uint64_t ctrl_cs6_sent                 = 0ull;
+    uint64_t urgent_tally_c_sent           = 0ull;
+    bool     qos2_cs6_active               = false;
+    double   measured_fps                  = 0.0;
+    double   wire_mbps                     = 0.0;
+    double   qdel_p99_ms                   = 0.0;
+    double   cam_t_hal_p50_ms              = 42.86;
+    double   estimated_photon_to_obs_ms    = 73.6;
+    double   last_gpu_recon_us             = 0.0;
+    double   last_rans_dec_us              = 0.0;
+    uint32_t last_clean_sbs                = 0u;
+    uint32_t total_sbs                     = 4080u;
+    uint32_t active_tdma_hold_us           = 0u;
+    uint8_t  effective_tally               = 0u; // 0=PreviewOffAir, 1=ProgramOnAir
+    uint64_t last_slot_fnv1a64             = 0ull;
+    uint64_t frame_event_signals           = 0ull;
 };
 
 class UllcD3d11ReceiverEngine {
@@ -172,8 +187,25 @@ public:
     bool start(const UllcD3d11ReceiverConfig& cfg);
     void stop();
 
-    // Updates OBS Program/Preview Tally state in shared `Local\LanVidTdmaTable` (`obs_level`: 0=Standby, 1=Preview, 2=Program)
+    // Stops receiver and returns `true` STRICTLY if this process was the LAST remaining local consumer
+    // in `consumer_pids[4]` (caller should send `LVSP_ULLC_STOP` to the camera ONLY when `true`!).
+    bool stop_and_check_last_consumer();
+
+    // Updates OBS Program/Preview Tally state in shared `Local\LanVidTdmaTable` (`obs_level`: 0=Standby, 1=Preview, 2=Program).
+    // When `obs_level == 2` (`Preview -> Program`), wakes Primary immediately to emit out-of-band `QoS2 CS6 C(t)` in `< 1 ms`!
     void set_obs_tally_state(uint8_t obs_level) noexcept;
+
+    // Called on out-of-band `LVSP_ULLC_EPOCH_INFO` from camera (lens switch, thermal status, t_hal update, or resolution change)
+    void notify_epoch_info(uint8_t epoch_id, uint32_t width, uint32_t height,
+                           uint8_t thermal_level = 0u, uint32_t cam_t_hal_p50_us = 0u) noexcept;
+
+    // Updates camera's confirmed transmitted frame count from LVSP control channel for Firewall / AP-Isolation detection
+    void notify_lvsp_camera_tx_frames(uint64_t tx_frames_sent) noexcept;
+
+    bool is_primary() const noexcept;
+    uint16_t bound_udp_port() const noexcept;
+    uint32_t ring_generation() const noexcept;
+    uint32_t active_consumer_count() noexcept;
 
     // Zero-copy consumer query (works identically whether this instance is Primary OR Secondary!):
     // Returns true if a newer frame (`frame_seq > min_seq_exclusive`) is ready in the 3-slot DXGI shared ring.

@@ -205,19 +205,33 @@ double pct(std::vector<double> v, double p) {
     return v[std::min<size_t>(v.size() - 1u, static_cast<size_t>((p / 100.0) * double(v.size())))];
 }
 
-int run_child_primary_mode(uint16_t port, uint16_t stream_id) {
+int run_child_primary_mode(uint16_t port, uint16_t stream_id, const char* suffix = "m5kill") {
     UllcD3d11ReceiverEngine eng{};
     UllcD3d11ReceiverConfig cfg{};
     cfg.listen_port    = port;
     cfg.stream_id      = stream_id;
     cfg.width          = 1920u;
     cfg.visible_height = 1080u;
-    cfg.shm_tag_suffix = "m5kill";
+    cfg.shm_tag_suffix = suffix ? suffix : "m5kill";
     if (!eng.start(cfg)) return 2;
     // Stay alive until forcibly killed (`TerminateProcess`) by parent harness!
     while (true) {
         ::Sleep(100);
     }
+}
+
+int run_child_consumer_wait_mode(uint16_t stream_id, const char* suffix, int hold_ms) {
+    UllcD3d11ReceiverEngine eng{};
+    UllcD3d11ReceiverConfig cfg{};
+    cfg.listen_port    = 0u;
+    cfg.stream_id      = stream_id;
+    cfg.width          = 1920u;
+    cfg.visible_height = 1080u;
+    cfg.shm_tag_suffix = suffix ? suffix : "m52_t29";
+    if (!eng.start(cfg)) return 2;
+    ::Sleep(static_cast<DWORD>(std::max(50, hold_ms)));
+    const bool was_last = eng.stop_and_check_last_consumer();
+    return was_last ? 10 : 20; // 20 = NOT last consumer (still >= 1 alive!), 10 = WAS last consumer
 }
 
 int run_coexist_monitor_mode(const char* monitor_exe_path) {
@@ -465,7 +479,14 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--child-primary") == 0 && i + 2 < argc) {
             const auto port = static_cast<uint16_t>(std::atoi(argv[i + 1]));
             const auto sid  = static_cast<uint16_t>(std::atoi(argv[i + 2]));
-            return run_child_primary_mode(port, sid);
+            const char* sfx = (i + 3 < argc) ? argv[i + 3] : "m5kill";
+            return run_child_primary_mode(port, sid, sfx);
+        }
+        if (std::strcmp(argv[i], "--child-consumer-wait") == 0 && i + 3 < argc) {
+            const auto sid = static_cast<uint16_t>(std::atoi(argv[i + 1]));
+            const char* sfx = argv[i + 2];
+            const int hold_ms = std::atoi(argv[i + 3]);
+            return run_child_consumer_wait_mode(sid, sfx, hold_ms);
         }
         if (std::strcmp(argv[i], "--coexist-monitor") == 0 && i + 1 < argc) {
             return run_coexist_monitor_mode(argv[i + 1]);
@@ -775,6 +796,334 @@ int main(int argc, char** argv) {
 
     std::printf("[PASS] Kill-Failover Gate: Primary `TerminateProcess` -> Secondary WAIT_ABANDONED Socket Takeover=%.2f ms (<= 25 ms!), First Reconstructed GPU Frame=%.2f ms, Crashes=0\n",
                 socket_takeover_ms, first_new_frame_ms);
+
+    // ==========================================================================
+    // 4) Gate M5.2 T27: Dynamic Epoch & Resolution Handover (1080p ep1 -> 720p ep2 -> 1080p ep3)
+    //    Active Primary + Secondary on Radeon RX 570, automatic KMT reopen via
+    //    `ring_generation`, and 0 LSB bit-exact GPU == CPU slot match across all 3 phases!
+    // ==========================================================================
+    {
+        constexpr uint16_t kSidT27 = 2701u;
+        UllcD3d11ReceiverEngine pri_rx{}, sec_rx{};
+        UllcD3d11ReceiverConfig pcfg{};
+        pcfg.listen_port       = 0u; // Auto-allocate from 51220..51235 firewall pool!
+        pcfg.stream_id         = kSidT27;
+        pcfg.width             = 1920u;
+        pcfg.visible_height    = 1080u;
+        pcfg.shm_tag_suffix    = "m52_t27";
+        pcfg.compute_slot_hash = true;
+        if (!pri_rx.start(pcfg)) {
+            std::fprintf(stderr, "[FAIL] T27 Primary start() failed!\n");
+            return 1;
+        }
+        const uint16_t pool_port = pri_rx.bound_udp_port();
+        if (pool_port < kUllcFirewallPortMin || pool_port > kUllcFirewallPortMax) {
+            std::fprintf(stderr, "[FAIL] T27 bound_udp_port %u outside [51220..51235]!\n", unsigned(pool_port));
+            return 1;
+        }
+        UllcD3d11ReceiverConfig scfg27 = pcfg;
+        scfg27.compute_slot_hash = false;
+        if (!sec_rx.start(scfg27) || sec_rx.stats().is_primary) {
+            std::fprintf(stderr, "[FAIL] T27 Secondary start() failed or wrongly claimed Primary!\n");
+            return 1;
+        }
+
+        ConnectedDscpTransport tx27{};
+        (void)tx27.open_connected("127.0.0.1", pool_port);
+        EwRlcEncoder fec27{};
+
+        struct Phase27 { uint8_t ep; bool p720; int w; int vh; int ah; int bh; uint16_t stride; uint16_t tail; };
+        const Phase27 phs[3] = {
+            {1u, false, 1920, 1080, 1088, kDefaultBatchHeightPx, 540u, 300u},
+            {2u, true,  1280,  720,  720, 96,                    240u, 120u},
+            {3u, false, 1920, 1080, 1088, kDefaultBatchHeightPx, 540u, 300u},
+        };
+        uint64_t sec_seen_seq = 0ull;
+        uint32_t prev_ring_gen = 0u;
+        uint32_t kmt_reopens = 0u;
+
+        for (int p = 0; p < 3; ++p) {
+            const auto& ph = phs[p];
+            const int sbc = ph.w / 32, sbr = ph.ah / 16, tot_sb = sbc * sbr;
+            std::vector<QuantizedSuperblock> ph_sbs(size_t(tot_sb));
+            ReferenceSlotBank cpu_bank(ph.w, ph.ah);
+            std::array<std::vector<uint8_t>, 5> cy, ccb, ccr;
+            for (size_t s = 0; s < 5u; ++s) {
+                cy[s].assign(size_t(ph.w * ph.ah), 128u);
+                ccb[s].assign(size_t((ph.w / 2) * (ph.ah / 2)), 128u);
+                ccr[s].assign(size_t((ph.w / 2) * (ph.ah / 2)), 128u);
+            }
+
+            // Send 1 Anchor frame (`slot 0`) + 1 Inter frame (`slot 1`) in this epoch/resolution
+            for (int f = 0; f < 2; ++f) {
+                const bool is_anc = (f == 0);
+                const uint32_t fid = uint32_t(p * 10 + f + 1);
+                const uint32_t dst_slot = is_anc ? 0u : 1u;
+                const uint16_t dq4 = 112u;
+                const int eff_y = is_anc ? -1 : 32;
+                for (int i = 0; i < tot_sb; ++i) {
+                    ph_sbs[size_t(i)] = QuantizedSuperblock{};
+                    ph_sbs[size_t(i)].is_intra = is_anc ? 1u : 0u;
+                    ph_sbs[size_t(i)].ref_slot = 0u;
+                    cpu_bank.set_state_direct(int(dst_slot), i, SuperblockCleanState::CleanConfirmed);
+                    for (int g = 0; g < 12; ++g) {
+                        ph_sbs[size_t(i)].q[g * 32 + (i & 15)] = static_cast<int16_t>(((i + g + p * 3 + f) % 13) - 6);
+                    }
+                }
+                reconstruct_frame_cpu_normative(ph.w, ph.ah, ph_sbs, cpu_bank, dst_slot, 0u,
+                                                dq4, ph.bh, eff_y, false, true, cy, ccb, ccr);
+                const uint64_t exp_y_fnv = ReferenceSlotBank::fnv1a_hash64(cy[dst_slot]);
+
+                const uint64_t seq_before_send = pri_rx.stats().frames_reconstructed;
+                uint8_t hello[20]{};
+                hello[0] = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u;
+                hello[4] = uint8_t(kSidT27); hello[5] = uint8_t(kSidT27 >> 8u);
+                const uint16_t cp = tx27.canonical_ctrl_port();
+                hello[6] = uint8_t(cp); hello[7] = uint8_t(cp >> 8u);
+                hello[10] = static_cast<uint8_t>(0x80u | dst_slot);
+                hello[11] = static_cast<uint8_t>(fid & 0xFFu);
+                (void)tx27.send_one(hello, sizeof(hello), 48u);
+
+                fec27.reset_frame(fid);
+                std::vector<AlfPacket> pkts;
+                std::vector<EwRlcRepairPacket> reps;
+                const uint8_t flg = pack_alf_flags(is_anc, SubbandLayer::L0_Base, 7u, false, true);
+                for (uint8_t b = 0u; b < 8u; ++b) {
+                    const uint16_t sb0 = static_cast<uint16_t>(b * ph.stride);
+                    const uint16_t cnt = (b == 7u) ? ph.tail : ph.stride;
+                    pkts.clear();
+                    reps.clear();
+                    encode_batch_rans4_alf({&ph_sbs[sb0], cnt}, fid, b, sb0, dq4, int16_t(eff_y), flg, 8u, pkts);
+                    for (auto& pkt : pkts) stamp_alf_epoch_and_res(pkt, ph.ep, ph.p720);
+                    fec27.encode_batch(pkts, fid, kSidT27, b, (b == 7u), reps);
+                    for (const auto& pkt : pkts) (void)tx27.send_one(pkt.bytes.data(), pkt.size, 32u);
+                    for (const auto& rp : reps)  (void)tx27.send_one(rp.bytes.data(), rp.size, 32u);
+                }
+
+                UllcSharedGpuSlot sec_slot{};
+                const uint64_t dl = mono_ns() + 1'500'000'000ULL;
+                while (mono_ns() < dl) {
+                    if (pri_rx.stats().frames_reconstructed > seq_before_send &&
+                        sec_rx.acquire_latest_shared_frame(sec_seen_seq, sec_slot) &&
+                        sec_slot.protocol_frame_id == fid) {
+                        sec_seen_seq = sec_slot.frame_seq;
+                        break;
+                    }
+                    ::Sleep(1);
+                }
+                const auto pst = pri_rx.stats();
+                if (sec_slot.protocol_frame_id != fid || int(sec_slot.width) != ph.w || int(sec_slot.height) != ph.vh) {
+                    std::fprintf(stderr, "[FAIL] T27 phase %d f=%d Secondary did not receive %dx%d frame!\n", p, f, ph.w, ph.vh);
+                    return 1;
+                }
+                if (pst.last_slot_fnv1a64 != exp_y_fnv) {
+                    std::fprintf(stderr, "[FAIL] T27 phase %d f=%d 0-LSB hash mismatch: GPU=0x%016llX vs CPU=0x%016llX\n",
+                                 p, f, static_cast<unsigned long long>(pst.last_slot_fnv1a64),
+                                 static_cast<unsigned long long>(exp_y_fnv));
+                    return 1;
+                }
+                const uint32_t slot_gen = (sec_slot.flags >> 16u) & 0xFFFFu;
+                if (f == 0) {
+                    if (p > 0 && slot_gen <= prev_ring_gen) {
+                        std::fprintf(stderr, "[FAIL] T27 ring_generation did not advance (%u -> %u)!\n", prev_ring_gen, slot_gen);
+                        return 1;
+                    }
+                    prev_ring_gen = slot_gen;
+                    ComPtr<ID3D11Texture2D> reopened_tex;
+                    if (FAILED(consumer_dev->OpenSharedResource(
+                            reinterpret_cast<HANDLE>(static_cast<uintptr_t>(sec_slot.dxgi_shared_handle)),
+                            __uuidof(ID3D11Texture2D),
+                            reinterpret_cast<void**>(reopened_tex.GetAddressOf()))) || !reopened_tex) {
+                        std::fprintf(stderr, "[FAIL] T27 Secondary OpenSharedResource failed on ring_gen=%u!\n", slot_gen);
+                        return 1;
+                    }
+                    D3D11_TEXTURE2D_DESC rdesc{};
+                    reopened_tex->GetDesc(&rdesc);
+                    if (int(rdesc.Width) != ph.w || int(rdesc.Height) != ph.vh) {
+                        std::fprintf(stderr, "[FAIL] T27 Reopened KMT texture size %ux%u != %dx%d!\n",
+                                     rdesc.Width, rdesc.Height, ph.w, ph.vh);
+                        return 1;
+                    }
+                    ++kmt_reopens;
+                }
+            }
+        }
+        sec_rx.stop();
+        pri_rx.stop();
+        std::printf("[PASS] T27 (Dynamic Epoch & Resolution Handover): 1080p(ep1) -> 720p(ep2) -> 1080p(ep3) on :%u, KMT reopens=%u, ring_gen=%u, 0 LSB diff!\n",
+                    unsigned(pool_port), kmt_reopens, prev_ring_gen);
+    }
+
+    // ==========================================================================
+    // 5) Gate M5.2 T28: Zero-Reconfig Auto-Pool `bound_udp_port` Handover (< 25 ms)
+    // ==========================================================================
+    {
+        constexpr uint16_t kSidT28 = 2802u;
+        char cmd28[512]{};
+        // Pass port=0 so child Primary auto-selects from [51220..51235] and publishes `bound_udp_port` into SHM!
+        std::snprintf(cmd28, sizeof(cmd28), "\"%s\" --child-primary 0 %u m52_t28", exe_path, unsigned(kSidT28));
+        STARTUPINFOA si28{};
+        si28.cb = sizeof(si28);
+        PROCESS_INFORMATION pi28{};
+        if (!::CreateProcessA(nullptr, cmd28, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si28, &pi28)) {
+            std::fprintf(stderr, "[FAIL] T28 spawn child Primary failed!\n");
+            return 1;
+        }
+        ::Sleep(250);
+
+        UllcD3d11ReceiverEngine sec28{};
+        UllcD3d11ReceiverConfig cfg28{};
+        cfg28.listen_port    = 0u; // Secondary discovers Primary's `bound_udp_port` exclusively via SHM!
+        cfg28.stream_id      = kSidT28;
+        cfg28.width          = W;
+        cfg28.visible_height = VH;
+        cfg28.shm_tag_suffix = "m52_t28";
+        if (!sec28.start(cfg28)) {
+            ::TerminateProcess(pi28.hProcess, 9);
+            std::fprintf(stderr, "[FAIL] T28 Secondary start() failed!\n");
+            return 1;
+        }
+        const uint16_t auto_port = sec28.bound_udp_port();
+        if (auto_port < kUllcFirewallPortMin || auto_port > kUllcFirewallPortMax || sec28.stats().is_primary) {
+            ::TerminateProcess(pi28.hProcess, 9);
+            std::fprintf(stderr, "[FAIL] T28 invalid inherited port=%u or Secondary claimed Primary!\n", unsigned(auto_port));
+            return 1;
+        }
+
+        std::atomic<bool> stop28{false};
+        std::thread tx28_thr([&]() {
+            ConnectedDscpTransport tx{};
+            (void)tx.open_connected("127.0.0.1", auto_port); // NEVER reconfigured!
+            EwRlcEncoder fec{};
+            std::vector<AlfPacket> pkts;
+            std::vector<EwRlcRepairPacket> reps;
+            uint32_t fid = 1u;
+            while (!stop28.load(std::memory_order_acquire)) {
+                for (uint8_t b = 0u; b < 8u; ++b) {
+                    const uint16_t sb0 = static_cast<uint16_t>(b * 540u);
+                    const uint16_t cnt = (b == 7u) ? 300u : 540u;
+                    pkts.clear();
+                    encode_batch_rans4_alf({&frame_sbs[sb0], cnt}, fid, b, sb0, 128u, 160, 0u, 8u, pkts);
+                    for (auto& p : pkts) stamp_alf_epoch_and_res(p, 1u, false);
+                    fec.encode_batch(pkts, fid, kSidT28, b, b == 7u, reps);
+                    for (const auto& p : pkts) (void)tx.send_one(p.bytes.data(), p.size, 32u);
+                    for (const auto& r : reps) (void)tx.send_one(r.bytes.data(), r.size, 32u);
+                }
+                ++fid;
+                ::Sleep(8);
+            }
+        });
+
+        UllcSharedGpuSlot sl_pre{};
+        const uint64_t wdl = mono_ns() + 2'500'000'000ULL;
+        while (mono_ns() < wdl) {
+            if (sec28.acquire_latest_shared_frame(0ull, sl_pre) && sl_pre.protocol_frame_id >= 3u) break;
+            ::Sleep(2);
+        }
+        const uint64_t kill_seq = sl_pre.frame_seq;
+        const uint64_t t_kill28 = mono_ns();
+        (void)::TerminateProcess(pi28.hProcess, 9);
+        (void)::WaitForSingleObject(pi28.hProcess, 100);
+        ::CloseHandle(pi28.hThread);
+        ::CloseHandle(pi28.hProcess);
+
+        double resume_ms = -1.0;
+        while ((mono_ns() - t_kill28) < 500'000'000ULL) {
+            UllcSharedGpuSlot sl_post{};
+            if (sec28.stats().is_primary && sec28.stats().frames_reconstructed >= 1ull &&
+                sec28.acquire_latest_shared_frame(kill_seq, sl_post)) {
+                resume_ms = double(mono_ns() - t_kill28) * 1e-6;
+                break;
+            }
+            ::SwitchToThread();
+        }
+        stop28.store(true);
+        tx28_thr.join();
+        const uint16_t post_port = sec28.stats().bound_udp_port;
+        sec28.stop();
+        if (resume_ms < 0.0 || resume_ms > 25.0 || post_port != auto_port) {
+            std::fprintf(stderr, "[FAIL] T28 Zero-Reconfig Handover failed: resume=%.2f ms, port %u -> %u\n",
+                         resume_ms, unsigned(auto_port), unsigned(post_port));
+            return 1;
+        }
+        std::printf("[PASS] T28 (Zero-Reconfig Port Handover): Auto-pool UDP :%u preserved across `TerminateProcess`, frame output resumed in %.2f ms (< 25 ms)!\n",
+                    unsigned(auto_port), resume_ms);
+    }
+
+    // ==========================================================================
+    // 6) Gate M5.2 T29: Multi-Process Consumer Refcount & < 1 ms Out-of-Band C(t) Tally Promotion
+    // ==========================================================================
+    {
+        constexpr uint16_t kSidT29 = 2902u;
+        UllcD3d11ReceiverEngine pri29{};
+        UllcD3d11ReceiverConfig cfg29{};
+        cfg29.listen_port    = 0u;
+        cfg29.stream_id      = kSidT29;
+        cfg29.width          = W;
+        cfg29.visible_height = VH;
+        cfg29.shm_tag_suffix = "m52_t29";
+        if (!pri29.start(cfg29)) {
+            std::fprintf(stderr, "[FAIL] T29 Primary start() failed!\n");
+            return 1;
+        }
+        pri29.set_obs_tally_state(1u); // PreviewOffAir
+
+        // Spawn second OS process joining the same stream for 250 ms, then exiting cleanly
+        char cmd29[512]{};
+        std::snprintf(cmd29, sizeof(cmd29), "\"%s\" --child-consumer-wait %u m52_t29 250", exe_path, unsigned(kSidT29));
+        STARTUPINFOA si29{};
+        si29.cb = sizeof(si29);
+        PROCESS_INFORMATION pi29{};
+        if (!::CreateProcessA(nullptr, cmd29, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si29, &pi29)) {
+            std::fprintf(stderr, "[FAIL] T29 spawn child consumer failed!\n");
+            return 1;
+        }
+        (void)::WaitForSingleObject(pi29.hProcess, 2000);
+        DWORD child_exit = 0;
+        ::GetExitCodeProcess(pi29.hProcess, &child_exit);
+        ::CloseHandle(pi29.hThread);
+        ::CloseHandle(pi29.hProcess);
+        // Child exited while Primary was still alive -> child MUST report exit code 20 (`was_last == false`, NO LVSP_ULLC_STOP)!
+        if (child_exit != 20u) {
+            std::fprintf(stderr, "[FAIL] T29 first consumer wrongly claimed to be last (exit=%lu)!\n",
+                         static_cast<unsigned long>(child_exit));
+            return 1;
+        }
+
+        // Connect simulated camera control socket via ULHI beacon, then measure `PreviewOffAir -> ProgramOnAir` C(t) latency!
+        ConnectedDscpTransport cam_tx{};
+        (void)cam_tx.open_connected("127.0.0.1", pri29.bound_udp_port());
+        uint8_t ulhi[20]{};
+        ulhi[0] = 0x55u; ulhi[1] = 0x4Cu; ulhi[2] = 0x48u; ulhi[3] = 0x49u;
+        ulhi[4] = uint8_t(kSidT29); ulhi[5] = uint8_t(kSidT29 >> 8u);
+        const uint16_t cport = cam_tx.canonical_ctrl_port();
+        ulhi[6] = uint8_t(cport); ulhi[7] = uint8_t(cport >> 8u);
+        (void)cam_tx.send_one(ulhi, sizeof(ulhi), 48u);
+        ::Sleep(15);
+        uint8_t drain[128]{}, dscp = 0u;
+        while (cam_tx.try_recv_ctrl(drain, sizeof(drain), dscp) > 0u) {}
+
+        const uint64_t t_cut_ns = mono_ns();
+        pri29.set_obs_tally_state(2u); // Director cuts PreviewOffAir -> ProgramOnAir!
+        double c_lat_ms = -1.0;
+        UllcCtrlFeedbackWire got_fb{};
+        while ((mono_ns() - t_cut_ns) < 20'000'000ULL) {
+            const size_t n = cam_tx.try_recv_ctrl(drain, sizeof(drain), dscp);
+            if (n > 0u && parse_ctrl_feedback(drain, n, got_fb) && got_fb.tally_on_air == 1u) {
+                c_lat_ms = double(mono_ns() - t_cut_ns) * 1e-6;
+                break;
+            }
+        }
+        const bool last_on_pri_stop = pri29.stop_and_check_last_consumer();
+        if (!last_on_pri_stop || c_lat_ms < 0.0 || c_lat_ms >= 1.0 || got_fb.tx_hold_delay_us != 0u) {
+            std::fprintf(stderr, "[FAIL] T29 failed: last_consumer=%d, urgent_C(t)=%.3f ms (must be < 1.0 ms), hold=%u\n",
+                         int(last_on_pri_stop), c_lat_ms, unsigned(got_fb.tx_hold_delay_us));
+            return 1;
+        }
+        std::printf("[PASS] T29 (Multi-Consumer Refcount & Tally Promotion): 2->1 consumer kept camera live, 1->0 triggered LVSP_STOP, urgent C(t)=%.3f ms (< 1.0 ms)!\n",
+                    c_lat_ms);
+    }
+
     return 0;
 }
 

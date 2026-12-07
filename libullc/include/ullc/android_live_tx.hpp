@@ -1,11 +1,13 @@
 #pragma once
 
 // ==============================================================================
-// Gate M5.4 `ullc_android_tx` — Live Android Mobile ULLC v12.2 1080p60 Transmitter
-//   Stitches Camera2 YUV_420_888 + 400 Hz Gyro + OIS + IspPreIgnitionTracker ->
-//   Vulkan Compute (E-DCT + 6-pt Probe + Delta* Solver + Quant) ->
+// Gate M5.2 `ullc_android_tx` — Live Production Mobile ULLC v12.2 Transmitter
+//   Stitches Camera2 YUV_420_888 (1080p60 / 720p60) + 400 Hz Gyro + OIS + IspPreIgnition ->
+//   Vulkan Compute (E-DCT + 1/4 or 1/8 Thermal-Safe Probe + Delta* Solver) ->
 //   3-Thread Parallel rANS4 (cpu5..7) -> Cauchy GF(256) EW-RLC ->
-//   ConnectedDscpTransport (cpu4, SCM_IP_TOS CS4/CS1/CS0) + QoS2 CS6 C(t) Rx.
+//   ConnectedDscpTransport (cpu4, SCM_IP_TOS CS4/CS1/CS0) + QoS2 CS6 C(t) Rx,
+//   1-Frame Tally Promotion (Preview 12M <-> OnAir 35-65M), Hot Epoch Lens/Res
+//   Switching, Warm Standby (< 100 ms resume), & Thermal Safeguard.
 // ==============================================================================
 
 #include <cstdint>
@@ -15,51 +17,68 @@
 namespace ullc {
 
 struct AndroidLiveTxConfig {
-    std::string dst_ipv4         = "127.0.0.1";
-    uint16_t    dst_port         = 51480u;
-    uint16_t    stream_id        = 1u;
-    uint32_t    width            = 1920u;
-    uint32_t    height           = 1080u;
-    uint32_t    target_mbps      = 35u;
-    uint32_t    loss_inject_pct  = 0u;   // Optional mid-run loss injection (%) for keyframe-free recovery test
-    uint32_t    loss_start_sec   = 25u;
-    uint32_t    loss_end_sec     = 30u;
-    bool        audit_slot_hash  = false; // Compute normative 64-bit FNV-1a Y-slot hash to compare vs RX570 C(t)
+    std::string dst_ipv4             = "127.0.0.1";
+    uint16_t    dst_port             = 51220u;
+    uint16_t    stream_id            = 1u;
+    uint32_t    width                = 1920u;  // 1920 or 1280
+    uint32_t    height               = 1080u;  // 1080 or 720
+    uint32_t    target_mbps          = 35u;    // Legacy fallback if on_air_kbps == 0
+    uint32_t    on_air_kbps          = 0u;     // ProgramOnAir target kbps (0 => target_mbps * 1000)
+    uint32_t    preview_kbps         = 12000u; // PreviewOffAir target kbps when auto_tally_bitrate == true
+    bool        auto_tally_bitrate   = true;   // Auto switch on_air_kbps <-> preview_kbps via C(t) Tally
+    uint8_t     initial_tally_on_air = 1u;     // 1 = ProgramOnAir, 0 = PreviewOffAir (from LVSP_ULLC_START)
+    uint8_t     initial_epoch_id     = 1u;     // 1..255 (0 reserved for legacy unstamped packets)
+    bool        enable_warm_standby  = false;  // Pause Vulkan/UDP if C(t) & LVSP absent > 1.5 s, resume < 100 ms
+    uint32_t    loss_inject_pct      = 0u;     // Optional mid-run loss injection (%) for keyframe-free recovery test
+    uint32_t    loss_start_sec       = 25u;
+    uint32_t    loss_end_sec         = 30u;
+    bool        audit_slot_hash      = false;  // Compute normative 64-bit FNV-1a Y-slot hash to compare vs RX570 C(t)
 };
 
 struct AndroidLiveTxStats {
-    uint64_t frames_captured      = 0ull;
-    uint64_t frames_encoded       = 0ull;
-    uint64_t frames_dropped_busy  = 0ull;
-    uint64_t pkts_sent            = 0ull;
-    uint64_t pkts_injected_loss   = 0ull;
-    uint64_t fec_repair_sent      = 0ull;
-    uint64_t ctrl_cs6_rx          = 0ull;
-    uint64_t ctrl_dscp48_rx       = 0ull;
-    uint64_t hash_checks          = 0ull;
-    uint64_t hash_matches         = 0ull;
-    uint64_t hash_mismatches      = 0ull;
-    uint64_t idr_frames_sent      = 0ull; // Strictly 0 (rolling Intra wave only!)
-    uint64_t imu_samples_rx       = 0ull;
-    uint64_t ois_samples_rx       = 0ull;
-    uint32_t last_rx_fec_healed   = 0u;
-    uint32_t last_delta_q4        = 0u;
-    uint32_t last_hold_delay_us   = 0u;
-    uint8_t  last_tally_on_air    = 0u;
-    double   avg_gpu_ms           = 0.0;
-    double   avg_rans_ms          = 0.0;
-    double   avg_total_enc_ms     = 0.0;
-    double   avg_bitrate_mbps     = 0.0;
-    double   rtt_p50_ms           = 0.0;
-    double   t_hal_p50_ms         = 0.0; // t_onImageAvailable - (t_sensor_sof + t_exposure)
-    double   t_hal_p95_ms         = 0.0;
-    double   t_hal_max_ms         = 0.0;
-    double   t_queue_p50_ms       = 0.0; // t_vulkan_start - t_onImageAvailable
-    double   t_queue_p95_ms       = 0.0;
-    double   t_queue_max_ms       = 0.0;
-    double   sensor_fps           = 0.0; // Measured hardware sensor delivery rate from delta(t_sensor_sof)
-    double   last_exposure_ms     = 0.0;
-    bool     vulkan_active        = false;
+    uint64_t frames_captured        = 0ull;
+    uint64_t frames_encoded         = 0ull;
+    uint64_t frames_dropped_busy    = 0ull;
+    uint64_t pkts_sent              = 0ull;
+    uint64_t pkts_injected_loss     = 0ull;
+    uint64_t fec_repair_sent        = 0ull;
+    uint64_t ctrl_cs6_rx            = 0ull;
+    uint64_t ctrl_dscp48_rx         = 0ull;
+    uint64_t hash_checks            = 0ull;
+    uint64_t hash_matches           = 0ull;
+    uint64_t hash_mismatches        = 0ull;
+    uint64_t idr_frames_sent        = 0ull; // Strictly 0 (rolling Intra wave + explicit epoch/tally anchors)
+    uint64_t imu_samples_rx         = 0ull;
+    uint64_t ois_samples_rx         = 0ull;
+    uint32_t last_rx_fec_healed     = 0u;
+    uint32_t last_delta_q4          = 0u;
+    uint32_t last_hold_delay_us     = 0u;
+    uint16_t canonical_ctrl_port    = 0u;
+    uint32_t active_width           = 1920u;
+    uint32_t active_height          = 1080u;
+    uint32_t target_kbps            = 35000u;
+    uint8_t  last_tally_on_air      = 0u;
+    uint8_t  active_epoch_id        = 1u;
+    uint8_t  clean_slot_count       = 0u;   // [0..5] confirmed clean reference slots
+    uint8_t  thermal_status         = 0u;   // Android PowerManager THERMAL_STATUS_* (3 = SEVERE)
+    bool     warm_standby           = false;
+    bool     ref_excludes_l2_active = true;
+    double   avg_gpu_ms             = 0.0;
+    double   avg_rans_ms            = 0.0;
+    double   avg_total_enc_ms       = 0.0;
+    double   avg_bitrate_mbps       = 0.0;
+    double   inst_bitrate_mbps      = 0.0;  // Rolling 0.5 s live wire bitrate for HUD
+    double   gpu_freq_mhz           = 0.0;  // Estimated/observed GPU clock f_hat
+    double   rtt_p50_ms             = 0.0;
+    double   t_hal_p50_ms           = 0.0;  // t_onImageAvailable - (t_sensor_sof + t_exposure)
+    double   t_hal_p95_ms           = 0.0;
+    double   t_hal_max_ms           = 0.0;
+    double   t_queue_p50_ms         = 0.0;  // t_vulkan_start - t_onImageAvailable
+    double   t_queue_p95_ms         = 0.0;
+    double   t_queue_max_ms         = 0.0;
+    double   sensor_fps             = 0.0;  // Measured hardware sensor delivery rate from delta(t_sensor_sof)
+    double   last_exposure_ms       = 0.0;
+    bool     vulkan_active          = false;
     std::string gpu_name{};
 };
 
@@ -73,8 +92,29 @@ public:
 
     bool start(const AndroidLiveTxConfig& cfg);
     void stop();
+    bool is_running() const noexcept;
 
-    // Non-blocking Camera2 YUV_420_888 ingress (drop-oldest single-slot mailbox; never builds standing backlog!)
+    uint16_t canonical_ctrl_port() const noexcept;
+
+    // Hot LVSP_ULLC_RECONFIG: updates bitrates immediately; if resolution changes (1080p <-> 720p),
+    // bumps epoch_id, resets slots, and switches pipeline on the next frame without restarting sockets!
+    uint8_t reconfigure(uint32_t on_air_kbps,
+                        uint32_t preview_kbps,
+                        bool     auto_tally_bitrate,
+                        uint32_t width,
+                        uint32_t height) noexcept;
+
+    // Hot lens switch (0.5x / 1x / 5x / Front): increments epoch_id (1..255), updates IMU-GMC intrinsics,
+    // resets reference slots, and forces S_anchor on the very next frame without stopping Vulkan/UDP!
+    uint8_t bump_epoch_for_lens_switch(float fx_px = 0.0f, float fy_px = 0.0f) noexcept;
+
+    // PowerManager.OnThermalStatusChangedListener hook: >= 3 (SEVERE) -> 1/8 (510 WG) probe + -30% bitrate.
+    void set_thermal_status(int android_thermal_status) noexcept;
+
+    // Refreshes LVSP control keepalive and instantly wakes encoder from Warm Standby (< 5 ms).
+    void notify_lvsp_keepalive() noexcept;
+
+    // Non-blocking Camera2 YUV_420_888 ingress (drop-oldest 3-slot mailbox; auto-downscales 1080p -> 720p if needed)
     bool push_camera_yuv420(const uint8_t* y_src, int y_stride,
                             const uint8_t* u_src, const uint8_t* v_src,
                             int uv_row_stride, int uv_pixel_stride,

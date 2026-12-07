@@ -49,10 +49,12 @@ inline std::array<int, 64> build_freq_order() {
 
 inline void fill_probe_params(ProbeParamsHost& params,
                               const std::array<uint16_t, kProbeCount>& grid_px_q4,
-                              uint32_t stripe_mask) {
+                              uint32_t stripe_mask,
+                              uint32_t sb_cols = kSbCols,
+                              uint32_t sb_rows = kSbRows) {
     std::memset(&params, 0, sizeof(ProbeParamsHost));
-    params.dims[0] = kSbCols;
-    params.dims[1] = kSbRows;
+    params.dims[0] = sb_cols;
+    params.dims[1] = sb_rows;
     params.dims[2] = 8u;
     params.dims[3] = stripe_mask;
 

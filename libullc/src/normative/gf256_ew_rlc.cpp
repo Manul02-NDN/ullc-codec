@@ -304,9 +304,29 @@ void stamp_alf_stream_and_fec_tag(AlfPacket& pkt, uint16_t stream_id, uint8_t ge
                                               | ((static_cast<uint32_t>(seq_in_gen) & 0x3Fu) << 10u)));
     write_u16_le(b + 26u, stream_id);
 
-    const uint16_t pay_bytes = read_u16_le(b + 22u);
+    const uint16_t pay_bytes = static_cast<uint16_t>(read_u16_le(b + 22u) & 0x07FFu);
     uint32_t h = fnv1a_32_wire(b, 28u);
     h = fnv1a_32_wire(b + kAlfHeaderBytes, pay_bytes, h);
+    write_u32_le(b + 28u, h);
+}
+
+void stamp_alf_epoch_and_res(AlfPacket& pkt, uint8_t epoch_id, bool is_720p) noexcept {
+    if (pkt.size < kAlfHeaderBytes) return;
+    uint8_t* b = pkt.bytes.data();
+    const uint16_t fwd_low = static_cast<uint16_t>(read_u16_le(b + 20u) & 0x07FFu);
+    const uint16_t pay_low = static_cast<uint16_t>(read_u16_le(b + 22u) & 0x07FFu);
+    const uint16_t fwd_packed = static_cast<uint16_t>(
+        static_cast<uint32_t>(fwd_low)
+        | (is_720p ? 0x0800u : 0u)
+        | ((static_cast<uint32_t>(epoch_id) & 0x0Fu) << 12u));
+    const uint16_t pay_packed = static_cast<uint16_t>(
+        static_cast<uint32_t>(pay_low)
+        | (((static_cast<uint32_t>(epoch_id) >> 4u) & 0x0Fu) << 12u));
+    write_u16_le(b + 20u, fwd_packed);
+    write_u16_le(b + 22u, pay_packed);
+
+    uint32_t h = fnv1a_32_wire(b, 28u);
+    h = fnv1a_32_wire(b + kAlfHeaderBytes, pay_low, h);
     write_u32_le(b + 28u, h);
 }
 
@@ -632,7 +652,7 @@ void EwRlcDecoder::try_extract_solved(uint8_t gen_id, std::vector<AlfPacket>& ou
                     continue;
                 }
                 const uint8_t* raw_pkt   = pr.rhs.data() + 2u;
-                const uint16_t pay_bytes = read_u16_le(raw_pkt + 22u);
+                const uint16_t pay_bytes = static_cast<uint16_t>(read_u16_le(raw_pkt + 22u) & 0x07FFu);
                 if (read_u32_le(raw_pkt + 0u) != kAlfMagicVer || kAlfHeaderBytes + pay_bytes != true_len) {
                     continue;
                 }

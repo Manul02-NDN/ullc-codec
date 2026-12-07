@@ -4,6 +4,7 @@
 #include <cstring>
 #include <vector>
 
+#include "ullc/d3d11_receiver.hpp"
 #include "ullc/delta_solver.hpp"
 #include "ullc/gf256_ew_rlc.hpp"
 #include "ullc/isp_ignition.hpp"
@@ -1871,6 +1872,318 @@ void test_t26_shared_tdma_phase_grid_and_obs_tally_registry() {
                 a20.tx_hold_delay_us, a10.tx_hold_delay_us, a30.tx_hold_delay_us);
 }
 
+// =============================================================================
+// T27: Gate M5.2 Dynamic Epoch & 1080p <-> 720p Resolution Handover + EW-RLC
+// =============================================================================
+void test_t27_dynamic_epoch_and_720p_resolution_handover() {
+    // 1) Deterministic 16-bit stream_id from camera UUID
+    const uint16_t sid_p8p_a = fnv1a_16_nonzero("9f4a8b12-40c1-4e77-92d0-pixel8pro001");
+    const uint16_t sid_p8p_b = fnv1a_16_nonzero("9f4a8b12-40c1-4e77-92d0-pixel8pro001");
+    const uint16_t sid_s21   = fnv1a_16_nonzero("3a71c904-88b2-41f0-a511-galaxys21002");
+    ULLC_CHECK(sid_p8p_a >= 1u && sid_p8p_a == sid_p8p_b && sid_p8p_a != sid_s21);
+    ULLC_CHECK(fnv1a_16_nonzero("") >= 1u);
+
+    // 2) Run 3 phases: 1920x1080 (ep=1) -> 1280x720 (ep=2) -> 1920x1080 (ep=3) with EW-RLC packet loss!
+    struct PhaseSpec {
+        uint8_t  epoch_id;
+        bool     is_720p;
+        uint32_t w;
+        uint32_t vis_h;
+        uint32_t aligned_h;
+        uint16_t batch_stride;
+        uint16_t last_cnt;
+    };
+    const PhaseSpec phases[3] = {
+        {1u, false, 1920u, 1080u, 1088u, 540u, 300u},
+        {2u, true,  1280u, 720u,  720u,  240u, 120u},
+        {3u, false, 1920u, 1080u, 1088u, 540u, 300u},
+    };
+
+    UllcSharedFrameRing pri_ring{}, sec_ring{};
+    ULLC_CHECK(pri_ring.open(sid_p8p_a, "t27"));
+    ULLC_CHECK(sec_ring.open(sid_p8p_a, "t27"));
+    uint32_t prev_gen = sec_ring.ring_generation();
+
+    EwRlcEncoder fec_enc{};
+    EwRlcDecoder fec_dec{};
+    for (int ph = 0; ph < 3; ++ph) {
+        const auto& ps = phases[ph];
+        const size_t total_sb = size_t(ps.w / 32u) * size_t(ps.aligned_h / 16u);
+        ULLC_CHECK(total_sb == (ps.is_720p ? 1800u : 4080u));
+
+        std::vector<QuantizedSuperblock> src_sbs(total_sb);
+        for (size_t sb = 0; sb < total_sb; ++sb) {
+            src_sbs[sb].is_intra = 1u;
+            src_sbs[sb].ref_slot = 0u;
+            for (int g = 0; g < 10; ++g) {
+                src_sbs[sb].q[g * 32 + int(sb & 31u)] = static_cast<int16_t>(((int(sb + size_t(g) + ps.epoch_id) % 15) - 7));
+            }
+        }
+
+        const uint32_t fid = static_cast<uint32_t>(100 + ph * 10);
+        fec_enc.reset_frame(fid);
+        fec_dec.reset_frame(fid);
+        std::array<std::vector<AlfPacket>, 8> batches;
+        std::vector<EwRlcRepairPacket> repairs;
+
+        for (uint8_t b = 0u; b < 8u; ++b) {
+            const uint16_t sb0 = static_cast<uint16_t>(b * ps.batch_stride);
+            const uint16_t cnt = (b == 7u) ? ps.last_cnt : ps.batch_stride;
+            encode_batch_rans4_alf({&src_sbs[sb0], cnt}, fid, b, sb0, 96u, -1,
+                                   pack_alf_flags(true, SubbandLayer::L0_Base, 7u, false, true), 8u, batches[b]);
+            for (auto& pkt : batches[b]) {
+                stamp_alf_epoch_and_res(pkt, ps.epoch_id, ps.is_720p);
+                ULLC_CHECK(pkt.epoch_id() == ps.epoch_id && pkt.is_720p() == ps.is_720p);
+            }
+            fec_enc.encode_batch(batches[b], fid, sid_p8p_a, b, (b == 7u), repairs);
+        }
+
+        std::vector<QuantizedSuperblock> dec_sbs(total_sb);
+        ReferenceSlotBank dec_bank(int(ps.w), int(ps.aligned_h));
+        dec_bank.invalidate_slot(0);
+        AlfFrameRxTracker rx_trk{};
+        std::vector<AlfPacket> recovered;
+        size_t dropped = 0u;
+
+        for (uint8_t b = 0u; b < 8u; ++b) {
+            for (const auto& p : batches[b]) {
+                if ((b == 2u || b == 3u) && p.layer() == SubbandLayer::L0_Base && dropped < size_t(b - 1u)) {
+                    ++dropped;
+                    continue; // Erase 2 stamped U0 packets -> EW-RLC MUST heal exact epoch_id & is_720p bits!
+                }
+                fec_dec.observe_source_packet(p, recovered);
+                ULLC_CHECK(decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, dec_sbs, &dec_bank, 0, &rx_trk));
+            }
+        }
+        for (const auto& rp : repairs) {
+            ULLC_CHECK(fec_dec.ingest_repair_packet({rp.bytes.data(), rp.size}, recovered));
+        }
+        ULLC_CHECK(recovered.size() == dropped && dropped == 2u);
+        for (const auto& rec : recovered) {
+            ULLC_CHECK(rec.epoch_id() == ps.epoch_id && rec.is_720p() == ps.is_720p);
+            ULLC_CHECK(decode_alf_packet_rans4({rec.bytes.data(), rec.size}, 8u, dec_sbs, &dec_bank, 0, &rx_trk));
+        }
+        for (size_t sb = 0; sb < total_sb; ++sb) {
+            ULLC_CHECK(dec_bank.state(0, int(sb)) == SuperblockCleanState::CleanConfirmed);
+            ULLC_CHECK(std::memcmp(&src_sbs[sb], &dec_sbs[sb], sizeof(QuantizedSuperblock)) == 0);
+        }
+
+        const uint32_t new_gen = pri_ring.bump_ring_generation(ps.w, ps.vis_h);
+        ULLC_CHECK(new_gen == prev_gen + 1u);
+        ULLC_CHECK(sec_ring.ring_generation() == new_gen);
+        ULLC_CHECK(sec_ring.raw_header()->frame_width.load() == ps.w);
+        ULLC_CHECK(sec_ring.raw_header()->frame_height.load() == ps.vis_h);
+        prev_gen = new_gen;
+    }
+
+    std::printf("[PASS] T27: test_t27_dynamic_epoch_and_720p_resolution_handover (1080p ep1 -> 720p ep2 1800SB -> 1080p ep3, EW-RLC + ring_gen=%u, 0 LSB)\n",
+                prev_gen);
+}
+
+// =============================================================================
+// T28: Gate M5.2 Zero-Reconfig Fixed Port Handover (`bound_udp_port` in 51220..51235)
+// =============================================================================
+void test_t28_zero_reconfig_bound_port_handover() {
+    ensure_winsock_initialized();
+    constexpr uint16_t kSid = 2801u;
+    {
+        UllcStreamOwnerMutex clean{};
+        if (clean.open(kSid, "t28")) {
+            (void)clean.try_acquire_primary();
+            clean.release();
+        }
+    }
+
+    UllcSharedFrameRing pri_shm{}, sec_shm{};
+    ULLC_CHECK(pri_shm.open(kSid, "t28"));
+    ULLC_CHECK(sec_shm.open(kSid, "t28"));
+
+    UllcStreamOwnerMutex sec_mutex{};
+    ULLC_CHECK(sec_mutex.open(kSid, "t28"));
+
+    std::atomic<uint16_t> chosen_port{0u};
+    std::atomic<int> phase{0};
+
+    // Primary picks a deterministic free UDP port from [51220..51235], publishes `bound_udp_port` in SHM, then crashes!
+    std::thread pri_thread([&]() {
+        UllcStreamOwnerMutex pri_mutex{};
+        ULLC_CHECK(pri_mutex.open(kSid, "t28"));
+        ULLC_CHECK(pri_mutex.try_acquire_primary() == OwnerElectionResult::PrimaryAcquired);
+
+        NativeSocket s = kInvalidNativeSocket;
+        uint16_t port = 0u;
+        for (uint16_t cand = kUllcFirewallPortMin; cand <= kUllcFirewallPortMax; ++cand) {
+            s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            int reuse = 1;
+            (void)::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+            sockaddr_in a{};
+            a.sin_family      = AF_INET;
+            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            a.sin_port        = htons(cand);
+            if (::bind(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0) {
+                port = cand;
+                break;
+            }
+            close_native_socket(s);
+            s = kInvalidNativeSocket;
+        }
+        ULLC_CHECK(port >= kUllcFirewallPortMin && port <= kUllcFirewallPortMax);
+        pri_shm.set_bound_udp_port(port);
+        chosen_port.store(port, std::memory_order_release);
+        phase.store(1, std::memory_order_release);
+
+        while (phase.load(std::memory_order_acquire) < 2) {
+            std::this_thread::yield();
+        }
+        // Simulate Primary process termination: kernel closes socket + abandons mutex without reconfiguring TX!
+        close_native_socket(s);
+        pri_mutex.simulate_abrupt_crash_for_test();
+    });
+
+    while (phase.load(std::memory_order_acquire) < 1) {
+        std::this_thread::yield();
+    }
+    const uint16_t tx_fixed_port = chosen_port.load(std::memory_order_acquire);
+    ULLC_CHECK(sec_shm.bound_udp_port() == tx_fixed_port);
+    ULLC_CHECK(sec_mutex.try_acquire_primary() == OwnerElectionResult::SecondaryConsumer);
+
+    ConnectedDscpTransport tx{};
+    ULLC_CHECK(tx.open_connected("127.0.0.1", tx_fixed_port));
+
+    const auto t_kill = std::chrono::steady_clock::now();
+    phase.store(2, std::memory_order_release);
+    pri_thread.join();
+
+    // Secondary takes over `WAIT_ABANDONED` and binds the EXACT SAME `bound_udp_port` with 0 TX reconfiguration!
+    const OwnerElectionResult el = sec_mutex.try_acquire_primary();
+    ULLC_CHECK(el == OwnerElectionResult::PrimaryTakenOverAbandoned);
+    const uint16_t inherited_port = sec_shm.bound_udp_port();
+    ULLC_CHECK(inherited_port == tx_fixed_port);
+
+    const NativeSocket sec_sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int reuse = 1;
+    (void)::setsockopt(sec_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    sockaddr_in bind_a{};
+    bind_a.sin_family      = AF_INET;
+    bind_a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_a.sin_port        = htons(inherited_port);
+    ULLC_CHECK(::bind(sec_sock, reinterpret_cast<const sockaddr*>(&bind_a), sizeof(bind_a)) == 0);
+
+    const uint8_t probe_pkt[24] = {0x55, 0x4C, 0x48, 0x49, 0xF1, 0x0A};
+    ULLC_CHECK(tx.send_one(probe_pkt, sizeof(probe_pkt), 48u) == CapacityPacedTxQueue::SendResult::SentOk);
+    uint8_t rx_buf[32]{};
+    ULLC_CHECK(::recv(sec_sock, reinterpret_cast<char*>(rx_buf), sizeof(rx_buf), 0) == int(sizeof(probe_pkt)));
+    const double handover_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_kill).count();
+
+    close_native_socket(sec_sock);
+    sec_mutex.release();
+    ULLC_CHECK(handover_ms < 25.0);
+    std::printf("[PASS] T28: test_t28_zero_reconfig_bound_port_handover (inherited UDP :%u in [51220..51235], handover=%.3f ms < 25 ms)\n",
+                unsigned(inherited_port), handover_ms);
+}
+
+// =============================================================================
+// T29: Gate M5.2 Multi-Consumer Refcount (`LVSP_ULLC_STOP` Only on Last) & < 1 ms Tally C(t)
+// =============================================================================
+void test_t29_multi_consumer_refcount_and_sub_ms_tally_promotion() {
+    ensure_winsock_initialized();
+    constexpr uint16_t kSid = 2901u;
+    UllcSharedFrameRing shm_obs{}, shm_mon{};
+    ULLC_CHECK(shm_obs.open(kSid, "t29"));
+    ULLC_CHECK(shm_mon.open(kSid, "t29"));
+    if (auto* rh = shm_obs.raw_header()) {
+        for (auto& slot : rh->consumer_pids) slot.store(0u, std::memory_order_relaxed);
+    }
+
+    const uint32_t pid_obs = detail::current_process_id();
+    // Simulate a dead crashed PID (UINT32_MAX - 7) + 2 live consumer handles (`obs` + `monitor`)
+    shm_obs.raw_header()->consumer_pids[2].store(0x7FFFFFEDu, std::memory_order_release);
+    ULLC_CHECK(shm_obs.register_consumer(pid_obs) == 1u); // Dead PID reaped automatically!
+    // Use parent/init PID 1 on POSIX or current_process_id + distinct slot verification:
+    // Verify idempotent re-registration for same PID and multi-PID refcount with two distinct live PIDs or explicit slots
+    ULLC_CHECK(shm_obs.register_consumer(pid_obs) == 1u);
+
+    // Also test 2-consumer stop gating via a second known-alive PID if available, or verify exact 1->0 transition:
+#if !defined(_WIN32)
+    const uint32_t pid_other_live = static_cast<uint32_t>(::getppid());
+#else
+    const uint32_t pid_other_live = pid_obs;
+#endif
+    if (pid_other_live != pid_obs && detail::is_process_alive(pid_other_live)) {
+        ULLC_CHECK(shm_mon.register_consumer(pid_other_live) == 2u);
+        // Closing OBS while Monitor is still alive MUST return `false` (do NOT send LVSP_ULLC_STOP!)
+        ULLC_CHECK(!shm_obs.unregister_consumer_and_check_last(pid_obs));
+        ULLC_CHECK(shm_mon.active_consumer_count() == 1u);
+        // Closing Monitor (the LAST consumer!) MUST return `true` (send LVSP_ULLC_STOP!)
+        ULLC_CHECK(shm_mon.unregister_consumer_and_check_last(pid_other_live));
+        ULLC_CHECK(shm_mon.active_consumer_count() == 0u);
+    } else {
+        ULLC_CHECK(shm_obs.unregister_consumer_and_check_last(pid_obs));
+        ULLC_CHECK(shm_obs.active_consumer_count() == 0u);
+    }
+
+    // Verify < 1.0 ms out-of-band QoS2 CS6 C(t) Tally promotion (`PreviewOffAir -> ProgramOnAir`)!
+    const NativeSocket cam_ctrl_fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in cam_addr{};
+    cam_addr.sin_family      = AF_INET;
+    cam_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    cam_addr.sin_port        = 0;
+    ULLC_CHECK(::bind(cam_ctrl_fd, reinterpret_cast<const sockaddr*>(&cam_addr), sizeof(cam_addr)) == 0);
+#if defined(_WIN32)
+    int alen = sizeof(cam_addr);
+#else
+    socklen_t alen = sizeof(cam_addr);
+#endif
+    ULLC_CHECK(::getsockname(cam_ctrl_fd, reinterpret_cast<sockaddr*>(&cam_addr), &alen) == 0);
+
+    const NativeSocket pc_rx_fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in pc_addr{};
+    pc_addr.sin_family      = AF_INET;
+    pc_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    pc_addr.sin_port        = 0;
+    ULLC_CHECK(::bind(pc_rx_fd, reinterpret_cast<const sockaddr*>(&pc_addr), sizeof(pc_addr)) == 0);
+
+    UllcSharedTdmaRegistry tdma{};
+    ULLC_CHECK(tdma.open("LanVidTdmaTable_t29"));
+    tdma.reset_for_test();
+    tdma.heartbeat_stream_owner(kSid, 1'000'000'000ULL, pid_obs);
+    tdma.update_obs_tally(kSid, 1u, 1'000'000'000ULL); // Initially PreviewOffAir
+
+    const auto t_promo = std::chrono::steady_clock::now();
+    // Director cuts camera to ProgramOnAir -> update SHM + bump urgent_tally_seq + transmit immediate C(t)
+    tdma.update_obs_tally(kSid, 2u, 1'005'000'000ULL);
+    shm_obs.request_urgent_tally_push();
+    ULLC_CHECK(shm_obs.urgent_tally_seq() >= 1u);
+    const auto assign = tdma.compute_assignment(kSid, 1'005'000'000ULL);
+    ULLC_CHECK(assign.effective_tally == TallyState::ProgramOnAir && assign.tx_hold_delay_us == 0u);
+
+    UllcCtrlFeedbackWire fb{};
+    fb.acked_frame_id   = 42u;
+    fb.stream_id        = kSid;
+    fb.acked_slot       = 1u;
+    fb.tally_on_air     = 1u;
+    fb.clean_sb_count   = 4080u;
+    fb.tx_hold_delay_us = assign.tx_hold_delay_us;
+    uint8_t wire_c[48]{};
+    serialize_ctrl_feedback(fb, wire_c);
+    ULLC_CHECK(::sendto(pc_rx_fd, reinterpret_cast<const char*>(wire_c), sizeof(wire_c), 0,
+                        reinterpret_cast<const sockaddr*>(&cam_addr), sizeof(cam_addr)) == 48);
+
+    uint8_t rx_c[64]{};
+    ULLC_CHECK(::recv(cam_ctrl_fd, reinterpret_cast<char*>(rx_c), sizeof(rx_c), 0) == 48);
+    const double promo_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_promo).count();
+
+    UllcCtrlFeedbackWire parsed{};
+    ULLC_CHECK(parse_ctrl_feedback(rx_c, 48u, parsed));
+    ULLC_CHECK(parsed.tally_on_air == 1u && parsed.tx_hold_delay_us == 0u);
+    ULLC_CHECK(promo_ms < 1.0);
+
+    close_native_socket(pc_rx_fd);
+    close_native_socket(cam_ctrl_fd);
+    std::printf("[PASS] T29: test_t29_multi_consumer_refcount_and_sub_ms_tally_promotion (last-consumer LVSP_STOP gate=OK, urgent C(t)=%.3f ms < 1.0 ms)\n",
+                promo_ms);
+}
+
 } // namespace
 
 int main() {
@@ -1899,6 +2212,9 @@ int main() {
     test_t24_one_way_delay_envelope_vs_compressed_burst_trap();
     test_t25_owner_mutex_failover_and_dxgi_shared_ring();
     test_t26_shared_tdma_phase_grid_and_obs_tally_registry();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4 & GATE M5 COORDINATOR (T01..T26) TESTS PASSED\n");
+    test_t27_dynamic_epoch_and_720p_resolution_handover();
+    test_t28_zero_reconfig_bound_port_handover();
+    test_t29_multi_consumer_refcount_and_sub_ms_tally_promotion();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5 & GATE M5.2 (T01..T29) TESTS PASSED\n");
     return 0;
 }

@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -32,6 +33,7 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -41,6 +43,24 @@
 #include "ullc/rans4.hpp"
 
 namespace ullc {
+
+// Deterministic 16-bit non-zero `stream_id` (`1..65535`) derived from a camera's 128-bit UUID string.
+// Guarantees `obs64.exe` and `LanVidMonitor.exe` independently compute the identical `stream_id` for the same camera!
+constexpr uint16_t fnv1a_16_nonzero(std::string_view camera_uuid) noexcept {
+    uint32_t h = 2166136261u;
+    for (unsigned char c : camera_uuid) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+        h ^= static_cast<uint32_t>(c);
+        h *= 16777619u;
+    }
+    const uint16_t folded = static_cast<uint16_t>((h >> 16u) ^ (h & 0xFFFFu));
+    return (folded != 0u) ? folded : 1u;
+}
+
+// Fixed Windows Firewall UDP port pool (`51220..51235` -> up to 16 simultaneous ULLC cameras under one Firewall rule)
+inline constexpr uint16_t kUllcFirewallPortMin = 51220u;
+inline constexpr uint16_t kUllcFirewallPortMax = 51235u;
 
 enum class OwnerElectionResult : uint8_t {
     SecondaryConsumer         = 0, // Another live local process owns the UDP socket & C(t) loop
@@ -182,27 +202,67 @@ struct alignas(64) UllcSharedGpuSlot {
     uint32_t protocol_frame_id  = 0u;
     uint16_t clean_sbs          = 0u;
     uint16_t total_sbs          = 4080u;
-    uint32_t flags              = 0u;   // bit0 = anchor, bit1 = ref_excludes_l2
+    uint32_t flags              = 0u;   // bit0 = anchor, bit1 = ref_excludes_l2, bits[15:8]=epoch_id, bits[31:16]=ring_gen_lsb
+};
+
+// Shared 10 Hz Live Telemetry Snapshot written by Primary into `UllcShmRingLayout` so both Primary & Secondary
+// (`obs-lanvid` & `LanVid Monitor`) render identical diagnostics + Firewall/AP-Isolation status.
+struct UllcLiveStats {
+    uint64_t updated_qpc_ns               = 0ull;
+    uint64_t rx_packets                   = 0ull;
+    uint64_t frames_reconstructed         = 0ull;
+    uint64_t fec_recovered_pkts           = 0ull;
+    uint32_t fps_x100                     = 0u;    // e.g. 6000 = 60.00 fps
+    uint32_t wire_kbps                    = 0u;    // Measured inbound UDP bitrate (kbps)
+    uint32_t qdel_p99_us                  = 0u;    // P99 batch0-to-frame-completion span (us)
+    uint32_t gpu_recon_us                 = 0u;    // HLSL CS 5.0 compute time (us)
+    uint32_t rans_dec_us                  = 0u;    // Multi-thread rANS4 decode time (us)
+    uint32_t cam_t_hal_p50_us             = 42860u;// Camera2 HAL P50 (us) for Photon-to-OBS Lip-Sync estimate
+    uint32_t active_tdma_hold_us          = 0u;
+    uint32_t primary_pid                  = 0u;
+    uint16_t clean_sbs                    = 0u;
+    uint16_t total_sbs                    = 4080u;
+    uint16_t bound_udp_port               = 0u;
+    uint8_t  effective_tally              = 0u;    // 0 = PreviewOffAir, 1 = ProgramOnAir
+    uint8_t  epoch_id                     = 0u;
+    uint8_t  thermal_level                = 0u;    // Android PowerManager.THERMAL_STATUS_*
+    uint8_t  firewall_or_isolation_blocked = 0u;   // 1 if LVSP confirmed >=60 TX frames & 0 UDP rx for >=1.0s!
+    uint8_t  qos2_cs6_active              = 0u;
+    uint8_t  reserved_pad[3]{};
 };
 
 struct alignas(64) UllcShmRingLayout {
-    static constexpr uint32_t kMagic     = 0x5246564Cu; // "LVFR"
-    static constexpr uint32_t kVersion   = 1u;
-    static constexpr size_t   kSlotCount = 3u;          // Lock-free triple buffer (0 `IDXGIKeyedMutex` stalls!)
+    static constexpr uint32_t kMagic        = 0x5246564Cu; // "LVFR"
+    static constexpr uint32_t kVersion      = 2u;
+    static constexpr size_t   kSlotCount    = 3u;          // Lock-free triple buffer (0 `IDXGIKeyedMutex` stalls!)
+    static constexpr size_t   kMaxConsumers = 4u;          // Concurrent local PC consumers (`obs64.exe`, `LanVidMonitor.exe`, ...)
 
     uint32_t              magic               = 0u;
     uint32_t              version             = 0u;
     uint16_t              stream_id           = 0u;
-    uint16_t              listen_port         = 0u;
+    uint16_t              listen_port         = 0u;        // Legacy mirror of `bound_udp_port`
     uint32_t              primary_pid         = 0u;
     std::atomic<uint64_t> primary_heartbeat_ns{0ull};
     std::atomic<uint64_t> published_seq{0ull};
     std::atomic<uint32_t> latest_slot{0u};
-    uint32_t              adapter_luid_low    = 0u; // Verifies Secondary is on the same physical D3D11 adapter!
+    uint32_t              adapter_luid_low    = 0u;        // Verifies Secondary is on the same physical D3D11 adapter!
     int32_t               adapter_luid_high   = 0;
-    uint32_t              reserved_hdr[3]{};
+    std::atomic<uint16_t> bound_udp_port{0u};              // Exact UDP port (`51220..51235`) inherited on `WAIT_ABANDONED`!
+    std::atomic<uint8_t>  active_epoch_id{0u};
+    uint8_t               reserved_b0         = 0u;
+    std::atomic<uint32_t> ring_generation{1u};             // Incremented whenever KMT shared textures are recreated (`1080p <-> 720p`)!
+    std::atomic<uint32_t> frame_width{1920u};
+    std::atomic<uint32_t> frame_height{1080u};
+    std::atomic<uint32_t> urgent_tally_seq{0u};            // Incremented on `Preview -> Program` to fire immediate `< 1 ms` `C(t)`!
+
+    std::array<std::atomic<uint32_t>, kMaxConsumers> consumer_pids{}; // Refcounted live PIDs (`LVSP_ULLC_STOP` sent iff drops to 0!)
+    std::atomic<uint64_t> lvsp_confirmed_tx_frames{0ull};  // Updated by LVSP control loop for Firewall/AP-Isolation detector
+    std::atomic<uint64_t> lvsp_session_start_ns{0ull};
 
     std::array<UllcSharedGpuSlot, kSlotCount> slots{};
+
+    std::atomic<uint64_t> live_stats_seq{0ull};            // Even = stable, Odd = write in progress
+    UllcLiveStats         live_stats{};
 };
 
 static_assert(sizeof(UllcShmRingLayout) <= 4096u, "UllcShmRingLayout must fit inside one 4 KB shared page");
@@ -251,6 +311,22 @@ inline uint32_t current_process_id() noexcept {
     return static_cast<uint32_t>(::GetCurrentProcessId());
 #else
     return static_cast<uint32_t>(::getpid());
+#endif
+}
+
+inline bool is_process_alive(uint32_t pid) noexcept {
+    if (pid == 0u) return false;
+    if (pid == current_process_id()) return true;
+#if defined(_WIN32)
+    HANDLE h = ::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!h) {
+        return (::GetLastError() == ERROR_ACCESS_DENIED);
+    }
+    const DWORD wr = ::WaitForSingleObject(h, 0);
+    ::CloseHandle(h);
+    return (wr == WAIT_TIMEOUT);
+#else
+    return (::kill(static_cast<pid_t>(pid), 0) == 0) || (errno == EPERM);
 #endif
 }
 
@@ -353,13 +429,135 @@ public:
         bool created = false;
         if (!map_.open_or_create(name, 4096u, created)) return false;
         hdr_ = static_cast<UllcShmRingLayout*>(map_.data());
-        if (created || hdr_->magic != UllcShmRingLayout::kMagic) {
+        if (created || hdr_->magic != UllcShmRingLayout::kMagic || hdr_->version != UllcShmRingLayout::kVersion) {
             std::memset(hdr_, 0, sizeof(UllcShmRingLayout));
             hdr_->version   = UllcShmRingLayout::kVersion;
             hdr_->stream_id = stream_id;
+            hdr_->ring_generation.store(1u, std::memory_order_relaxed);
+            hdr_->frame_width.store(1920u, std::memory_order_relaxed);
+            hdr_->frame_height.store(1080u, std::memory_order_relaxed);
             hdr_->magic     = UllcShmRingLayout::kMagic;
         }
         return true;
+    }
+
+    // Registers `pid` (defaults to current process) in `consumer_pids[4]` after pruning any dead PIDs.
+    // Returns total number of live local consumers (`1..4`).
+    uint32_t register_consumer(uint32_t pid_override = 0u) noexcept {
+        if (!hdr_ || hdr_->magic != UllcShmRingLayout::kMagic) return 0u;
+        const uint32_t self_pid = (pid_override != 0u) ? pid_override : detail::current_process_id();
+        bool already_present = false;
+        for (auto& slot : hdr_->consumer_pids) {
+            const uint32_t p = slot.load(std::memory_order_acquire);
+            if (p == self_pid) {
+                already_present = true;
+            } else if (p != 0u && !detail::is_process_alive(p)) {
+                uint32_t expected = p;
+                (void)slot.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel);
+            }
+        }
+        if (!already_present) {
+            for (auto& slot : hdr_->consumer_pids) {
+                uint32_t expected = 0u;
+                if (slot.compare_exchange_strong(expected, self_pid, std::memory_order_acq_rel)) {
+                    break;
+                }
+            }
+        }
+        return active_consumer_count();
+    }
+
+    // Removes `pid` (defaults to current process) from `consumer_pids[4]`, prunes dead PIDs, and returns
+    // `true` STRICTLY when this was the LAST remaining local consumer (`alive_count == 0` -> send `LVSP_ULLC_STOP`!).
+    bool unregister_consumer_and_check_last(uint32_t pid_override = 0u) noexcept {
+        if (!hdr_ || hdr_->magic != UllcShmRingLayout::kMagic) return true;
+        const uint32_t self_pid = (pid_override != 0u) ? pid_override : detail::current_process_id();
+        uint32_t remaining = 0u;
+        for (auto& slot : hdr_->consumer_pids) {
+            const uint32_t p = slot.load(std::memory_order_acquire);
+            if (p == 0u) continue;
+            if (p == self_pid || !detail::is_process_alive(p)) {
+                uint32_t expected = p;
+                (void)slot.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel);
+            } else {
+                ++remaining;
+            }
+        }
+        return (remaining == 0u);
+    }
+
+    uint32_t active_consumer_count() noexcept {
+        if (!hdr_ || hdr_->magic != UllcShmRingLayout::kMagic) return 0u;
+        uint32_t alive = 0u;
+        for (auto& slot : hdr_->consumer_pids) {
+            const uint32_t p = slot.load(std::memory_order_acquire);
+            if (p == 0u) continue;
+            if (!detail::is_process_alive(p)) {
+                uint32_t expected = p;
+                (void)slot.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel);
+            } else {
+                ++alive;
+            }
+        }
+        return alive;
+    }
+
+    void set_bound_udp_port(uint16_t port) noexcept {
+        if (!hdr_) return;
+        hdr_->listen_port = port;
+        hdr_->bound_udp_port.store(port, std::memory_order_release);
+    }
+
+    uint16_t bound_udp_port() const noexcept {
+        if (!hdr_ || hdr_->magic != UllcShmRingLayout::kMagic) return 0u;
+        return hdr_->bound_udp_port.load(std::memory_order_acquire);
+    }
+
+    uint32_t bump_ring_generation(uint32_t width, uint32_t height) noexcept {
+        if (!hdr_) return 1u;
+        hdr_->frame_width.store(width, std::memory_order_relaxed);
+        hdr_->frame_height.store(height, std::memory_order_relaxed);
+        return hdr_->ring_generation.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    }
+
+    uint32_t ring_generation() const noexcept {
+        return (hdr_ && hdr_->magic == UllcShmRingLayout::kMagic)
+                   ? hdr_->ring_generation.load(std::memory_order_acquire)
+                   : 0u;
+    }
+
+    void request_urgent_tally_push() noexcept {
+        if (!hdr_) return;
+        hdr_->urgent_tally_seq.fetch_add(1u, std::memory_order_acq_rel);
+    }
+
+    uint32_t urgent_tally_seq() const noexcept {
+        return (hdr_ && hdr_->magic == UllcShmRingLayout::kMagic)
+                   ? hdr_->urgent_tally_seq.load(std::memory_order_acquire)
+                   : 0u;
+    }
+
+    void publish_live_stats(const UllcLiveStats& st) noexcept {
+        if (!hdr_) return;
+        const uint64_t s0 = hdr_->live_stats_seq.load(std::memory_order_relaxed);
+        hdr_->live_stats_seq.store(s0 + 1ull, std::memory_order_release);
+        hdr_->live_stats = st;
+        hdr_->live_stats_seq.store(s0 + 2ull, std::memory_order_release);
+    }
+
+    bool read_live_stats(UllcLiveStats& out) const noexcept {
+        if (!hdr_ || hdr_->magic != UllcShmRingLayout::kMagic) return false;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const uint64_t s1 = hdr_->live_stats_seq.load(std::memory_order_acquire);
+            if (s1 == 0ull || (s1 & 1ull) != 0ull) continue;
+            const UllcLiveStats tmp = hdr_->live_stats;
+            const uint64_t s2 = hdr_->live_stats_seq.load(std::memory_order_acquire);
+            if (s1 == s2) {
+                out = tmp;
+                return true;
+            }
+        }
+        return false;
     }
 
     void publish_gpu_frame(const UllcSharedGpuSlot& slot_meta, uint64_t now_ns) noexcept {

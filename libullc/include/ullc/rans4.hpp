@@ -167,7 +167,25 @@ struct AlfPacket {
         return static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8u)
              | (static_cast<uint32_t>(bytes[6]) << 16u) | (static_cast<uint32_t>(bytes[7]) << 24u);
     }
+    uint8_t epoch_id() const noexcept {
+        return static_cast<uint8_t>(((static_cast<uint32_t>(bytes[21]) >> 4u) & 0x0Fu) |
+                                    ((static_cast<uint32_t>(bytes[23]) >> 4u) << 4u));
+    }
+    bool is_720p() const noexcept {
+        return (bytes[21] & 0x08u) != 0u;
+    }
 };
+
+constexpr uint8_t unpack_alf_epoch_id(std::span<const uint8_t> dgram) noexcept {
+    if (dgram.size() < kAlfHeaderBytes) return 0u;
+    return static_cast<uint8_t>(((static_cast<uint32_t>(dgram[21]) >> 4u) & 0x0Fu) |
+                                ((static_cast<uint32_t>(dgram[23]) >> 4u) << 4u));
+}
+
+constexpr bool unpack_alf_is_720p(std::span<const uint8_t> dgram) noexcept {
+    if (dgram.size() < kAlfHeaderBytes) return false;
+    return (dgram[21] & 0x08u) != 0u;
+}
 
 struct AlfFrameRxTracker {
     std::array<uint8_t, 8192> sb_layer_rx_mask{};

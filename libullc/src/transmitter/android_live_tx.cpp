@@ -13,13 +13,13 @@
 #include "../../../bench_gpu/host/probe_host_common.hpp"
 #include "../../../bench_gpu/shaders/obmc_fdct_probe_spv.hpp"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/sensor.h>
-#if defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
 #include <dlfcn.h>
 #include <sched.h>
 #include <sys/resource.h>
@@ -47,6 +47,11 @@ namespace {
 inline uint64_t mono_ns() noexcept {
     using namespace std::chrono;
     return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+inline uint8_t next_nonzero_epoch(uint8_t cur) noexcept {
+    const uint8_t nxt = static_cast<uint8_t>(cur + 1u);
+    return (nxt == 0u) ? 1u : nxt;
 }
 
 inline void pin_to_perf_cluster(bool urgent_prio = true) noexcept {
@@ -78,6 +83,29 @@ inline void pin_to_perf_cluster(bool urgent_prio = true) noexcept {
 }
 
 #if defined(__ANDROID__)
+inline double read_sysfs_gpu_freq_mhz() noexcept {
+    static const char* const kPaths[] = {
+        "/sys/class/kgsl/kgsl-3d0/gpuclk",
+        "/sys/devices/platform/1c500000.mali/cur_freq",
+        "/sys/devices/platform/28000000.mali/cur_freq",
+        "/sys/class/misc/mali0/device/cur_freq",
+        "/sys/kernel/gpu/gpu_clock"
+    };
+    for (const char* p : kPaths) {
+        if (FILE* f = std::fopen(p, "r")) {
+            unsigned long long v = 0ull;
+            const int got = std::fscanf(f, "%llu", &v);
+            std::fclose(f);
+            if (got == 1 && v > 0ull) {
+                if (v > 10'000'000ull) return double(v) / 1e6;
+                if (v > 10'000ull) return double(v) / 1e3;
+                return double(v);
+            }
+        }
+    }
+    return 0.0;
+}
+
 struct AdpfHintGuard {
     void* lib = nullptr;
     void* session = nullptr;
@@ -121,30 +149,31 @@ struct VkBuf {
 };
 
 struct VulkanTxPipe {
-    VkInstance            inst        = VK_NULL_HANDLE;
-    VkPhysicalDevice      phys        = VK_NULL_HANDLE;
-    VkDevice              dev         = VK_NULL_HANDLE;
-    VkQueue               queue       = VK_NULL_HANDLE;
-    uint32_t              qfam        = 0;
-    VkDeviceSize          atom_sz     = 64;
-    VkCommandPool         cpool       = VK_NULL_HANDLE;
-    VkCommandBuffer       cmd_ep      = VK_NULL_HANDLE;
-    VkCommandBuffer       cmd_q       = VK_NULL_HANDLE;
-    VkCommandBuffer       cmd_tick    = VK_NULL_HANDLE;
-    VkFence               fence       = VK_NULL_HANDLE;
-    VkFence               fence_ign   = VK_NULL_HANDLE;
-    bool                  ign_pending = false;
-    VkDescriptorSetLayout dsl         = VK_NULL_HANDLE;
-    VkPipelineLayout      playout     = VK_NULL_HANDLE;
-    VkDescriptorPool      dpool       = VK_NULL_HANDLE;
-    VkDescriptorSet       ds_ep       = VK_NULL_HANDLE;
-    VkDescriptorSet       ds_q        = VK_NULL_HANDLE;
-    VkShaderModule        mod_edct    = VK_NULL_HANDLE;
-    VkShaderModule        mod_probe   = VK_NULL_HANDLE;
-    VkShaderModule        mod_quant   = VK_NULL_HANDLE;
-    VkPipeline            pipe_edct   = VK_NULL_HANDLE;
-    VkPipeline            pipe_probe  = VK_NULL_HANDLE;
-    VkPipeline            pipe_quant  = VK_NULL_HANDLE;
+    VkInstance            inst           = VK_NULL_HANDLE;
+    VkPhysicalDevice      phys           = VK_NULL_HANDLE;
+    VkDevice              dev            = VK_NULL_HANDLE;
+    VkQueue               queue          = VK_NULL_HANDLE;
+    uint32_t              qfam           = 0;
+    VkDeviceSize          atom_sz        = 64;
+    VkCommandPool         cpool          = VK_NULL_HANDLE;
+    VkCommandBuffer       cmd_ep_1080_q4 = VK_NULL_HANDLE; // 1080p: 4080 E-DCT + 1/4 Probe (1020 WG, sub_shift=2)
+    VkCommandBuffer       cmd_ep_1080_q8 = VK_NULL_HANDLE; // 1080p Thermal Severe: 4080 E-DCT + 1/8 Probe (510 WG, sub_shift=3)
+    VkCommandBuffer       cmd_ep_720     = VK_NULL_HANDLE; // 720p:  1800 E-DCT + Full Probe (1800 WG, sub_shift=0)
+    VkCommandBuffer       cmd_tick       = VK_NULL_HANDLE;
+    VkFence               fence          = VK_NULL_HANDLE;
+    VkFence               fence_ign      = VK_NULL_HANDLE;
+    bool                  ign_pending    = false;
+    VkDescriptorSetLayout dsl            = VK_NULL_HANDLE;
+    VkPipelineLayout      playout        = VK_NULL_HANDLE;
+    VkDescriptorPool      dpool          = VK_NULL_HANDLE;
+    VkDescriptorSet       ds_ep          = VK_NULL_HANDLE;
+    VkDescriptorSet       ds_q           = VK_NULL_HANDLE;
+    VkShaderModule        mod_edct       = VK_NULL_HANDLE;
+    VkShaderModule        mod_probe      = VK_NULL_HANDLE;
+    VkShaderModule        mod_quant      = VK_NULL_HANDLE;
+    VkPipeline            pipe_edct      = VK_NULL_HANDLE;
+    VkPipeline            pipe_probe     = VK_NULL_HANDLE;
+    VkPipeline            pipe_quant     = VK_NULL_HANDLE;
 
     VkBuf b_res_in{};
     VkBuf b_coeff{};
@@ -225,6 +254,39 @@ struct VulkanTxPipe {
         return vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe) == VK_SUCCESS;
     }
 
+    void record_ep_cmd(VkCommandBuffer cb, uint32_t edct_wgs, uint32_t probe_wgs, VkDeviceSize probe_bytes) {
+        VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        VkMemoryBarrier to_xfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_SHADER_WRITE_BIT,
+                                VK_ACCESS_TRANSFER_READ_BIT};
+        VkMemoryBarrier host_bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                 VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                 VK_ACCESS_HOST_READ_BIT};
+        VkBufferCopy copy_probe{0, 0, probe_bytes};
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+
+        vkBeginCommandBuffer(cb, &bi);
+        vkCmdFillBuffer(cb, b_dev_probe.buf, 0, VK_WHOLE_SIZE, 0u);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &bar, 0, nullptr, 0, nullptr);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &ds_ep, 0, nullptr);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
+        vkCmdDispatch(cb, edct_wgs, 1, 1);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &bar, 0, nullptr, 0, nullptr);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
+        vkCmdDispatch(cb, probe_wgs, 1, 1);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &to_xfer, 0, nullptr, 0, nullptr);
+        vkCmdCopyBuffer(cb, b_dev_probe.buf, b_stg_probe.buf, 1, &copy_probe);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &host_bar, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(cb);
+    }
+
     bool init() {
         VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "UllcLiveTx", 1, "ULLC", 1,
                              VK_API_VERSION_1_1};
@@ -263,10 +325,6 @@ struct VulkanTxPipe {
         vkGetPhysicalDeviceMemoryProperties(phys, &mp);
         const VkMemoryPropertyFlags host_coh =
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        // Zero-copy UMA cached memory (`DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED`, avoiding `HOST_COHERENT`!):
-        // keeps BOTH Mali-G78 L2 cache AND Cortex-A78/X1 L1/L2 cache enabled with zero 6.27 MB DMA copies!
-        // Crucial on ARM Mali-G78: `STORAGE_BUFFER_BIT` excludes the `HOST_CACHED` heap!
-        // Using pure `TRANSFER_SRC_BIT` / `TRANSFER_DST_BIT` staging buffers unlocks true CPU L1/L2 `HOST_CACHED` RAM!
         const VkMemoryPropertyFlags uma_cached =
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         const VkMemoryPropertyFlags avoid_coh = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -335,66 +393,35 @@ struct VulkanTxPipe {
                                      VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qfam};
         if (vkCreateCommandPool(dev, &cpci, nullptr, &cpool) != VK_SUCCESS) { shutdown(); return false; }
 
-        VkCommandBuffer cmds[3]{};
+        VkCommandBuffer cmds[4]{};
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool,
-                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 3};
+                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 4};
         if (vkAllocateCommandBuffers(dev, &cbai, cmds) != VK_SUCCESS) { shutdown(); return false; }
-        cmd_ep   = cmds[0];
-        cmd_q    = cmds[1];
-        cmd_tick = cmds[2];
+        cmd_ep_1080_q4 = cmds[0];
+        cmd_ep_1080_q8 = cmds[1];
+        cmd_ep_720     = cmds[2];
+        cmd_tick       = cmds[3];
 
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
         if (vkCreateFence(dev, &fci, nullptr, &fence) != VK_SUCCESS) { shutdown(); return false; }
         if (vkCreateFence(dev, &fci, nullptr, &fence_ign) != VK_SUCCESS) { shutdown(); return false; }
 
-        // Pre-record cmd_ep (Zero probe -> E-DCT -> 1/4 Probe) and cmd_q (Quantize all 4080 SBs at solved delta*)
-        VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-        VkMemoryBarrier to_xfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                VK_ACCESS_SHADER_WRITE_BIT,
-                                VK_ACCESS_TRANSFER_READ_BIT};
-        VkMemoryBarrier host_bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                 VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                                 VK_ACCESS_HOST_READ_BIT};
-        VkBufferCopy copy_probe{0, 0, probe_bytes};
+        record_ep_cmd(cmd_ep_1080_q4, bench::kTotalSb, bench::kTotalSb >> 2u, probe_bytes); // 4080 E-DCT + 1020 Probe (1/4)
+        record_ep_cmd(cmd_ep_1080_q8, bench::kTotalSb, bench::kTotalSb >> 3u, probe_bytes); // 4080 E-DCT + 510 Probe  (1/8 Severe)
+        record_ep_cmd(cmd_ep_720,     40u * 45u,       40u * 45u,             probe_bytes); // 1800 E-DCT + 1800 Probe (720p)
+
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
-
-        vkBeginCommandBuffer(cmd_ep, &bi);
-        vkCmdFillBuffer(cmd_ep, b_dev_probe.buf, 0, VK_WHOLE_SIZE, 0u);
-        vkCmdPipelineBarrier(cmd_ep, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &bar, 0, nullptr, 0, nullptr);
-        vkCmdBindDescriptorSets(cmd_ep, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &ds_ep, 0, nullptr);
-        vkCmdBindPipeline(cmd_ep, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
-        vkCmdDispatch(cmd_ep, bench::kTotalSb, 1, 1);
-        vkCmdPipelineBarrier(cmd_ep, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &bar, 0, nullptr, 0, nullptr);
-        vkCmdBindPipeline(cmd_ep, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
-        vkCmdDispatch(cmd_ep, bench::kTotalSb >> 3u, 1, 1); // 1/8 Latin sub_shift=3 (510 WGs)
-        vkCmdPipelineBarrier(cmd_ep, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 1, &to_xfer, 0, nullptr, 0, nullptr);
-        vkCmdCopyBuffer(cmd_ep, b_dev_probe.buf, b_stg_probe.buf, 1, &copy_probe);
-        vkCmdPipelineBarrier(cmd_ep, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &host_bar, 0, nullptr, 0, nullptr);
-        vkEndCommandBuffer(cmd_ep);
-
-        vkBeginCommandBuffer(cmd_q, &bi);
-        vkEndCommandBuffer(cmd_q);
-
-        // 1-WG keep-alive pulse preventing Exynos Mali-G78 1 ms autosuspend power-gating to 0/130 MHz!
         vkBeginCommandBuffer(cmd_tick, &bi);
         vkCmdBindDescriptorSets(cmd_tick, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &ds_ep, 0, nullptr);
         vkCmdBindPipeline(cmd_tick, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
         vkCmdDispatch(cmd_tick, 1, 1, 1);
         vkEndCommandBuffer(cmd_tick);
 
-        // Warm up Mali-G78 DVFS before first camera frame arrives
         auto* params = static_cast<bench::ProbeParamsHost*>(b_params.mapped);
         const auto warm_grid = build_delta_probe_grid_q4(160u);
         bench::fill_probe_params(*params, warm_grid, 31u | (2u << 8u));
         for (int w = 0; w < 24; ++w) {
-            run_cmd(cmd_ep);
+            run_cmd(cmd_ep_1080_q4);
         }
 
         ready = true;
@@ -463,11 +490,29 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<bool>   running{false};
     uint64_t            start_mono_ns = 0ull;
 
+    // Live hot-reconfigurable parameters (LVSP_ULLC_RECONFIG, Lens Epoch, Tally Promotion, Thermal, Warm Standby)
+    std::atomic<uint32_t> target_on_air_kbps{35000u};
+    std::atomic<uint32_t> target_preview_kbps{12000u};
+    std::atomic<bool>     auto_tally_bitrate{true};
+    std::atomic<uint32_t> desired_width{1920u};
+    std::atomic<uint32_t> desired_height{1080u};
+    std::atomic<uint8_t>  active_epoch_id{1u};
+    std::atomic<bool>     force_anchor_req{false};
+    std::atomic<bool>     epoch_reset_req{false};
+    std::atomic<int32_t>  thermal_status{0};
+    std::atomic<uint16_t> bound_ctrl_port{0u};
+    std::atomic<uint64_t> last_peer_alive_ns{0ull};
+    std::atomic<bool>     in_warm_standby{false};
+    std::atomic<uint32_t> consecutive_clean_l2_frames{16u};
+
     // Zero-Standing-Backlog 3-slot atomic drop-oldest Camera2 YUV420 ingress
     struct InFrameSlot {
         std::vector<uint8_t> y;
         std::vector<uint8_t> cb;
         std::vector<uint8_t> cr;
+        int                  w                = 1920;
+        int                  h                = 1088;
+        int                  vis_h            = 1080;
         int64_t              ts_ns            = 0;
         int64_t              exp_ns           = 8'000'000;
         int64_t              t_hal_ns         = -1;
@@ -479,9 +524,9 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::condition_variable    in_direct_done_cv;
     std::atomic<bool>          in_work_hint{false};
     std::array<InFrameSlot, 3> in_slots{};
-    int                        in_ready_slot   = -1; // Latest unconsumed slot [0..2], overwritten on overflow (drop-oldest!)
-    int                        in_enc_slot     = -1; // Slot currently read in-place by enc_thread
-    int                        in_writing_slot = -1; // Slot currently filled by push_camera_yuv420
+    int                        in_ready_slot   = -1;
+    int                        in_enc_slot     = -1;
+    int                        in_writing_slot = -1;
 
     struct DirectCamView {
         const uint8_t* y_ptr            = nullptr;
@@ -502,8 +547,15 @@ struct UllcAndroidLiveTransmitter::Impl {
     bool          in_direct_busy  = false;
     DirectCamView in_direct_view{};
 
-    // Sensors & Pre-Ignition
+    // Sensors & Pre-Ignition + CameraIntrinsicMatrix (updated on lens switch!)
+    struct CameraIntrinsicMatrix {
+        double fx = 1400.0;
+        double fy = 1400.0;
+        double cx = 960.0;
+        double cy = 540.0;
+    };
     std::mutex            sensor_mu;
+    CameraIntrinsicMatrix cam_K{};
     WhipAnchorDelayGate   whip_gate;
     IspPreIgnitionTracker pre_ign;
     double                last_omega_deg_s = 0.0;
@@ -514,10 +566,11 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::thread enc_thread;
     std::thread tx_thread;
 
-    // Ready quantized superblock mailbox -> RANS4 + Network TX pipeline stage (runs IN PARALLEL with next Mali-G78 frame!)
     struct EncodedFrameJob {
         uint32_t                                          frame_id      = 0u;
         uint8_t                                           dst_slot      = 0u;
+        uint8_t                                           epoch_id      = 1u;
+        bool                                              is_720p       = false;
         uint16_t                                          delta_q4      = 160u;
         int16_t                                           eff_y_clean   = -1;
         uint8_t                                           pkt_flags     = 0u;
@@ -531,7 +584,6 @@ struct UllcAndroidLiveTransmitter::Impl {
     EncodedFrameJob                                   tx_job{};
     std::shared_ptr<std::vector<QuantizedSuperblock>> recycle_sbs_ptr;
 
-    // Feedback / hash verification ring (`frame_id % 128 -> tx_slot_fnv1a64`)
     std::mutex                hash_mu;
     std::array<uint32_t, 128> hash_fid{};
     std::array<uint64_t, 128> hash_val{};
@@ -540,6 +592,7 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<uint8_t>  pending_ack_slot{0u};
     std::atomic<bool>     slot0_acked{false};
     std::array<std::atomic<uint32_t>, 5> slot_owner_fid{};
+    std::array<std::atomic<bool>, 5>     slot_clean_acked{};
     std::atomic<uint32_t> active_hold_us{0u};
     std::atomic<uint8_t>  active_tally_on_air{1u};
 
@@ -550,35 +603,139 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::vector<double> queue_samples_ms;
     std::vector<double> sensor_dt_ms;
     int64_t             prev_sensor_sof_ns = 0;
-    uint64_t total_wire_bytes = 0ull;
+    uint64_t            total_wire_bytes   = 0ull;
+    uint64_t            win_wire_bytes     = 0ull;
+    uint64_t            win_wire_start_ns  = 0ull;
 };
 
 UllcAndroidLiveTransmitter::UllcAndroidLiveTransmitter() : impl_(std::make_unique<Impl>()) {}
 UllcAndroidLiveTransmitter::~UllcAndroidLiveTransmitter() { stop(); }
 
+bool UllcAndroidLiveTransmitter::is_running() const noexcept {
+    return impl_->running.load(std::memory_order_acquire);
+}
+
+uint16_t UllcAndroidLiveTransmitter::canonical_ctrl_port() const noexcept {
+    return impl_->bound_ctrl_port.load(std::memory_order_acquire);
+}
+
+uint8_t UllcAndroidLiveTransmitter::reconfigure(uint32_t on_air_kbps,
+                                                uint32_t preview_kbps,
+                                                bool     auto_tally_bitrate,
+                                                uint32_t width,
+                                                uint32_t height) noexcept {
+    if (on_air_kbps >= 4000u) {
+        impl_->target_on_air_kbps.store(on_air_kbps, std::memory_order_relaxed);
+    }
+    if (preview_kbps >= 2000u) {
+        impl_->target_preview_kbps.store(preview_kbps, std::memory_order_relaxed);
+    }
+    impl_->auto_tally_bitrate.store(auto_tally_bitrate, std::memory_order_relaxed);
+    impl_->last_peer_alive_ns.store(mono_ns(), std::memory_order_release);
+    impl_->in_warm_standby.store(false, std::memory_order_release);
+
+    const uint32_t norm_w = (width > 0u && width <= 1280u) ? 1280u : 1920u;
+    const uint32_t norm_h = (norm_w == 1280u || (height > 0u && height <= 720u)) ? 720u : 1080u;
+    const uint32_t prev_w = impl_->desired_width.exchange(norm_w, std::memory_order_acq_rel);
+    const uint32_t prev_h = impl_->desired_height.exchange(norm_h, std::memory_order_acq_rel);
+
+    uint8_t ep = impl_->active_epoch_id.load(std::memory_order_acquire);
+    if (norm_w != prev_w || norm_h != prev_h) {
+        ep = next_nonzero_epoch(ep);
+        impl_->active_epoch_id.store(ep, std::memory_order_release);
+        impl_->epoch_reset_req.store(true, std::memory_order_release);
+        impl_->force_anchor_req.store(true, std::memory_order_release);
+    }
+    impl_->in_cv.notify_all();
+    return ep;
+}
+
+uint8_t UllcAndroidLiveTransmitter::bump_epoch_for_lens_switch(float fx_px, float fy_px) noexcept {
+    if (fx_px > 100.0f && fy_px > 100.0f) {
+        std::lock_guard<std::mutex> lk(impl_->sensor_mu);
+        impl_->cam_K.fx = double(fx_px);
+        impl_->cam_K.fy = double(fy_px);
+        impl_->cam_K.cx = double(impl_->desired_width.load(std::memory_order_relaxed)) * 0.5;
+        impl_->cam_K.cy = double(impl_->desired_height.load(std::memory_order_relaxed)) * 0.5;
+    }
+    const uint8_t ep = next_nonzero_epoch(impl_->active_epoch_id.load(std::memory_order_acquire));
+    impl_->active_epoch_id.store(ep, std::memory_order_release);
+    impl_->epoch_reset_req.store(true, std::memory_order_release);
+    impl_->force_anchor_req.store(true, std::memory_order_release);
+    impl_->last_peer_alive_ns.store(mono_ns(), std::memory_order_release);
+    impl_->in_warm_standby.store(false, std::memory_order_release);
+    impl_->in_cv.notify_all();
+    return ep;
+}
+
+void UllcAndroidLiveTransmitter::set_thermal_status(int android_thermal_status) noexcept {
+    impl_->thermal_status.store(std::clamp(android_thermal_status, 0, 6), std::memory_order_release);
+}
+
+void UllcAndroidLiveTransmitter::notify_lvsp_keepalive() noexcept {
+    impl_->last_peer_alive_ns.store(mono_ns(), std::memory_order_release);
+    if (impl_->in_warm_standby.exchange(false, std::memory_order_acq_rel)) {
+        impl_->force_anchor_req.store(true, std::memory_order_release);
+        impl_->in_cv.notify_all();
+    }
+}
+
 bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     stop();
     impl_->cfg = cfg;
-    impl_->start_mono_ns = mono_ns();
+    const uint64_t now0 = mono_ns();
+    impl_->start_mono_ns = now0;
+
+    const uint32_t init_w = (cfg.width <= 1280u || cfg.height <= 720u) ? 1280u : 1920u;
+    const uint32_t init_h = (init_w == 1280u) ? 720u : 1080u;
+    const uint32_t init_on_air_kbps = (cfg.on_air_kbps > 0u) ? cfg.on_air_kbps : (std::max(4u, cfg.target_mbps) * 1000u);
+    const uint32_t init_pvw_kbps    = (cfg.preview_kbps > 0u) ? cfg.preview_kbps : 12000u;
+    const uint8_t  init_ep          = (cfg.initial_epoch_id == 0u) ? 1u : cfg.initial_epoch_id;
+
+    impl_->target_on_air_kbps.store(init_on_air_kbps, std::memory_order_relaxed);
+    impl_->target_preview_kbps.store(init_pvw_kbps, std::memory_order_relaxed);
+    impl_->auto_tally_bitrate.store(cfg.auto_tally_bitrate, std::memory_order_relaxed);
+    impl_->desired_width.store(init_w, std::memory_order_relaxed);
+    impl_->desired_height.store(init_h, std::memory_order_relaxed);
+    impl_->active_epoch_id.store(init_ep, std::memory_order_relaxed);
+    impl_->force_anchor_req.store(true, std::memory_order_relaxed);
+    impl_->epoch_reset_req.store(false, std::memory_order_relaxed);
+    impl_->bound_ctrl_port.store(0u, std::memory_order_relaxed);
+    impl_->last_peer_alive_ns.store(now0, std::memory_order_relaxed);
+    impl_->in_warm_standby.store(false, std::memory_order_relaxed);
+    impl_->consecutive_clean_l2_frames.store(16u, std::memory_order_relaxed);
+    impl_->active_tally_on_air.store(cfg.initial_tally_on_air ? 1u : 0u, std::memory_order_relaxed);
+    impl_->active_hold_us.store(0u, std::memory_order_relaxed);
+
     {
         std::lock_guard<std::mutex> lk(impl_->stats_mu);
-        impl_->stats = AndroidLiveTxStats{};
+        impl_->stats                   = AndroidLiveTxStats{};
+        impl_->stats.active_width      = init_w;
+        impl_->stats.active_height     = init_h;
+        impl_->stats.active_epoch_id   = init_ep;
+        impl_->stats.last_tally_on_air = cfg.initial_tally_on_air ? 1u : 0u;
+        impl_->stats.target_kbps       = (cfg.initial_tally_on_air || !cfg.auto_tally_bitrate) ? init_on_air_kbps : init_pvw_kbps;
         impl_->rtt_samples_ms.clear();
         impl_->hal_samples_ms.clear();
         impl_->queue_samples_ms.clear();
         impl_->sensor_dt_ms.clear();
         impl_->prev_sensor_sof_ns = 0;
-        impl_->total_wire_bytes = 0ull;
+        impl_->total_wire_bytes   = 0ull;
+        impl_->win_wire_bytes     = 0ull;
+        impl_->win_wire_start_ns  = now0;
     }
 
-    constexpr uint32_t kW = 1920u, kH = 1088u, kCW = 960u, kCH = 544u;
+    constexpr uint32_t kMaxW = 1920u, kMaxH = 1088u, kMaxCW = 960u, kMaxCH = 544u;
     for (auto& sl : impl_->in_slots) {
-        sl.y.assign(size_t(kW) * kH, 128u);
-        sl.cb.assign(size_t(kCW) * kCH, 128u);
-        sl.cr.assign(size_t(kCW) * kCH, 128u);
-        sl.ts_ns = 0;
-        sl.exp_ns = 8'000'000;
-        sl.t_hal_ns = -1;
+        sl.y.assign(size_t(kMaxW) * kMaxH, 128u);
+        sl.cb.assign(size_t(kMaxCW) * kMaxCH, 128u);
+        sl.cr.assign(size_t(kMaxCW) * kMaxCH, 128u);
+        sl.w                = int(init_w);
+        sl.h                = (init_h == 720u) ? 720 : 1088;
+        sl.vis_h            = int(init_h);
+        sl.ts_ns            = 0;
+        sl.exp_ns           = 8'000'000;
+        sl.t_hal_ns         = -1;
         sl.on_avail_mono_ns = 0ull;
     }
     impl_->in_ready_slot   = -1;
@@ -593,8 +750,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->last_acked_clean_slot.store(0u, std::memory_order_relaxed);
     impl_->pending_ack_slot.store(0u, std::memory_order_relaxed);
     impl_->slot0_acked.store(false, std::memory_order_relaxed);
-    for (auto& so : impl_->slot_owner_fid) so.store(0u, std::memory_order_relaxed);
+    for (size_t s = 0u; s < 5u; ++s) {
+        impl_->slot_owner_fid[s].store(0u, std::memory_order_relaxed);
+        impl_->slot_clean_acked[s].store(false, std::memory_order_relaxed);
+    }
 
+    std::atomic<bool> tx_socket_init_done{false};
     impl_->running.store(true, std::memory_order_release);
 
 #if defined(__ANDROID__)
@@ -610,7 +771,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         ASensorEventQueue* q = ASensorManager_createEventQueue(mgr, looper, 1, nullptr, nullptr);
         if (!q) return;
         const int32_t md = ASensor_getMinDelay(gyro);
-        const int32_t per = std::max<int32_t>(2500, (md > 0) ? md : 2500); // 400 Hz
+        const int32_t per = std::max<int32_t>(2500, (md > 0) ? md : 2500);
         ASensorEventQueue_enableSensor(q, gyro);
         ASensorEventQueue_setEventRate(q, gyro, per);
         ASensorEvent evs[32];
@@ -636,29 +797,37 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #endif
 
     // 2) Dedicated Network TX + EW-RLC + QoS2 CS6 C(t) Rx Thread (`cpu4`)
-    impl_->tx_thread = std::thread([this]() {
+    impl_->tx_thread = std::thread([this, &tx_socket_init_done]() {
         pin_to_perf_cluster(true);
         ConnectedDscpTransport tx{};
         const bool opened = tx.open_connected(impl_->cfg.dst_ipv4.c_str(), impl_->cfg.dst_port);
         if (!opened) {
+            tx_socket_init_done.store(true, std::memory_order_release);
 #if defined(__ANDROID__)
             __android_log_print(ANDROID_LOG_ERROR, "UllcLiveTx", "ConnectedDscpTransport open failed for %s:%u",
                                 impl_->cfg.dst_ipv4.c_str(), unsigned(impl_->cfg.dst_port));
 #endif
             return;
         }
+        const uint16_t cport = tx.canonical_ctrl_port();
+        impl_->bound_ctrl_port.store(cport, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> slk(impl_->stats_mu);
+            impl_->stats.canonical_ctrl_port = cport;
+        }
+        tx_socket_init_done.store(true, std::memory_order_release);
+
         EwRlcEncoder fec_enc{};
         std::vector<AlfPacket> batch_pkts[8];
         std::vector<EwRlcRepairPacket> reps;
         reps.reserve(16u);
         uint8_t cbuf[128]{};
-        const uint16_t cport = tx.canonical_ctrl_port();
         uint32_t drop_rng = 0x13579BDFu;
         uint64_t last_log_ns = mono_ns();
+        uint64_t last_standby_probe_ns = last_log_ns;
         double sum_rans_stage_ms = 0.0;
         uint64_t rans_stage_cnt = 0ull;
 
-        // 2 helper big-core threads for 3-way parallel rANS4 ALF encoding while `enc_thread` sleeps on Mali-G78 fence!
         struct RansSlicePool {
             std::mutex              mu;
             std::condition_variable cv_go;
@@ -714,29 +883,63 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
         } rans_pool;
 
-        // Warm up Wi-Fi ARP + router bridge table + RX `ctrl_peer` BEFORE Frame 1 (`S_anchor`) transmits!
+        auto send_ulhi_beacon = [&](uint16_t hold_us, uint8_t slot_byte, uint8_t fid_lsb, uint64_t ts_ns) {
+            uint8_t hello[20]{};
+            hello[0]  = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u; // "ULHI"
+            hello[4]  = uint8_t(impl_->cfg.stream_id);
+            hello[5]  = uint8_t(impl_->cfg.stream_id >> 8u);
+            hello[6]  = uint8_t(cport);
+            hello[7]  = uint8_t(cport >> 8u);
+            hello[8]  = uint8_t(hold_us);
+            hello[9]  = uint8_t(hold_us >> 8u);
+            hello[10] = slot_byte;
+            hello[11] = fid_lsb;
+            for (int k = 0; k < 8; ++k) hello[12 + k] = uint8_t(ts_ns >> (k * 8));
+            (void)tx.send_one(hello, sizeof(hello), 48u);
+        };
+
         for (int w = 0; w < 5; ++w) {
-            uint8_t warm[20]{};
-            warm[0] = 0x55u; warm[1] = 0x4Cu; warm[2] = 0x48u; warm[3] = 0x49u; // "ULHI"
-            warm[4] = uint8_t(impl_->cfg.stream_id);
-            warm[5] = uint8_t(impl_->cfg.stream_id >> 8u);
-            warm[6] = uint8_t(cport);
-            warm[7] = uint8_t(cport >> 8u);
-            const uint64_t tw = mono_ns();
-            for (int k = 0; k < 8; ++k) warm[12 + k] = uint8_t(tw >> (k * 8));
-            (void)tx.send_one(warm, sizeof(warm), 48u);
+            send_ulhi_beacon(0u, 0u, 0u, mono_ns());
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
 
         auto handle_rx_feedback = [&](const UllcCtrlFeedbackWire& fb, uint8_t rx_dscp) {
             const uint64_t now_rx = mono_ns();
-            impl_->active_tally_on_air.store(fb.tally_on_air, std::memory_order_relaxed);
-            impl_->active_hold_us.store(fb.tally_on_air ? 0u : fb.tx_hold_delay_us, std::memory_order_relaxed);
+            impl_->last_peer_alive_ns.store(now_rx, std::memory_order_release);
+            if (impl_->in_warm_standby.exchange(false, std::memory_order_acq_rel)) {
+                impl_->force_anchor_req.store(true, std::memory_order_release);
+                impl_->in_cv.notify_all();
+            }
 
-            // Closed-loop reference slot promotion: ONLY advance `last_acked_clean_slot` when all 4080 SBs are clean
-            // AND `slot_owner_fid[fb.acked_slot] == fb.acked_frame_id` (never promote a slot already reused in flight!).
-            if (fb.clean_sb_count >= 4080u && fb.acked_slot < 5u) {
-                if (impl_->slot_owner_fid[fb.acked_slot].load(std::memory_order_acquire) == fb.acked_frame_id) {
+            const uint8_t new_air  = fb.tally_on_air ? 1u : 0u;
+            const uint8_t prev_air = impl_->active_tally_on_air.exchange(new_air, std::memory_order_acq_rel);
+            impl_->active_hold_us.store(new_air ? 0u : fb.tx_hold_delay_us, std::memory_order_release);
+
+            if (fb.lost_l2_pkts == 0u) {
+                const uint32_t cur_cl = impl_->consecutive_clean_l2_frames.load(std::memory_order_relaxed);
+                if (cur_cl < 1000u) {
+                    impl_->consecutive_clean_l2_frames.store(cur_cl + 1u, std::memory_order_relaxed);
+                }
+            } else {
+                impl_->consecutive_clean_l2_frames.store(0u, std::memory_order_relaxed);
+            }
+
+            // Gate M5.2 2.4: Instant 1-Frame Promotion (`PreviewOffAir -> ProgramOnAir`):
+            // immediately zero `tx_hold_delay_us`, jump to `on_air_kbps`, enable L2 in ref if clean, and force `S_anchor`!
+            if (prev_air == 0u && new_air == 1u) {
+                impl_->force_anchor_req.store(true, std::memory_order_release);
+            }
+
+            const bool cur_720 = (impl_->desired_width.load(std::memory_order_relaxed) <= 1280u);
+            const uint16_t fallback_sbs = cur_720 ? 1800u : 4080u;
+            const uint16_t exp_sbs = ((fb.reserved >> 8u) != 0u)
+                                         ? static_cast<uint16_t>((fb.reserved >> 8u) & 0xFFFFu)
+                                         : fallback_sbs;
+
+            if (fb.clean_sb_count >= exp_sbs && fb.acked_slot < 5u) {
+                if (impl_->slot_owner_fid[fb.acked_slot].load(std::memory_order_acquire) == fb.acked_frame_id &&
+                    fb.acked_frame_id != 0u) {
+                    impl_->slot_clean_acked[fb.acked_slot].store(true, std::memory_order_release);
                     if (fb.acked_slot == 0u) {
                         impl_->slot0_acked.store(true, std::memory_order_release);
                         impl_->last_acked_clean_slot.store(0u, std::memory_order_release);
@@ -748,7 +951,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
 
             bool hash_checked = false, hash_ok = false;
-            if (impl_->cfg.audit_slot_hash && fb.clean_sb_count >= 4080u && fb.rx_slot_fnv1a64 != 0ull) {
+            if (impl_->cfg.audit_slot_hash && fb.clean_sb_count >= exp_sbs && fb.rx_slot_fnv1a64 != 0ull) {
                 std::lock_guard<std::mutex> hlk(impl_->hash_mu);
                 const size_t slot_h = fb.acked_frame_id & 127u;
                 if (impl_->hash_fid[slot_h] == fb.acked_frame_id && impl_->hash_val[slot_h] != 0ull) {
@@ -757,12 +960,18 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
 
+            uint8_t clean_slots = 0u;
+            for (size_t s = 0u; s < 5u; ++s) {
+                if (impl_->slot_clean_acked[s].load(std::memory_order_relaxed)) ++clean_slots;
+            }
+
             std::lock_guard<std::mutex> slk(impl_->stats_mu);
             ++impl_->stats.ctrl_cs6_rx;
             if (rx_dscp == 48u) ++impl_->stats.ctrl_dscp48_rx;
             impl_->stats.last_rx_fec_healed = fb.fec_recovered;
-            impl_->stats.last_hold_delay_us = fb.tx_hold_delay_us;
-            impl_->stats.last_tally_on_air  = fb.tally_on_air;
+            impl_->stats.last_hold_delay_us = new_air ? 0u : fb.tx_hold_delay_us;
+            impl_->stats.last_tally_on_air  = new_air;
+            impl_->stats.clean_slot_count   = clean_slots;
             if (fb.echo_tx_ns > 0ull && now_rx > fb.echo_tx_ns && (now_rx - fb.echo_tx_ns) < 200'000'000ULL) {
                 impl_->rtt_samples_ms.push_back(double(now_rx - fb.echo_tx_ns) * 1e-6);
             }
@@ -790,6 +999,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             handle_rx_feedback(fb, rx_dscp);
                         }
                     }
+                    // Warm Standby lightweight 80 ms beacon so PC responds with C(t) within < 20 ms upon reconnection!
+                    const uint64_t now_idle = mono_ns();
+                    if (impl_->in_warm_standby.load(std::memory_order_acquire) &&
+                        (now_idle - last_standby_probe_ns) >= 80'000'000ULL) {
+                        last_standby_probe_ns = now_idle;
+                        send_ulhi_beacon(0u, 0u, 0u, now_idle);
+                    }
                     continue;
                 }
                 job = std::move(impl_->tx_job);
@@ -797,19 +1013,25 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
             if (!job.sbs_ptr || job.sbs_ptr->empty()) continue;
             const auto& job_sbs = *job.sbs_ptr;
+            const uint16_t batch_stride = job.is_720p ? 240u : 540u;
+            const uint16_t last_cnt     = job.is_720p ? 120u : 300u;
 
-            // 3T Parallel rANS4 ALF encoding across batches 0..7 (`cpu4..7`, overlapped with Mali-G78 + Recon/Deblock!)
             const uint64_t t_r0 = mono_ns();
             rans_pool.run_3way([&](int wid) {
                 const int b0 = (wid == 0) ? 0 : (wid == 1 ? 3 : 6);
                 const int b1 = (wid == 0) ? 3 : (wid == 1 ? 6 : 8);
                 for (int b = b0; b < b1; ++b) {
-                    const uint16_t sb0 = static_cast<uint16_t>(b * 540);
-                    const uint16_t cnt = (b == 7) ? 300u : 540u;
+                    const uint16_t sb0 = static_cast<uint16_t>(b * batch_stride);
+                    const uint16_t cnt = (b == 7) ? last_cnt : batch_stride;
                     batch_pkts[b].clear();
                     encode_batch_rans4_alf({&job_sbs[sb0], cnt}, job.frame_id, static_cast<uint8_t>(b), sb0,
                                            job.delta_q4, job.eff_y_clean, job.pkt_flags, 8u,
                                            batch_pkts[b]);
+                    if (job.epoch_id != 0u || job.is_720p) {
+                        for (auto& pkt : batch_pkts[b]) {
+                            stamp_alf_epoch_and_res(pkt, job.epoch_id, job.is_720p);
+                        }
+                    }
                 }
             });
             sum_rans_stage_ms += double(mono_ns() - t_r0) * 1e-6;
@@ -823,7 +1045,6 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
             job.sbs_ptr.reset();
 
-            // Apply bounded VSync Quasi-TDMA hold ONLY for PreviewOffAir (`0 us` strictly for ProgramOnAir!)
             const uint32_t hold_us = impl_->active_tally_on_air.load(std::memory_order_relaxed)
                                          ? 0u
                                          : std::min<uint32_t>(5000u, impl_->active_hold_us.load(std::memory_order_relaxed));
@@ -831,20 +1052,11 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 std::this_thread::sleep_for(std::chrono::microseconds(hold_us));
             }
 
-            // Send 20-byte ULHI pre-ignition beacon carrying canonical ctrl_port + applied_hold_us + dst_slot + echo_tx_ns
             const uint64_t t_send_ns = mono_ns();
-            uint8_t hello[20]{};
-            hello[0]  = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u; // "ULHI"
-            hello[4]  = uint8_t(impl_->cfg.stream_id);
-            hello[5]  = uint8_t(impl_->cfg.stream_id >> 8u);
-            hello[6]  = uint8_t(cport);
-            hello[7]  = uint8_t(cport >> 8u);
-            hello[8]  = uint8_t(hold_us);
-            hello[9]  = uint8_t(hold_us >> 8u);
-            hello[10] = static_cast<uint8_t>(0x80u | (job.dst_slot & 0x07u));
-            hello[11] = static_cast<uint8_t>(job.frame_id & 0xFFu);
-            for (int k = 0; k < 8; ++k) hello[12 + k] = uint8_t(t_send_ns >> (k * 8));
-            (void)tx.send_one(hello, sizeof(hello), 48u); // CS6 beacon
+            send_ulhi_beacon(static_cast<uint16_t>(hold_us),
+                             static_cast<uint8_t>(0x80u | (job.dst_slot & 0x07u)),
+                             static_cast<uint8_t>(job.frame_id & 0xFFu),
+                             t_send_ns);
 
             const double elapsed_s = double(t_send_ns - impl_->start_mono_ns) * 1e-9;
             const bool in_loss_win =
@@ -856,7 +1068,10 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             fec_enc.reset_frame(job.frame_id);
             for (uint8_t b = 0u; b < 8u; ++b) {
                 if (b == 4u) {
-                    (void)tx.send_one(hello, sizeof(hello), 48u); // Mid-frame redundant CS6 ULHI
+                    send_ulhi_beacon(static_cast<uint16_t>(hold_us),
+                                     static_cast<uint8_t>(0x80u | (job.dst_slot & 0x07u)),
+                                     static_cast<uint8_t>(job.frame_id & 0xFFu),
+                                     t_send_ns);
                 }
                 auto& pkts = batch_pkts[b];
                 reps.clear();
@@ -864,12 +1079,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
                 for (const auto& p : pkts) {
                     const SubbandLayer layer = p.layer();
-                    const uint8_t dscp = p.dscp(); // U0/U1 -> CS4 (AC_VI), L2 -> CS0 (AC_BE)
+                    const uint8_t dscp = p.dscp();
                     if (in_loss_win && layer != SubbandLayer::L2_Detail) {
                         drop_rng ^= drop_rng << 13u; drop_rng ^= drop_rng >> 17u; drop_rng ^= drop_rng << 5u;
                         if ((drop_rng % 100u) < impl_->cfg.loss_inject_pct) {
                             ++frame_inj_drop;
-                            continue; // Intentionally drop U0/U1 on wire -> EW-RLC heals it on studio-pc!
+                            continue;
                         }
                     }
                     (void)tx.send_one(p.bytes.data(), p.size, dscp);
@@ -877,13 +1092,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     frame_bytes += p.size + 42u;
                 }
                 for (const auto& r : reps) {
-                    (void)tx.send_one(r.bytes.data(), r.size, 32u); // Proactive EW-RLC repair coalesced in CS4
+                    (void)tx.send_one(r.bytes.data(), r.size, 32u);
                     ++frame_reps;
                     frame_bytes += r.size + 42u;
                 }
             }
 
-            // Poll incoming QoS2 CS6 C(t) feedback datagrams from studio-pc
             for (int poll = 0; poll < 16; ++poll) {
                 uint8_t rx_dscp = 0u;
                 const size_t n = tx.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp);
@@ -894,20 +1108,29 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
 
+            const uint64_t now_l = mono_ns();
             {
                 std::lock_guard<std::mutex> slk(impl_->stats_mu);
                 impl_->stats.pkts_sent          += frame_pkts;
                 impl_->stats.fec_repair_sent    += frame_reps;
                 impl_->stats.pkts_injected_loss += frame_inj_drop;
                 impl_->total_wire_bytes         += frame_bytes;
-                const double dur_s = std::max(0.1, double(mono_ns() - impl_->start_mono_ns) * 1e-9);
+                impl_->win_wire_bytes           += frame_bytes;
+                const double dur_s = std::max(0.1, double(now_l - impl_->start_mono_ns) * 1e-9);
                 impl_->stats.avg_bitrate_mbps = (double(impl_->total_wire_bytes) * 8.0) / (dur_s * 1e6);
+                const double win_s = double(now_l - impl_->win_wire_start_ns) * 1e-9;
+                if (win_s >= 0.40) {
+                    impl_->stats.inst_bitrate_mbps = (double(impl_->win_wire_bytes) * 8.0) / (win_s * 1e6);
+                    impl_->win_wire_bytes          = 0ull;
+                    impl_->win_wire_start_ns       = now_l;
+                } else if (impl_->stats.inst_bitrate_mbps <= 0.01) {
+                    impl_->stats.inst_bitrate_mbps = impl_->stats.avg_bitrate_mbps;
+                }
                 if (rans_stage_cnt > 0ull) {
                     impl_->stats.avg_rans_ms = sum_rans_stage_ms / double(rans_stage_cnt);
                 }
             }
 
-            const uint64_t now_l = mono_ns();
             if (now_l - last_log_ns >= 2'000'000'000ULL) {
                 last_log_ns = now_l;
 #if defined(__ANDROID__)
@@ -917,11 +1140,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         }
     });
 
-    // 3) Main Encoder Thread (Vulkan Mali-G78 + 3T cpu5..7 rANS4 + Normative Closed-Loop Reference Bank)
+    // Wait briefly so `canonical_ctrl_port()` is immediately ready for `LVSP_ULLC_START_ACK`!
+    const uint64_t wait_dl = mono_ns() + 60'000'000ULL;
+    while (!tx_socket_init_done.load(std::memory_order_acquire) && mono_ns() < wait_dl) {
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+
+    // 3) Main Encoder Thread (Vulkan Mali-G78/Adreno + 3T cpu5..7 + Dynamic 1080p/720p + Warm Standby + Thermal)
     impl_->enc_thread = std::thread([this]() {
-        pin_to_perf_cluster(true); // Cortex-A78 + Cortex-X1 cluster {4..7}
-        constexpr int W = 1920, H = 1088, CW = 960, CH = 544;
-        constexpr int SB_COLS = W / 32, SB_ROWS = H / 16, TOTAL_SB = SB_COLS * SB_ROWS;
+        pin_to_perf_cluster(true);
         const auto freq_order = bench::build_freq_order();
 
 #if defined(__ANDROID__)
@@ -934,6 +1161,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         }
 #endif
 
+        int W        = (impl_->desired_width.load(std::memory_order_relaxed) <= 1280u) ? 1280 : 1920;
+        int VIS_H    = (W == 1280) ? 720 : 1080;
+        int H        = (W == 1280) ? 720 : 1088;
+        int CW       = W / 2;
+        int CH       = H / 2;
+        int SB_COLS  = W / 32;
+        int SB_ROWS  = H / 16;
+        int TOTAL_SB = SB_COLS * SB_ROWS;
+
         std::array<std::vector<uint8_t>, 5> slots_y, slots_cb, slots_cr;
         for (size_t s = 0; s < 5u; ++s) {
             slots_y[s].assign(size_t(W) * H, 128u);
@@ -943,7 +1179,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         std::vector<uint8_t> next_y(size_t(W) * H, 128u);
         std::vector<uint8_t> next_cb(size_t(CW) * CH, 128u);
         std::vector<uint8_t> next_cr(size_t(CW) * CH, 128u);
-        std::vector<uint16_t> sb_blk_nz_mask(TOTAL_SB, 0x0FFFu);
+        std::vector<uint16_t> sb_blk_nz_mask(size_t(TOTAL_SB), 0x0FFFu);
         ReferenceSlotBank slot_bank(W, H);
 
         uint32_t fid = 1u;
@@ -952,9 +1188,10 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         uint64_t pending_ack_sent_ns = 0ull;
         uint16_t cur_delta_q4 = 64u;
         double smooth_dt_s = 1.0 / 60.0;
+        double smooth_thermal_scale = 1.0;
         uint64_t prev_enc_start_ns = 0ull;
+        uint64_t last_freq_poll_ns = 0ull;
 
-        // Persistent 2-worker big-core pool (`cpu5`, `cpu6`) assisting `cpu7` -> 0 pthread_create per frame!
         struct SlicePool {
             std::mutex              mu;
             std::condition_variable cv_go;
@@ -974,7 +1211,6 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #endif
                     uint64_t my_gen = 0ull;
                     while (true) {
-                        // Brief user-space spin avoids 0.3 ms Android futex wake lag between Step A/B/C!
                         bool woke = false;
                         for (int sp = 0; sp < 400; ++sp) {
                             if (quit.load(std::memory_order_relaxed)) return;
@@ -1037,13 +1273,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             pool.worker_tids[1].load(std::memory_order_acquire)
         };
         const size_t adpf_cnt = (adpf_tids[1] > 0 && adpf_tids[2] > 0) ? 3u : 1u;
-        AdpfHintGuard adpf(adpf_tids, adpf_cnt, 1'600'000); // 1.6 ms target (Gate M2 proven) boosts Mali-G78 + Cortex-X1/A78!
+        AdpfHintGuard adpf(adpf_tids, adpf_cnt, 1'600'000);
 #endif
 
         double sum_gpu_ms = 0.0, sum_tot_ms = 0.0;
         uint64_t last_vk_keepwarm_ns = mono_ns();
         std::mutex recon_mu;
         std::condition_variable recon_cv;
+        std::condition_variable recon_idle_cv;
         std::function<void()> recon_task;
         std::atomic<bool> recon_busy{false};
         bool recon_stop = false;
@@ -1064,11 +1301,45 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     recon_task = nullptr;
                 }
                 if (fn) fn();
-                recon_busy.store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> rlk(recon_mu);
+                    recon_busy.store(false, std::memory_order_release);
+                }
+                recon_idle_cv.notify_all();
             }
         });
 
+        auto wait_bg_recon_idle = [&]() {
+            if (!recon_busy.load(std::memory_order_acquire)) return;
+            std::unique_lock<std::mutex> rlk(recon_mu);
+            recon_idle_cv.wait(rlk, [&]() { return !recon_busy.load(std::memory_order_acquire); });
+        };
+
         while (impl_->running.load(std::memory_order_acquire)) {
+            // Gate M5.2 4.1: Warm Standby (> 1.5 s without C(t) or LVSP keepalive):
+            // stops Vulkan keepwarm & frame encoding while keeping camera preview open; resumes < 100 ms on wake!
+            const uint64_t now_chk = mono_ns();
+            if (impl_->cfg.enable_warm_standby) {
+                const uint64_t last_peer = impl_->last_peer_alive_ns.load(std::memory_order_acquire);
+                if (now_chk > last_peer && (now_chk - last_peer) > 1'500'000'000ULL) {
+                    if (!impl_->in_warm_standby.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> slk(impl_->stats_mu);
+                        impl_->stats.warm_standby = true;
+                    }
+                    std::unique_lock<std::mutex> lk(impl_->in_mu);
+                    impl_->in_ready_slot = -1; // Drain camera mailbox cleanly while sleeping
+                    impl_->in_cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
+                        return !impl_->in_warm_standby.load(std::memory_order_acquire) ||
+                               !impl_->running.load(std::memory_order_acquire);
+                    });
+                    prev_enc_start_ns = 0ull;
+                    continue;
+                } else if (impl_->in_warm_standby.exchange(false, std::memory_order_acq_rel)) {
+                    std::lock_guard<std::mutex> slk(impl_->stats_mu);
+                    impl_->stats.warm_standby = false;
+                }
+            }
+
             if (prev_enc_start_ns != 0ull) {
                 const uint64_t since_prev = mono_ns() - prev_enc_start_ns;
                 if (since_prev >= 11'500'000ULL && since_prev <= 18'500'000ULL) {
@@ -1090,9 +1361,11 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     }
                 }
             }
+
             int enc_slot_idx = -1;
             bool use_direct_cam = false;
             Impl::DirectCamView dview{};
+            int slot_w = W, slot_vis_h = VIS_H;
             int64_t cap_ts = 0, exp_ns = 8'000'000, t_hal_ns = -1;
             uint64_t on_avail_mono_ns = 0ull;
             {
@@ -1119,15 +1392,19 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     use_direct_cam         = true;
                     dview                  = impl_->in_direct_view;
                     impl_->in_direct_ready = false;
+                    slot_w                 = dview.src_w;
+                    slot_vis_h             = dview.src_h;
                     cap_ts                 = dview.ts_ns;
                     exp_ns                 = dview.exp_ns;
                     t_hal_ns               = dview.t_hal_ns;
                     on_avail_mono_ns       = dview.on_avail_mono_ns;
                 } else if (impl_->in_ready_slot >= 0) {
-                    enc_slot_idx = impl_->in_ready_slot;
+                    enc_slot_idx         = impl_->in_ready_slot;
                     impl_->in_ready_slot = -1;
                     impl_->in_enc_slot   = enc_slot_idx;
                     const auto& sl       = impl_->in_slots[size_t(enc_slot_idx)];
+                    slot_w               = sl.w;
+                    slot_vis_h           = sl.vis_h;
                     cap_ts               = sl.ts_ns;
                     exp_ns               = sl.exp_ns;
                     t_hal_ns             = sl.t_hal_ns;
@@ -1145,16 +1422,63 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
 
+            // Apply hot resolution / epoch transitions cleanly on frame boundary!
+            const int want_w     = (slot_w <= 1280) ? 1280 : 1920;
+            const int want_vis_h = (want_w == 1280) ? 720  : 1080;
+            const int want_h     = (want_w == 1280) ? 720  : 1088;
+            const bool did_epoch_reset = impl_->epoch_reset_req.exchange(false, std::memory_order_acq_rel);
+            if (want_w != W || want_h != H || did_epoch_reset) {
+                wait_bg_recon_idle();
+                if (want_w != W || want_h != H) {
+                    W        = want_w;
+                    VIS_H    = want_vis_h;
+                    H        = want_h;
+                    CW       = W / 2;
+                    CH       = H / 2;
+                    SB_COLS  = W / 32;
+                    SB_ROWS  = H / 16;
+                    TOTAL_SB = SB_COLS * SB_ROWS;
+                    for (size_t s = 0; s < 5u; ++s) {
+                        slots_y[s].assign(size_t(W) * H, 128u);
+                        slots_cb[s].assign(size_t(CW) * CH, 128u);
+                        slots_cr[s].assign(size_t(CW) * CH, 128u);
+                    }
+                    next_y.assign(size_t(W) * H, 128u);
+                    next_cb.assign(size_t(CW) * CH, 128u);
+                    next_cr.assign(size_t(CW) * CH, 128u);
+                    sb_blk_nz_mask.assign(size_t(TOTAL_SB), 0x0FFFu);
+                    slot_bank = ReferenceSlotBank(W, H);
+                } else {
+                    for (size_t s = 0; s < 5u; ++s) {
+                        std::fill(slots_y[s].begin(), slots_y[s].end(), uint8_t(128u));
+                        std::fill(slots_cb[s].begin(), slots_cb[s].end(), uint8_t(128u));
+                        std::fill(slots_cr[s].begin(), slots_cr[s].end(), uint8_t(128u));
+                    }
+                    slot_bank = ReferenceSlotBank(W, H);
+                }
+                impl_->slot0_acked.store(false, std::memory_order_release);
+                impl_->last_acked_clean_slot.store(0u, std::memory_order_release);
+                impl_->pending_ack_slot.store(0u, std::memory_order_release);
+                for (size_t s = 0u; s < 5u; ++s) {
+                    impl_->slot_owner_fid[s].store(0u, std::memory_order_release);
+                    impl_->slot_clean_acked[s].store(false, std::memory_order_release);
+                }
+            }
+
+            const bool is_720p    = (W == 1280);
+            const uint8_t cur_ep  = impl_->active_epoch_id.load(std::memory_order_acquire);
+            const int batch_h_px  = is_720p ? 96 : kDefaultBatchHeightPx;
+
             const uint8_t* const cur_y  = use_direct_cam ? dview.y_ptr : impl_->in_slots[size_t(enc_slot_idx)].y.data();
             const uint8_t* const cur_cb = use_direct_cam ? dview.u_ptr : impl_->in_slots[size_t(enc_slot_idx)].cb.data();
             const uint8_t* const cur_cr = use_direct_cam ? dview.v_ptr : impl_->in_slots[size_t(enc_slot_idx)].cr.data();
             const int cur_y_stride      = use_direct_cam ? dview.y_stride : W;
             const int cur_uv_row_stride = use_direct_cam ? dview.uv_row_stride : CW;
             const int cur_uv_pix_stride = use_direct_cam ? dview.uv_pixel_stride : 1;
-            const int cur_src_h         = use_direct_cam ? std::min(1080, dview.src_h) : H;
-            const int cur_src_ch        = use_direct_cam ? std::min(540, dview.src_h / 2) : CH;
+            const int cur_src_h         = use_direct_cam ? std::min(VIS_H, dview.src_h) : std::min(H, slot_vis_h);
+            const int cur_src_ch        = std::max(1, cur_src_h / 2);
 
-            const uint64_t t0 = mono_ns(); // Exact t_vulkan_start!
+            const uint64_t t0 = mono_ns();
             last_vk_keepwarm_ns = t0;
             if (on_avail_mono_ns > 0ull && t0 >= on_avail_mono_ns) {
                 const double q_ms = double(t0 - on_avail_mono_ns) * 1e-6;
@@ -1172,9 +1496,21 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 smooth_dt_s = 0.85 * smooth_dt_s + 0.15 * inst_dt;
             }
             prev_enc_start_ns = t0;
-            const double target_frame_bytes = (double(impl_->cfg.target_mbps) * 1e6 / 8.0) * smooth_dt_s;
+
+            // Compute instantaneous target kbps from Tally + Thermal Safeguard (`THERMAL_STATUS_SEVERE` >= 3 -> -30%)
+            const bool tally_air = (impl_->active_tally_on_air.load(std::memory_order_acquire) != 0u);
+            const bool auto_br   = impl_->auto_tally_bitrate.load(std::memory_order_relaxed);
+            const uint32_t base_kbps = (tally_air || !auto_br)
+                                           ? impl_->target_on_air_kbps.load(std::memory_order_relaxed)
+                                           : impl_->target_preview_kbps.load(std::memory_order_relaxed);
+            const int32_t therm = impl_->thermal_status.load(std::memory_order_acquire);
+            const bool thermal_severe = (therm >= 3);
+            const double desired_therm_scale = thermal_severe ? 0.70 : 1.00;
+            smooth_thermal_scale = 0.90 * smooth_thermal_scale + 0.10 * desired_therm_scale;
+            const uint32_t eff_kbps = static_cast<uint32_t>(std::max(3000.0, double(base_kbps) * smooth_thermal_scale));
+            const double target_frame_bytes = (double(eff_kbps) * 1000.0 / 8.0) * smooth_dt_s;
+
 #if defined(__ANDROID__)
-            // Pre-ignite Mali-G78 IN PARALLEL with CPU `prep_slice` so PLL wakes from autosuspend before `cmd_ep`!
             if (vk.ready) vk.submit_async_tick();
 #endif
             {
@@ -1182,7 +1518,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 impl_->pre_ign.observe_completed_frame(cap_ts, std::max<int64_t>(100'000, exp_ns), int64_t(t0));
                 (void)impl_->whip_gate.step_and_can_lock_anchor(impl_->last_omega_deg_s);
             }
-            // Acquire recycled superblock vector (or allocate once)
+
             std::shared_ptr<std::vector<QuantizedSuperblock>> sbs_ptr;
             {
                 std::lock_guard<std::mutex> lk(impl_->tx_mu);
@@ -1192,11 +1528,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 sbs_ptr = std::make_shared<std::vector<QuantizedSuperblock>>(size_t(TOTAL_SB));
             }
             auto& frame_sbs = *sbs_ptr;
-            // Closed-loop slot selection: Frame 1 initializes `S_anchor` (slot 0); if peer wasn't listening yet,
-            // re-seed slot 0 once every 15 frames ONLY until the first `C(t)` ACK arrives, then strictly 0 IDRs!
-            const bool need_init_anchor = (fid == 1u) ||
+
+            const bool explicit_anchor  = impl_->force_anchor_req.exchange(false, std::memory_order_acq_rel);
+            const bool need_init_anchor = explicit_anchor || (fid == 1u) ||
                                           (!impl_->slot0_acked.load(std::memory_order_acquire) && (fid % 15u == 0u));
             const bool is_anchor = need_init_anchor;
+            if (is_anchor) {
+                wait_bg_recon_idle(); // Ensure bg_recon_worker never races with synchronous anchor slot 0 update!
+            }
+
             const uint32_t prev_slot = is_anchor
                                            ? 0u
                                            : static_cast<uint32_t>(impl_->last_acked_clean_slot.load(std::memory_order_acquire));
@@ -1209,17 +1549,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     impl_->pending_ack_slot.store(0u, std::memory_order_release);
                 }
                 if (pend == 0u && !recon_busy.load(std::memory_order_acquire)) {
-                    // Promote a new protected reference candidate slot (never overwritten until ACKed or 90ms timeout!)
                     do {
                         ring_slot = (ring_slot % 4u) + 1u;
                     } while (ring_slot == prev_slot || ring_slot == prev_dst_slot);
                     dst_slot = ring_slot;
                     is_ref_candidate = true;
                     pending_ack_sent_ns = t0;
-                    impl_->slot_owner_fid[dst_slot].store(0u, std::memory_order_release); // Published ONLY after async recon finishes!
+                    impl_->slot_owner_fid[dst_slot].store(0u, std::memory_order_release);
                     impl_->pending_ack_slot.store(static_cast<uint8_t>(dst_slot), std::memory_order_release);
                 } else {
-                    // Non-reference scratch display frame: never touches `prev_slot` OR in-flight `pending_ack_slot`!
                     do {
                         ring_slot = (ring_slot % 4u) + 1u;
                     } while (ring_slot == prev_slot || ring_slot == pend || ring_slot == prev_dst_slot);
@@ -1228,13 +1566,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     impl_->slot_owner_fid[dst_slot].store(0u, std::memory_order_release);
                 }
             } else {
-                impl_->slot_owner_fid[0].store(fid, std::memory_order_release);
+                impl_->slot_owner_fid[0].store(0u, std::memory_order_release);
             }
             prev_dst_slot = dst_slot;
 
-            // Rolling Intra refresh wave (2 SB rows per frame -> full frame refresh every 34 frames = 0.56 s, 0 IDR!)
             const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
-            const bool ref_excl_l2 = true; // T14: L2 non-reference -> 0 slot drift even under CS0 loss!
+            // Gate M5.2 2.4: When ON AIR and recent CS0 L2 channel is clean (>= 8 frames with 0 lost L2 SBs),
+            // disable `ref_excludes_l2` (`false`) so reference bank includes full L2 detail; under Preview or loss, `true`!
+            const bool clean_l2_chan = (impl_->consecutive_clean_l2_frames.load(std::memory_order_relaxed) >= 8u);
+            const bool ref_excl_l2   = !(tally_air && clean_l2_chan);
 
 #if defined(__ANDROID__)
             int32_t* vk_res_packed = vk.ready ? static_cast<int32_t*>(vk.b_res_in.mapped) : nullptr;
@@ -1242,7 +1582,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             int32_t* vk_res_packed = nullptr;
 #endif
 
-            // Step A: Build spatial residual with fast Per-Superblock Intra/Inter SAD Mode Decision (3T parallel)
+            const int slice_r1 = SB_ROWS / 3;
+            const int slice_r2 = (2 * SB_ROWS) / 3;
+
             auto prep_slice = [&](int sby0, int sby1) {
                 for (int sby = sby0; sby < sby1; ++sby) {
                     const bool wave_intra = is_anchor || (sby * 16 == eff_y_clean) || (sby * 16 == ((eff_y_clean + 16) % H));
@@ -1259,14 +1601,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             for (int r = 0; r < 16; r += 4) {
                                 const int sy = std::min(sby * 16 + r, cur_src_h - 1);
                                 const size_t ro_src = size_t(sy) * size_t(cur_y_stride) + sbx * 32;
-                                const size_t ro_ref = size_t(sby * 16 + r) * W + sbx * 32;
+                                const size_t ro_ref = size_t(sby * 16 + r) * size_t(W) + sbx * 32;
                                 for (int c = 0; c < 32; c += 4) {
                                     const int cv = int(cur_y[ro_src + c]);
                                     sad_inter += static_cast<uint32_t>(std::abs(cv - int(ref_y[ro_ref + c])));
                                     sad_intra += static_cast<uint32_t>(std::abs(cv - 128));
                                 }
                             }
-                            // Instant scene-cut / optical-flash switch: 100% single-frame step response with 0 IDR!
                             if (sad_inter > sad_intra + 64u) {
                                 use_intra = true;
                             }
@@ -1286,7 +1627,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 for (int r = 0; r < 8; ++r) {
                                     const int sy = std::min(by + r, cur_src_h - 1);
                                     const size_t src_off = size_t(sy) * size_t(cur_y_stride) + bx;
-                                    const size_t ref_off = size_t(by + r) * W + bx;
+                                    const size_t ref_off = size_t(by + r) * size_t(W) + bx;
                                     const uint8x8_t vc = vld1_u8(&cur_y[src_off]);
                                     const uint8x8_t vp = use_intra ? v128 : vld1_u8(&ref_y[ref_off]);
                                     const int16x8_t vd = vreinterpretq_s16_u16(vsubl_u8(vc, vp));
@@ -1296,7 +1637,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 for (int r = 0; r < 8; ++r) {
                                     const int sy = std::min(by + r, cur_src_h - 1);
                                     const size_t src_off = size_t(sy) * size_t(cur_y_stride) + bx;
-                                    const size_t ref_off = size_t(by + r) * W + bx;
+                                    const size_t ref_off = size_t(by + r) * size_t(W) + bx;
                                     for (int c = 0; c < 8; c += 2) {
                                         const int16_t p0 = use_intra ? 128 : int16_t(ref_y[ref_off + c]);
                                         const int16_t p1 = use_intra ? 128 : int16_t(ref_y[ref_off + c + 1]);
@@ -1319,7 +1660,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                     for (int r = 0; r < 8; ++r) {
                                         const int scy = std::min(cy + r, cur_src_ch - 1);
                                         const size_t src_row = size_t(scy) * size_t(cur_uv_row_stride);
-                                        const size_t ref_off = size_t(cy + r) * CW + cx;
+                                        const size_t ref_off = size_t(cy + r) * size_t(CW) + cx;
                                         uint8x8_t vc;
                                         if (cur_uv_pix_stride == 1) {
                                             vc = vld1_u8(&sc[src_row + cx]);
@@ -1338,7 +1679,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                     for (int r = 0; r < 8; ++r) {
                                         const int scy = std::min(cy + r, cur_src_ch - 1);
                                         const size_t src_row = size_t(scy) * size_t(cur_uv_row_stride);
-                                        const size_t ref_off = size_t(cy + r) * CW + cx;
+                                        const size_t ref_off = size_t(cy + r) * size_t(CW) + cx;
                                         for (int c = 0; c < 8; c += 2) {
                                             const int16_t p0 = use_intra ? 128 : int16_t(rc[ref_off + c]);
                                             const int16_t p1 = use_intra ? 128 : int16_t(rc[ref_off + c + 1]);
@@ -1350,14 +1691,57 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #endif
                                 }
                             }
+                        } else {
+                            // Host CPU fallback path (non-Android tests)
+                            for (int b = 0; b < 8; ++b) {
+                                const int bx = sbx * 32 + (b & 3) * 8;
+                                const int by = sby * 16 + (b >> 2) * 8;
+                                int16_t res8[64]{}, coeff8[64]{};
+                                for (int r = 0; r < 8; ++r) {
+                                    const int sy = std::min(by + r, cur_src_h - 1);
+                                    const size_t src_off = size_t(sy) * size_t(cur_y_stride) + bx;
+                                    const size_t ref_off = size_t(by + r) * size_t(W) + bx;
+                                    for (int c = 0; c < 8; ++c) {
+                                        const int p = use_intra ? 128 : int(ref_y[ref_off + c]);
+                                        res8[r * 8 + c] = static_cast<int16_t>(int(cur_y[src_off + c]) - p);
+                                    }
+                                }
+                                forward_edct8x8(res8, coeff8, 8);
+                                for (int rk = 0; rk < 64; ++rk) {
+                                    qsb.q[(rk >> 2) * 32 + (rk & 3) * 8 + b] = coeff8[freq_order[size_t(rk)]];
+                                }
+                            }
+                            for (int p = 0; p < 2; ++p) {
+                                const uint8_t* sc = (p == 0) ? cur_cb : cur_cr;
+                                const uint8_t* rc = (p == 0) ? ref_cb : ref_cr;
+                                for (int hb = 0; hb < 2; ++hb) {
+                                    const int cx = sbx * 16 + hb * 8;
+                                    const int cy = sby * 8;
+                                    int16_t res8[64]{}, coeff8[64]{};
+                                    for (int r = 0; r < 8; ++r) {
+                                        const int scy = std::min(cy + r, cur_src_ch - 1);
+                                        const size_t src_row = size_t(scy) * size_t(cur_uv_row_stride);
+                                        const size_t ref_off = size_t(cy + r) * size_t(CW) + cx;
+                                        for (int c = 0; c < 8; ++c) {
+                                            const int pv = use_intra ? 128 : int(rc[ref_off + c]);
+                                            res8[r * 8 + c] = static_cast<int16_t>(int(sc[src_row + (cx + c) * cur_uv_pix_stride]) - pv);
+                                        }
+                                    }
+                                    forward_edct8x8(res8, coeff8, 8);
+                                    const int buv = p * 2 + hb;
+                                    for (int rk = 0; rk < 64; ++rk) {
+                                        qsb.q[(16 + (rk >> 3)) * 32 + (rk & 7) * 4 + buv] = coeff8[freq_order[size_t(rk)]];
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             };
 
             pool.run_3way([&](int wid) {
-                const int y0 = (wid == 0) ? 0 : (wid == 1 ? 23 : 46);
-                const int y1 = (wid == 0) ? 23 : (wid == 1 ? 46 : SB_ROWS);
+                const int y0 = (wid == 0) ? 0 : (wid == 1 ? slice_r1 : slice_r2);
+                const int y1 = (wid == 0) ? slice_r1 : (wid == 1 ? slice_r2 : SB_ROWS);
                 prep_slice(y0, y1);
             });
             if (use_direct_cam) {
@@ -1368,7 +1752,6 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 impl_->in_direct_done_cv.notify_all();
             }
 
-            // Step B: Vulkan Mali-G78 E-DCT + 1/8 Latin 6-Point Rate Probe -> NonRef-Aware Delta* Solver
             const uint64_t t_gpu0 = mono_ns();
             bench::ProbeParamsHost qparams{};
 #if defined(__ANDROID__)
@@ -1377,13 +1760,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 if (is_anchor) cur_delta_q4 = std::max<uint16_t>(cur_delta_q4, 160u);
                 auto grid = build_delta_probe_grid_q4(cur_delta_q4);
                 auto* params = static_cast<bench::ProbeParamsHost*>(vk.b_params.mapped);
-                const uint32_t probe_w = 31u | (3u << 8u) | ((fid & 7u) << 16u); // 32 stripes + 1/8 Latin sub_shift=3
-                bench::fill_probe_params(*params, grid, probe_w);
-                vk.run_cmd(vk.cmd_ep);
+                const uint32_t sub_shift = is_720p ? 0u : (thermal_severe ? 3u : 2u);
+                const uint32_t probe_w   = 31u | (sub_shift << 8u) | ((fid & 7u) << 16u);
+                bench::fill_probe_params(*params, grid, probe_w, uint32_t(SB_COLS), uint32_t(SB_ROWS));
+                VkCommandBuffer ep_cb = is_720p ? vk.cmd_ep_720
+                                                : (thermal_severe ? vk.cmd_ep_1080_q8 : vk.cmd_ep_1080_q4);
+                vk.run_cmd(ep_cb);
                 vk.invalidate_buf(vk.b_stg_probe);
                 vk.invalidate_buf(vk.b_coeff);
 
-                // Aggregate 32-stripe probe bit-counts (probe_only.comp ALREADY outputs integer frame bits!)
                 const auto* pbuf = static_cast<const uint32_t*>(vk.b_stg_probe.mapped);
                 std::array<uint32_t, kProbeCount> probe_all_bits{};
                 std::array<uint32_t, kProbeCount> probe_u0u1_bits{};
@@ -1403,19 +1788,21 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 cur_delta_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(dual.delta_q4, 16u, 768u));
 
                 grid[2] = cur_delta_q4;
-                bench::fill_probe_params(qparams, grid, 0u);
+                bench::fill_probe_params(qparams, grid, 0u, uint32_t(SB_COLS), uint32_t(SB_ROWS));
             }
 #else
             {
+                (void)target_frame_bytes;
+                (void)last_freq_poll_ns;
+                (void)last_vk_keepwarm_ns;
+                if (is_anchor) cur_delta_q4 = std::max<uint16_t>(cur_delta_q4, 96u);
                 auto grid = build_delta_probe_grid_q4(cur_delta_q4);
                 grid[2] = cur_delta_q4;
-                bench::fill_probe_params(qparams, grid, 0u);
+                bench::fill_probe_params(qparams, grid, 0u, uint32_t(SB_COLS), uint32_t(SB_ROWS));
             }
 #endif
             const double gpu_ms = double(mono_ns() - t_gpu0) * 1e-6;
 
-            // Step C: 3T Parallel Un-Group + Sparse Normative Reconstruction + 3T rANS4 ALF Encoding
-            const uint64_t t_rans0 = mono_ns();
             const uint16_t base_freq_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(uint32_t(cur_delta_q4) * 32u, 1u, 65535u));
             const uint16_t dy_dc_q4     = scale_step_q4(base_freq_q4, kDcStepScaleQ8);
             const uint16_t dy_lay[3]    = {
@@ -1437,8 +1824,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const uint32_t* iy_v = qparams.inv_delta_y_q16[2];
             const uint32_t* ic_v = qparams.inv_delta_uv_q16[2];
             const uint32_t* xi_v = qparams.xi_theta_q16;
+            const int max_ref_g_y  = ref_excl_l2 ? 8 : 16;
+            const int max_ref_g_uv = ref_excl_l2 ? 20 : 24;
 
-            // Step C1 (ON CRITICAL PATH): 3T Parallel Quantize ONLY (< 0.9 ms), then IMMEDIATELY wake tx_thread!
             auto quantize_slice = [&](int sby0, int sby1) {
                 for (int sby = sby0; sby < sby1; ++sby) {
                     for (int sbx = 0; sbx < SB_COLS; ++sbx) {
@@ -1500,7 +1888,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 }
                                 if (sum_a != 0u) {
                                     std::memcpy(&qsb.q[g * 32], qtmp, 32u * sizeof(int16_t));
-                                    if (g < 8) {
+                                    if (g < max_ref_g_y) {
                                         for (int sub = 0; sub < 16; ++sub) {
                                             const int b0 = (sub & 3) * 2;
                                             if (qtmp[sub * 2 + 0] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
@@ -1557,7 +1945,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 }
                                 if (sum_a != 0u) {
                                     std::memcpy(&qsb.q[g * 32], qtmp, 32u * sizeof(int16_t));
-                                    if (g < 20) {
+                                    if (g < max_ref_g_uv) {
                                         for (int sub = 0; sub < 16; ++sub) {
                                             const int b0 = 8 + (sub & 1) * 2;
                                             if (qtmp[sub * 2 + 0] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
@@ -1568,6 +1956,24 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                     std::memset(&qsb.q[g * 32], 0, 32u * sizeof(int16_t));
                                 }
                             }
+                        } else {
+                            // Host CPU quantization path (for non-Android unit/integration tests)
+                            for (int g = 0; g < 16; ++g) {
+                                const uint32_t lay = (g < 2) ? 0u : ((g < 8) ? 1u : 2u);
+                                const uint16_t dq_ac = dy_lay[lay];
+                                for (int k = 0; k < 32; ++k) {
+                                    const int rk = g * 4 + (k >> 3);
+                                    const uint16_t dq = (rk == 0) ? dy_dc_q4 : dq_ac;
+                                    qsb.q[g * 32 + k] = quantize_deadzone_q4(qsb.q[g * 32 + k], dq, static_cast<uint16_t>(xi_v[lay]));
+                                }
+                            }
+                            for (int g = 16; g < 24; ++g) {
+                                const uint32_t lay = (g == 16) ? 0u : ((g < 20) ? 1u : 2u);
+                                const uint16_t dq = duv_lay[lay];
+                                for (int k = 0; k < 32; ++k) {
+                                    qsb.q[g * 32 + k] = quantize_deadzone_q4(qsb.q[g * 32 + k], dq, static_cast<uint16_t>(xi_v[lay]));
+                                }
+                            }
                         }
                         sb_blk_nz_mask[size_t(idx)] = blk_nz_ref_mask;
                     }
@@ -1575,18 +1981,18 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             };
 
             pool.run_3way([&](int wid) {
-                const int y0 = (wid == 0) ? 0 : (wid == 1 ? 23 : 46);
-                const int y1 = (wid == 0) ? 23 : (wid == 1 ? 46 : SB_ROWS);
+                const int y0 = (wid == 0) ? 0 : (wid == 1 ? slice_r1 : slice_r2);
+                const int y1 = (wid == 0) ? slice_r1 : (wid == 1 ? slice_r2 : SB_ROWS);
                 quantize_slice(y0, y1);
             });
 
-            // IMMEDIATELY dispatch immutable `sbs_ptr` to `tx_thread` (rANS4 + EW-RLC + Wi-Fi TX starts ~4 ms EARLIER!)
-            const bool tally_air    = (impl_->active_tally_on_air.load(std::memory_order_relaxed) != 0u);
             const uint8_t pkt_flags = pack_alf_flags(is_anchor, SubbandLayer::L0_Base, 7u, ref_excl_l2, tally_air);
             {
                 Impl::EncodedFrameJob out_job{};
                 out_job.frame_id      = fid;
                 out_job.dst_slot      = static_cast<uint8_t>(dst_slot);
+                out_job.epoch_id      = cur_ep;
+                out_job.is_720p       = is_720p;
                 out_job.delta_q4      = cur_delta_q4;
                 out_job.eff_y_clean   = static_cast<int16_t>(eff_y_clean);
                 out_job.pkt_flags     = pkt_flags;
@@ -1599,17 +2005,18 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
             impl_->tx_cv.notify_one();
 
-            // Step C2 (ASYNC BACKGROUND THREAD FOR fid >= 2 — 0.00 ms cost on enc_thread!):
-            // Keeps `enc_thread` <= 9.2 ms (<< 16.67 ms at 60 fps) so `t_queue_ms < 0.5 ms`!
+            const int max_rk = ref_excl_l2 ? 32 : 64;
             auto run_slot_recon = [&, fid_c = fid, dst_c = dst_slot, delta_c = cur_delta_q4,
-                                   eff_c = eff_y_clean, dy_dc = dy_dc_q4,
-                                   dy0 = dy_lay[0], dy1 = dy_lay[1],
-                                   duv0 = duv_lay[0], duv1 = duv_lay[1],
+                                   eff_c = eff_y_clean, bh_c = batch_h_px, max_rk_c = max_rk,
+                                   w_c = W, h_c = H, cw_c = CW, sb_cols_c = SB_COLS, sb_rows_c = SB_ROWS,
+                                   dy_dc = dy_dc_q4,
+                                   dy0 = dy_lay[0], dy1 = dy_lay[1], dy2 = dy_lay[2],
+                                   duv0 = duv_lay[0], duv1 = duv_lay[1], duv2 = duv_lay[2],
                                    sbs_hold = sbs_ptr, nz_copy = sb_blk_nz_mask]() {
                 const auto& const_sbs = *sbs_hold;
-                for (int sby = 0; sby < SB_ROWS; ++sby) {
-                    for (int sbx = 0; sbx < SB_COLS; ++sbx) {
-                        const int idx = sby * SB_COLS + sbx;
+                for (int sby = 0; sby < sb_rows_c; ++sby) {
+                    for (int sbx = 0; sbx < sb_cols_c; ++sbx) {
+                        const int idx = sby * sb_cols_c + sbx;
                         const QuantizedSuperblock& qsb = const_sbs[size_t(idx)];
                         const uint16_t blk_nz_ref_mask = nz_copy[size_t(idx)];
                         const uint8_t* ref_y  = slots_y[qsb.ref_slot].data();
@@ -1620,25 +2027,25 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             const int by = sby * 16 + (b >> 2) * 8;
                             if ((blk_nz_ref_mask & (1u << b)) == 0u) {
                                 for (int r = 0; r < 8; ++r) {
-                                    const size_t off = size_t(by + r) * W + bx;
+                                    const size_t off = size_t(by + r) * size_t(w_c) + bx;
                                     if (qsb.is_intra) std::memset(&next_y[off], 128, 8u);
                                     else std::memcpy(&next_y[off], &ref_y[off], 8u);
                                 }
                                 continue;
                             }
                             int16_t coeff[64]{};
-                            for (int rk = 0; rk < 32; ++rk) {
+                            for (int rk = 0; rk < max_rk_c; ++rk) {
                                 const int g = rk >> 2;
                                 const int16_t qv = qsb.q[g * 32 + (rk & 3) * 8 + b];
                                 if (qv != 0) {
-                                    const uint16_t dq4 = (rk == 0) ? dy_dc : ((rk < 8) ? dy0 : dy1);
+                                    const uint16_t dq4 = (rk == 0) ? dy_dc : ((rk < 8) ? dy0 : ((rk < 32) ? dy1 : dy2));
                                     coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
                                 }
                             }
                             int16_t res[64]{};
                             inverse_edct8x8(coeff, res, 8);
                             for (int r = 0; r < 8; ++r) {
-                                const size_t off = size_t(by + r) * W + bx;
+                                const size_t off = size_t(by + r) * size_t(w_c) + bx;
                                 for (int c = 0; c < 8; ++c) {
                                     const int pred = qsb.is_intra ? 128 : int(ref_y[off + c]);
                                     next_y[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
@@ -1654,7 +2061,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 const int cy = sby * 8;
                                 if ((blk_nz_ref_mask & (1u << b)) == 0u) {
                                     for (int r = 0; r < 8; ++r) {
-                                        const size_t off = size_t(cy + r) * CW + cx;
+                                        const size_t off = size_t(cy + r) * size_t(cw_c) + cx;
                                         if (qsb.is_intra) std::memset(&dst_ch[off], 128, 8u);
                                         else std::memcpy(&dst_ch[off], &rc[off], 8u);
                                     }
@@ -1662,18 +2069,18 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 }
                                 int16_t coeff[64]{};
                                 const int buv = p * 2 + hb;
-                                for (int rk = 0; rk < 32; ++rk) {
+                                for (int rk = 0; rk < max_rk_c; ++rk) {
                                     const int g = 16 + (rk >> 3);
                                     const int16_t qv = qsb.q[g * 32 + (rk & 7) * 4 + buv];
                                     if (qv != 0) {
-                                        const uint16_t dq4 = (rk < 8) ? duv0 : duv1;
+                                        const uint16_t dq4 = (rk < 8) ? duv0 : ((rk < 32) ? duv1 : duv2);
                                         coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
                                     }
                                 }
                                 int16_t res[64]{};
                                 inverse_edct8x8(coeff, res, 8);
                                 for (int r = 0; r < 8; ++r) {
-                                    const size_t off = size_t(cy + r) * CW + cx;
+                                    const size_t off = size_t(cy + r) * size_t(cw_c) + cx;
                                     for (int c = 0; c < 8; ++c) {
                                         const int pred = qsb.is_intra ? 128 : int(rc[off + c]);
                                         dst_ch[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
@@ -1683,7 +2090,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         }
                     }
                 }
-                deblock_8x8_luma_normative(next_y.data(), W, H, W, delta_c, kDefaultBatchHeightPx, eff_c, nullptr, 0);
+                deblock_8x8_luma_normative(next_y.data(), w_c, h_c, w_c, delta_c, bh_c, eff_c, nullptr, 0);
                 slots_y[dst_c].swap(next_y);
                 slots_cb[dst_c].swap(next_cb);
                 slots_cr[dst_c].swap(next_cr);
@@ -1698,7 +2105,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             };
 
             if (is_ref_candidate) {
-                if (fid == 1u) {
+                if (is_anchor) {
                     run_slot_recon();
                 } else if (!recon_busy.exchange(true, std::memory_order_acq_rel)) {
                     {
@@ -1724,9 +2131,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const uint64_t t_end = mono_ns();
 #if defined(__ANDROID__)
             adpf.report(static_cast<int64_t>(t_end - t0));
+            double polled_gpu_mhz = 0.0;
+            if ((t_end - last_freq_poll_ns) >= 500'000'000ULL) {
+                last_freq_poll_ns = t_end;
+                polled_gpu_mhz = read_sysfs_gpu_freq_mhz();
+            }
+#else
+            const double polled_gpu_mhz = 0.0;
 #endif
             const double tot_ms = double(t_end - t0) * 1e-6;
-            (void)t_rans0;
             sum_gpu_ms += gpu_ms;
             sum_tot_ms += tot_ms;
 
@@ -1734,9 +2147,21 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 std::lock_guard<std::mutex> slk(impl_->stats_mu);
                 ++impl_->stats.frames_encoded;
                 const double n = double(impl_->stats.frames_encoded);
-                impl_->stats.last_delta_q4    = cur_delta_q4;
-                impl_->stats.avg_gpu_ms       = sum_gpu_ms / n;
-                impl_->stats.avg_total_enc_ms = sum_tot_ms / n;
+                impl_->stats.last_delta_q4          = cur_delta_q4;
+                impl_->stats.avg_gpu_ms             = sum_gpu_ms / n;
+                impl_->stats.avg_total_enc_ms       = sum_tot_ms / n;
+                impl_->stats.active_width           = uint32_t(W);
+                impl_->stats.active_height          = uint32_t(VIS_H);
+                impl_->stats.active_epoch_id        = cur_ep;
+                impl_->stats.target_kbps            = eff_kbps;
+                impl_->stats.thermal_status         = static_cast<uint8_t>(therm);
+                impl_->stats.warm_standby           = false;
+                impl_->stats.ref_excludes_l2_active = ref_excl_l2;
+                if (polled_gpu_mhz > 0.0) {
+                    impl_->stats.gpu_freq_mhz = polled_gpu_mhz;
+                } else if (impl_->stats.gpu_freq_mhz <= 0.0 && gpu_ms > 0.1) {
+                    impl_->stats.gpu_freq_mhz = std::clamp(2200.0 / gpu_ms, 250.0, 1100.0);
+                }
             }
             ++fid;
         }
@@ -1757,6 +2182,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
 void UllcAndroidLiveTransmitter::stop() {
     impl_->running.store(false, std::memory_order_release);
+    impl_->in_warm_standby.store(false, std::memory_order_release);
     impl_->in_work_hint.store(true, std::memory_order_release);
     impl_->in_cv.notify_all();
     impl_->in_direct_done_cv.notify_all();
@@ -1795,6 +2221,11 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
         impl_->prev_sensor_sof_ns = frame_ts_ns;
     }
 
+    // In Warm Standby, keep Camera2 sensor stream alive and cool without touching YUV buffers!
+    if (impl_->in_warm_standby.load(std::memory_order_acquire)) {
+        return true;
+    }
+
     std::lock_guard<std::mutex> plk(impl_->in_prod_mu);
     int write_slot = -1;
     {
@@ -1810,77 +2241,116 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
     }
 
     auto& dst_sl = impl_->in_slots[size_t(write_slot)];
-    constexpr int W = 1920, H = 1088, CW = 960, CH = 544;
-    const int copy_w  = std::min(W, src_w);
-    const int copy_h  = std::min(1080, src_h);
-    const int copy_cw = copy_w / 2;
-    const int copy_ch = copy_h / 2;
+    const bool want_720p = (impl_->desired_width.load(std::memory_order_acquire) <= 1280u);
+    const int W     = want_720p ? 1280 : 1920;
+    const int VIS_H = want_720p ? 720  : 1080;
+    const int H     = want_720p ? 720  : 1088;
+    const int CW    = W / 2;
+    const int CH    = H / 2;
+    dst_sl.w        = W;
+    dst_sl.h        = H;
+    dst_sl.vis_h    = VIS_H;
 
-    if (y_stride == W && copy_w == W) {
-        std::memcpy(dst_sl.y.data(), y_src, size_t(copy_h) * W);
+    if (want_720p && src_w >= 1920 && src_h >= 1080) {
+        // Zero-reopen 3:2 downscale (1920x1080 -> 1280x720) so OBS 1080p <-> 720p switches in 1 frame (< 16 ms)!
+        for (int dy = 0; dy < 720; ++dy) {
+            const int sy = (dy * 3) >> 1;
+            const uint8_t* sy0 = y_src + size_t(sy) * size_t(y_stride);
+            const uint8_t* sy1 = y_src + size_t(std::min(src_h - 1, sy + 1)) * size_t(y_stride);
+            uint8_t* out_y = &dst_sl.y[size_t(dy) * 1280u];
+            for (int dx = 0; dx < 1280; dx += 2) {
+                const int sx = dx + (dx >> 1); // 0, 3, 6, ...
+                out_y[dx + 0] = static_cast<uint8_t>((uint32_t(sy0[sx + 0]) + uint32_t(sy0[sx + 1]) +
+                                                      uint32_t(sy1[sx + 0]) + uint32_t(sy1[sx + 1]) + 2u) >> 2u);
+                out_y[dx + 1] = static_cast<uint8_t>((uint32_t(sy0[sx + 1]) + uint32_t(sy0[sx + 2]) +
+                                                      uint32_t(sy1[sx + 1]) + uint32_t(sy1[sx + 2]) + 2u) >> 2u);
+            }
+        }
+        const int src_ch = src_h / 2;
+        for (int dy = 0; dy < 360; ++dy) {
+            const int sy = std::min(src_ch - 1, (dy * 3) >> 1);
+            const uint8_t* su = u_src + size_t(sy) * size_t(uv_row_stride);
+            const uint8_t* sv = v_src + size_t(sy) * size_t(uv_row_stride);
+            uint8_t* du = &dst_sl.cb[size_t(dy) * 640u];
+            uint8_t* dv = &dst_sl.cr[size_t(dy) * 640u];
+            for (int dx = 0; dx < 640; ++dx) {
+                const int sx = (dx * 3) >> 1;
+                du[dx] = su[sx * uv_pixel_stride];
+                dv[dx] = sv[sx * uv_pixel_stride];
+            }
+        }
     } else {
-        for (int y = 0; y < copy_h; ++y) {
-            std::memcpy(&dst_sl.y[size_t(y) * W], y_src + size_t(y) * y_stride, size_t(copy_w));
-        }
-    }
-    for (int y = copy_h; y < H; ++y) {
-        std::memcpy(&dst_sl.y[size_t(y) * W], &dst_sl.y[size_t(copy_h - 1) * W], size_t(W));
-    }
+        const int copy_w  = std::min(W, src_w);
+        const int copy_h  = std::min(VIS_H, src_h);
+        const int copy_cw = copy_w / 2;
+        const int copy_ch = copy_h / 2;
 
-    if (uv_pixel_stride == 1) {
-        for (int y = 0; y < copy_ch; ++y) {
-            std::memcpy(&dst_sl.cb[size_t(y) * CW], u_src + size_t(y) * uv_row_stride, size_t(copy_cw));
-            std::memcpy(&dst_sl.cr[size_t(y) * CW], v_src + size_t(y) * uv_row_stride, size_t(copy_cw));
+        if (y_stride == W && copy_w == W) {
+            std::memcpy(dst_sl.y.data(), y_src, size_t(copy_h) * size_t(W));
+        } else {
+            for (int y = 0; y < copy_h; ++y) {
+                std::memcpy(&dst_sl.y[size_t(y) * size_t(W)], y_src + size_t(y) * size_t(y_stride), size_t(copy_w));
+            }
         }
-    } else if (uv_pixel_stride == 2) {
-        for (int y = 0; y < copy_ch; ++y) {
-            const uint8_t* su = u_src + size_t(y) * uv_row_stride;
-            const uint8_t* sv = v_src + size_t(y) * uv_row_stride;
-            uint8_t* du = &dst_sl.cb[size_t(y) * CW];
-            uint8_t* dv = &dst_sl.cr[size_t(y) * CW];
-            int x = 0;
+        for (int y = copy_h; y < H; ++y) {
+            std::memcpy(&dst_sl.y[size_t(y) * size_t(W)], &dst_sl.y[size_t(copy_h - 1) * size_t(W)], size_t(W));
+        }
+
+        if (uv_pixel_stride == 1) {
+            for (int y = 0; y < copy_ch; ++y) {
+                std::memcpy(&dst_sl.cb[size_t(y) * size_t(CW)], u_src + size_t(y) * size_t(uv_row_stride), size_t(copy_cw));
+                std::memcpy(&dst_sl.cr[size_t(y) * size_t(CW)], v_src + size_t(y) * size_t(uv_row_stride), size_t(copy_cw));
+            }
+        } else if (uv_pixel_stride == 2) {
+            for (int y = 0; y < copy_ch; ++y) {
+                const uint8_t* su = u_src + size_t(y) * size_t(uv_row_stride);
+                const uint8_t* sv = v_src + size_t(y) * size_t(uv_row_stride);
+                uint8_t* du = &dst_sl.cb[size_t(y) * size_t(CW)];
+                uint8_t* dv = &dst_sl.cr[size_t(y) * size_t(CW)];
+                int x = 0;
 #if defined(__ARM_NEON)
-            if (sv == su + 1) {
-                for (; x + 16 <= copy_cw; x += 16) {
-                    const uint8x16x2_t uv = vld2q_u8(su + x * 2);
-                    vst1q_u8(du + x, uv.val[0]);
-                    vst1q_u8(dv + x, uv.val[1]);
+                if (sv == su + 1) {
+                    for (; x + 16 <= copy_cw; x += 16) {
+                        const uint8x16x2_t uv = vld2q_u8(su + x * 2);
+                        vst1q_u8(du + x, uv.val[0]);
+                        vst1q_u8(dv + x, uv.val[1]);
+                    }
+                } else if (su == sv + 1) {
+                    for (; x + 16 <= copy_cw; x += 16) {
+                        const uint8x16x2_t vu = vld2q_u8(sv + x * 2);
+                        vst1q_u8(dv + x, vu.val[0]);
+                        vst1q_u8(du + x, vu.val[1]);
+                    }
+                } else {
+                    for (; x + 16 <= copy_cw; x += 16) {
+                        const uint8x16x2_t u2 = vld2q_u8(su + x * 2);
+                        const uint8x16x2_t v2 = vld2q_u8(sv + x * 2);
+                        vst1q_u8(du + x, u2.val[0]);
+                        vst1q_u8(dv + x, v2.val[0]);
+                    }
                 }
-            } else if (su == sv + 1) {
-                for (; x + 16 <= copy_cw; x += 16) {
-                    const uint8x16x2_t vu = vld2q_u8(sv + x * 2);
-                    vst1q_u8(dv + x, vu.val[0]);
-                    vst1q_u8(du + x, vu.val[1]);
-                }
-            } else {
-                for (; x + 16 <= copy_cw; x += 16) {
-                    const uint8x16x2_t u2 = vld2q_u8(su + x * 2);
-                    const uint8x16x2_t v2 = vld2q_u8(sv + x * 2);
-                    vst1q_u8(du + x, u2.val[0]);
-                    vst1q_u8(dv + x, v2.val[0]);
-                }
-            }
 #endif
-            for (; x < copy_cw; ++x) {
-                du[x] = su[x * 2];
-                dv[x] = sv[x * 2];
+                for (; x < copy_cw; ++x) {
+                    du[x] = su[x * 2];
+                    dv[x] = sv[x * 2];
+                }
+            }
+        } else {
+            for (int y = 0; y < copy_ch; ++y) {
+                const uint8_t* su = u_src + size_t(y) * size_t(uv_row_stride);
+                const uint8_t* sv = v_src + size_t(y) * size_t(uv_row_stride);
+                uint8_t* du = &dst_sl.cb[size_t(y) * size_t(CW)];
+                uint8_t* dv = &dst_sl.cr[size_t(y) * size_t(CW)];
+                for (int x = 0; x < copy_cw; ++x) {
+                    du[x] = su[x * uv_pixel_stride];
+                    dv[x] = sv[x * uv_pixel_stride];
+                }
             }
         }
-    } else {
-        for (int y = 0; y < copy_ch; ++y) {
-            const uint8_t* su = u_src + size_t(y) * uv_row_stride;
-            const uint8_t* sv = v_src + size_t(y) * uv_row_stride;
-            uint8_t* du = &dst_sl.cb[size_t(y) * CW];
-            uint8_t* dv = &dst_sl.cr[size_t(y) * CW];
-            for (int x = 0; x < copy_cw; ++x) {
-                du[x] = su[x * uv_pixel_stride];
-                dv[x] = sv[x * uv_pixel_stride];
-            }
+        for (int y = copy_ch; y < CH; ++y) {
+            std::memcpy(&dst_sl.cb[size_t(y) * size_t(CW)], &dst_sl.cb[size_t(copy_ch - 1) * size_t(CW)], size_t(CW));
+            std::memcpy(&dst_sl.cr[size_t(y) * size_t(CW)], &dst_sl.cr[size_t(copy_ch - 1) * size_t(CW)], size_t(CW));
         }
-    }
-    for (int y = copy_ch; y < CH; ++y) {
-        std::memcpy(&dst_sl.cb[size_t(y) * CW], &dst_sl.cb[size_t(copy_ch - 1) * CW], size_t(CW));
-        std::memcpy(&dst_sl.cr[size_t(y) * CW], &dst_sl.cr[size_t(copy_ch - 1) * CW], size_t(CW));
     }
 
     const uint64_t post_dma_mono = mono_ns();
@@ -1894,7 +2364,7 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
     {
         std::lock_guard<std::mutex> lk(impl_->in_mu);
         dropped_older          = (impl_->in_ready_slot >= 0);
-        impl_->in_ready_slot   = write_slot; // Drop-oldest atomic supersede: enc_thread ALWAYS gets newest frame!
+        impl_->in_ready_slot   = write_slot;
         impl_->in_writing_slot = -1;
         impl_->in_work_hint.store(true, std::memory_order_release);
     }
@@ -1946,35 +2416,35 @@ AndroidLiveTxStats UllcAndroidLiveTransmitter::stats() const {
 
 std::string UllcAndroidLiveTransmitter::format_summary() const {
     const auto s = stats();
-    char buf[768];
+    char buf[896];
     std::snprintf(buf, sizeof(buf),
-                  "GPU=%s(%s) fps=%.2f exp=%.2fms cap=%llu enc=%llu drop=%llu idr=%llu | "
+                  "GPU=%s(%s,%.0fMHz) %ux%u ep=%u fps=%.2f exp=%.2fms cap=%llu enc=%llu drop=%llu | "
                   "t_hal=%.2f/%.2f/%.2fms t_queue=%.2f/%.2f/%.2fms | "
-                  "%.1f Mbps delta=%u gpu=%.2fms rans=%.2fms tot=%.2fms | "
-                  "pkts=%llu inj_drop=%llu fec_tx=%llu rx_healed=%u | "
-                  "C(t)=%llu(CS6:%llu) rttP50=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu) | imu=%llu ois=%llu",
-                  s.gpu_name.c_str(), s.vulkan_active ? "VK" : "CPU",
+                  "%.1f/%.1f Mbps(tgt=%uk) delta=%u gpu=%.2fms rans=%.2fms tot=%.2fms | "
+                  "pkts=%llu fec_tx=%llu rx_healed=%u slots=%u/5 exclL2=%u therm=%u stby=%u | "
+                  "C(t)=%llu(CS6:%llu) rttP50=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu)",
+                  s.gpu_name.c_str(), s.vulkan_active ? "VK" : "CPU", s.gpu_freq_mhz,
+                  unsigned(s.active_width), unsigned(s.active_height), unsigned(s.active_epoch_id),
                   s.sensor_fps, s.last_exposure_ms,
                   static_cast<unsigned long long>(s.frames_captured),
                   static_cast<unsigned long long>(s.frames_encoded),
                   static_cast<unsigned long long>(s.frames_dropped_busy),
-                  static_cast<unsigned long long>(s.idr_frames_sent),
                   s.t_hal_p50_ms, s.t_hal_p95_ms, s.t_hal_max_ms,
                   s.t_queue_p50_ms, s.t_queue_p95_ms, s.t_queue_max_ms,
-                  s.avg_bitrate_mbps, unsigned(s.last_delta_q4),
+                  s.inst_bitrate_mbps, s.avg_bitrate_mbps, unsigned(s.target_kbps / 1000u),
+                  unsigned(s.last_delta_q4),
                   s.avg_gpu_ms, s.avg_rans_ms, s.avg_total_enc_ms,
                   static_cast<unsigned long long>(s.pkts_sent),
-                  static_cast<unsigned long long>(s.pkts_injected_loss),
                   static_cast<unsigned long long>(s.fec_repair_sent),
                   unsigned(s.last_rx_fec_healed),
+                  unsigned(s.clean_slot_count), unsigned(s.ref_excludes_l2_active ? 1u : 0u),
+                  unsigned(s.thermal_status), unsigned(s.warm_standby ? 1u : 0u),
                   static_cast<unsigned long long>(s.ctrl_cs6_rx),
                   static_cast<unsigned long long>(s.ctrl_dscp48_rx),
                   s.rtt_p50_ms, unsigned(s.last_tally_on_air), unsigned(s.last_hold_delay_us),
                   static_cast<unsigned long long>(s.hash_matches),
                   static_cast<unsigned long long>(s.hash_checks),
-                  static_cast<unsigned long long>(s.hash_mismatches),
-                  static_cast<unsigned long long>(s.imu_samples_rx),
-                  static_cast<unsigned long long>(s.ois_samples_rx));
+                  static_cast<unsigned long long>(s.hash_mismatches));
     return buf;
 }
 

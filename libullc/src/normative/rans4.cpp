@@ -971,8 +971,8 @@ bool decode_alf_packet_rans4(
     const uint16_t sb_start   = read_u16_le(b +  8u);
     const uint16_t sb_count   = read_u16_le(b + 10u);
     const uint8_t  flags      = b[19];
-    const uint16_t fwd_bytes  = read_u16_le(b + 20u);
-    const uint16_t pay_bytes  = read_u16_le(b + 22u);
+    const uint16_t fwd_bytes  = static_cast<uint16_t>(read_u16_le(b + 20u) & 0x07FFu);
+    const uint16_t pay_bytes  = static_cast<uint16_t>(read_u16_le(b + 22u) & 0x07FFu);
     const uint32_t rans_grps  = static_cast<uint32_t>(read_u16_le(b + 24u) & 0x03FFu);
     const uint32_t wire_fnv   = read_u32_le(b + 28u);
 

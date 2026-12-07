@@ -167,9 +167,19 @@ struct UllcD3d11ReceiverEngine::Impl {
     UllcStreamOwnerMutex     owner_mutex_{};
     UllcSharedFrameRing      shm_ring_{};
     UllcSharedTdmaRegistry   tdma_reg_{};
-    HANDLE                   frame_event_ = nullptr;
+    HANDLE                   frame_event_      = nullptr;
+    Win32UdpIocpRxPool*      active_rx_pool_   = nullptr;
+    std::mutex               pool_wake_mu_;
     std::atomic<bool>        running_{false};
+    std::atomic<bool>        consumer_registered_{false};
+    std::atomic<uint16_t>    bound_port_atomic_{0u};
     std::atomic<uint8_t>     local_obs_tally_{0u};
+    std::atomic<uint8_t>     pending_ext_epoch_{0u};
+    std::atomic<uint32_t>    pending_ext_width_{0u};
+    std::atomic<uint32_t>    pending_ext_height_{0u};
+    std::atomic<bool>        has_pending_ext_epoch_{false};
+    std::atomic<uint8_t>     cam_thermal_level_{0u};
+    std::atomic<uint32_t>    cam_t_hal_p50_us_{42860u};
     std::thread              rx_thread_;
 
     mutable std::mutex       stats_mu_;
@@ -239,15 +249,117 @@ struct UllcD3d11ReceiverEngine::Impl {
         return SUCCEEDED(dev_->CreateUnorderedAccessView(out_buf.Get(), &ud, &out_uav));
     }
 
-    bool init_d3d11_resources(uint32_t width, uint32_t visible_height, uint64_t required_luid) {
-        dev_.Reset();
-        ctx_.Reset();
+    void clear_gpu_reference_slots() noexcept {
+        if (!ctx_) return;
+        const UINT mid[4] = {128u, 128u, 128u, 128u};
+        if (uav_slot_y_)  ctx_->ClearUnorderedAccessViewUint(uav_slot_y_.Get(), mid);
+        if (uav_slot_cb_) ctx_->ClearUnorderedAccessViewUint(uav_slot_cb_.Get(), mid);
+        if (uav_slot_cr_) ctx_->ClearUnorderedAccessViewUint(uav_slot_cr_.Get(), mid);
+    }
+
+    bool allocate_frame_resources(uint32_t width, uint32_t visible_height) {
+        if (!dev_) return false;
+        stg_y_.Reset();
+        stg_uv_.Reset();
+        buf_q_packed_.Reset();  srv_q_packed_.Reset();
+        buf_sb_meta_.Reset();   srv_sb_meta_.Reset();
+        buf_slot_y_.Reset();    uav_slot_y_.Reset();
+        buf_slot_cb_.Reset();   uav_slot_cb_.Reset();
+        buf_slot_cr_.Reset();   uav_slot_cr_.Reset();
+        buf_disp_y_.Reset();    uav_disp_y_.Reset();
+        buf_scratch_y_.Reset(); uav_scratch_y_.Reset();
+        buf_scratch_cb_.Reset();uav_scratch_cb_.Reset();
+        buf_scratch_cr_.Reset();uav_scratch_cr_.Reset();
+        internal_uav_tex_.Reset();
+        internal_uav_view_.Reset();
+        for (size_t i = 0; i < 3u; ++i) {
+            shared_uav_[i].Reset();
+            shared_tex_[i].Reset();
+            shared_kmt_handles_[i] = 0ull;
+        }
 
         width_          = (width + 31u) & ~31u;
         visible_height_ = visible_height;
         aligned_height_ = (visible_height + 15u) & ~15u;
         sb_cols_        = width_ / 32u;
         sb_rows_        = aligned_height_ / 16u;
+
+        const uint32_t total_sb   = sb_cols_ * sb_rows_;
+        const uint32_t luma_px    = width_ * aligned_height_;
+        const uint32_t chroma_px  = (width_ / 2u) * (aligned_height_ / 2u);
+
+        if (!create_structured_srv(4u, total_sb * 384u, buf_q_packed_, srv_q_packed_)) return false;
+        if (!create_structured_srv(sizeof(SbMetaGpu), total_sb, buf_sb_meta_, srv_sb_meta_)) return false;
+
+        if (!create_structured_uav(kReferenceSlotCount * luma_px, buf_slot_y_, uav_slot_y_)) return false;
+        if (!create_structured_uav(kReferenceSlotCount * chroma_px, buf_slot_cb_, uav_slot_cb_)) return false;
+        if (!create_structured_uav(kReferenceSlotCount * chroma_px, buf_slot_cr_, uav_slot_cr_)) return false;
+        if (!create_structured_uav(luma_px, buf_disp_y_, uav_disp_y_)) return false;
+        if (!create_structured_uav(luma_px, buf_scratch_y_, uav_scratch_y_)) return false;
+        if (!create_structured_uav(chroma_px, buf_scratch_cb_, uav_scratch_cb_)) return false;
+        if (!create_structured_uav(chroma_px, buf_scratch_cr_, uav_scratch_cr_)) return false;
+
+        cpu_q_upload_.assign(size_t(total_sb) * 384u, 0);
+        cpu_meta_upload_.assign(total_sb, SbMetaGpu{});
+
+        // Create 3-slot `D3D11_RESOURCE_MISC_SHARED` (`DXGI_FORMAT_B8G8R8A8_UNORM`) texture ring (32-bit KMT handles!)
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width            = width_;
+        td.Height           = visible_height_;
+        td.MipLevels        = 1u;
+        td.ArraySize        = 1u;
+        td.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1u;
+        td.Usage            = D3D11_USAGE_DEFAULT;
+        td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+        td.MiscFlags        = D3D11_RESOURCE_MISC_SHARED;
+
+        direct_shared_uav_ = true;
+        for (size_t i = 0; i < 3u; ++i) {
+            if (FAILED(dev_->CreateTexture2D(&td, nullptr, &shared_tex_[i])) ||
+                FAILED(dev_->CreateUnorderedAccessView(shared_tex_[i].Get(), nullptr, &shared_uav_[i]))) {
+                direct_shared_uav_ = false;
+                break;
+            }
+        }
+
+        if (!direct_shared_uav_) {
+            for (size_t i = 0; i < 3u; ++i) {
+                shared_uav_[i].Reset();
+                shared_tex_[i].Reset();
+            }
+            D3D11_TEXTURE2D_DESC utd = td;
+            utd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            utd.MiscFlags = 0u;
+            if (FAILED(dev_->CreateTexture2D(&utd, nullptr, &internal_uav_tex_)) ||
+                FAILED(dev_->CreateUnorderedAccessView(internal_uav_tex_.Get(), nullptr, &internal_uav_view_))) {
+                return false;
+            }
+
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            for (size_t i = 0; i < 3u; ++i) {
+                if (FAILED(dev_->CreateTexture2D(&td, nullptr, &shared_tex_[i]))) return false;
+            }
+        }
+
+        for (size_t i = 0; i < 3u; ++i) {
+            ComPtr<IDXGIResource> dxgi_res;
+            HANDLE h_shared = nullptr;
+            if (FAILED(shared_tex_[i].As(&dxgi_res)) || FAILED(dxgi_res->GetSharedHandle(&h_shared)) || !h_shared) {
+                return false;
+            }
+            shared_kmt_handles_[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h_shared));
+        }
+        ring_cursor_ = 0u;
+        return true;
+    }
+
+    bool init_d3d11_resources(uint32_t width, uint32_t visible_height, uint64_t required_luid) {
+        dev_.Reset();
+        ctx_.Reset();
+        stg_y_.Reset();
+        stg_uv_.Reset();
 
         const auto pos_lut = build_pos_of_rank_lut();
         for (size_t w = 0; w < 16u; ++w) {
@@ -275,10 +387,6 @@ struct UllcD3d11ReceiverEngine::Impl {
             }
         }
 
-        // On dual-GPU desktops where the monitor cable is plugged into the CPU iGPU (e.g. Ryzen 7 7700 RDNA2 512 MB +
-        // discrete Radeon RX 570 4/8 GB), Windows `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` can still return adapter 0 (iGPU)!
-        // Selecting the hardware adapter with the STRICTLY LARGEST `DedicatedVideoMemory` (breaking ties with `HIGH_PERFORMANCE`)
-        // deterministically picks the discrete PCIe GPU (`Radeon RX 570 Series`)!
         if (!chosen_adapter) {
             ComPtr<IDXGIAdapter1> hp_pref;
             ComPtr<IDXGIFactory6> fac6;
@@ -338,73 +446,7 @@ struct UllcD3d11ReceiverEngine::Impl {
         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         if (FAILED(dev_->CreateBuffer(&cbd, nullptr, &cb_params_))) return false;
 
-        const uint32_t total_sb   = sb_cols_ * sb_rows_;
-        const uint32_t luma_px    = width_ * aligned_height_;
-        const uint32_t chroma_px  = (width_ / 2u) * (aligned_height_ / 2u);
-
-        if (!create_structured_srv(4u, total_sb * 384u, buf_q_packed_, srv_q_packed_)) return false;
-        if (!create_structured_srv(sizeof(SbMetaGpu), total_sb, buf_sb_meta_, srv_sb_meta_)) return false;
-
-        if (!create_structured_uav(kReferenceSlotCount * luma_px, buf_slot_y_, uav_slot_y_)) return false;
-        if (!create_structured_uav(kReferenceSlotCount * chroma_px, buf_slot_cb_, uav_slot_cb_)) return false;
-        if (!create_structured_uav(kReferenceSlotCount * chroma_px, buf_slot_cr_, uav_slot_cr_)) return false;
-        if (!create_structured_uav(luma_px, buf_disp_y_, uav_disp_y_)) return false;
-        if (!create_structured_uav(luma_px, buf_scratch_y_, uav_scratch_y_)) return false;
-        if (!create_structured_uav(chroma_px, buf_scratch_cb_, uav_scratch_cb_)) return false;
-        if (!create_structured_uav(chroma_px, buf_scratch_cr_, uav_scratch_cr_)) return false;
-
-        cpu_q_upload_.resize(size_t(total_sb) * 384u, 0);
-        cpu_meta_upload_.resize(total_sb, SbMetaGpu{});
-
-        // Create 3-slot `D3D11_RESOURCE_MISC_SHARED` (`DXGI_FORMAT_B8G8R8A8_UNORM`) texture ring (32-bit KMT handles!)
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width            = width_;
-        td.Height           = visible_height_;
-        td.MipLevels        = 1u;
-        td.ArraySize        = 1u;
-        td.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1u;
-        td.Usage            = D3D11_USAGE_DEFAULT;
-        td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
-        td.MiscFlags        = D3D11_RESOURCE_MISC_SHARED;
-
-        direct_shared_uav_ = true;
-        for (size_t i = 0; i < 3u; ++i) {
-            if (FAILED(dev_->CreateTexture2D(&td, nullptr, &shared_tex_[i])) ||
-                FAILED(dev_->CreateUnorderedAccessView(shared_tex_[i].Get(), nullptr, &shared_uav_[i]))) {
-                direct_shared_uav_ = false;
-                break;
-            }
-        }
-
-        if (!direct_shared_uav_) {
-            for (size_t i = 0; i < 3u; ++i) {
-                shared_uav_[i].Reset();
-                shared_tex_[i].Reset();
-            }
-            D3D11_TEXTURE2D_DESC utd = td;
-            utd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-            utd.MiscFlags = 0u;
-            if (FAILED(dev_->CreateTexture2D(&utd, nullptr, &internal_uav_tex_)) ||
-                FAILED(dev_->CreateUnorderedAccessView(internal_uav_tex_.Get(), nullptr, &internal_uav_view_))) {
-                return false;
-            }
-
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-            for (size_t i = 0; i < 3u; ++i) {
-                if (FAILED(dev_->CreateTexture2D(&td, nullptr, &shared_tex_[i]))) return false;
-            }
-        }
-
-        for (size_t i = 0; i < 3u; ++i) {
-            ComPtr<IDXGIResource> dxgi_res;
-            HANDLE h_shared = nullptr;
-            if (FAILED(shared_tex_[i].As(&dxgi_res)) || FAILED(dxgi_res->GetSharedHandle(&h_shared)) || !h_shared) {
-                return false;
-            }
-            shared_kmt_handles_[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h_shared));
-        }
+        if (!allocate_frame_resources(width, visible_height)) return false;
 
         D3D11_QUERY_DESC qev{D3D11_QUERY_EVENT, 0u};
         D3D11_QUERY_DESC qdj{D3D11_QUERY_TIMESTAMP_DISJOINT, 0u};
@@ -671,6 +713,13 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
     if (!impl_->owner_mutex_.open(cfg.stream_id, cfg.shm_tag_suffix.c_str())) return false;
     if (!impl_->shm_ring_.open(cfg.stream_id, cfg.shm_tag_suffix.c_str())) return false;
 
+    const uint32_t init_consumers = impl_->shm_ring_.register_consumer();
+    impl_->consumer_registered_.store(true, std::memory_order_release);
+    if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+        uint64_t expected_t0 = 0ull;
+        (void)rh->lvsp_session_start_ns.compare_exchange_strong(expected_t0, now0, std::memory_order_acq_rel);
+    }
+
     wchar_t ev_name[128]{};
     if (cfg.shm_tag_suffix.empty()) {
         std::swprintf(ev_name, 128, L"Local\\LanVidUllcFrameEvent_%u", unsigned(cfg.stream_id));
@@ -679,25 +728,37 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                       unsigned(cfg.stream_id), cfg.shm_tag_suffix.c_str());
     }
     impl_->frame_event_ = ::CreateEventW(nullptr, FALSE, FALSE, ev_name);
+    impl_->has_pending_ext_epoch_.store(false, std::memory_order_relaxed);
+    impl_->bound_port_atomic_.store(impl_->shm_ring_.bound_udp_port(), std::memory_order_relaxed);
 
     {
         std::lock_guard<std::mutex> lk(impl_->stats_mu_);
-        impl_->stats_              = UllcD3d11ReceiverStats{};
-        impl_->stats_.adapter_luid = impl_->adapter_luid_;
+        impl_->stats_                  = UllcD3d11ReceiverStats{};
+        impl_->stats_.adapter_luid     = impl_->adapter_luid_;
+        impl_->stats_.active_consumers = init_consumers;
+        impl_->stats_.frame_width      = impl_->width_;
+        impl_->stats_.frame_height     = impl_->visible_height_;
+        impl_->stats_.total_sbs        = impl_->sb_cols_ * impl_->sb_rows_;
     }
 
+    std::atomic<bool> initial_election_done{false};
     impl_->running_.store(true, std::memory_order_release);
-    impl_->rx_thread_ = std::thread([this]() {
+    impl_->rx_thread_ = std::thread([this, &initial_election_done]() {
         configure_realtime_pacer_thread();
         HighResSubMsSleeper sleeper{};
 
         Win32UdpIocpRxPool rx_pool{};
-        bool sock_open = false;
+        {
+            std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);
+            impl_->active_rx_pool_ = &rx_pool;
+        }
+        bool     sock_open  = false;
+        uint16_t bound_port = 0u;
 
         ReferenceSlotBank slot_bank(int(impl_->width_), int(impl_->aligned_height_));
         EwRlcDecoder fec_dec{};
         AlfFrameRxTracker rx_trk{};
-        const uint32_t total_sb = impl_->sb_cols_ * impl_->sb_rows_;
+        uint32_t total_sb = impl_->sb_cols_ * impl_->sb_rows_;
         std::vector<QuantizedSuperblock> cur_sbs(total_sb);
         std::vector<AlfPacket> recovered_pkts;
         recovered_pkts.reserve(16u);
@@ -711,23 +772,192 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         };
         std::array<HelloMeta, 16> hello_ring{};
 
-        bool     has_cur_frame      = false;
-        uint32_t cur_frame_id       = 0u;
-        uint32_t last_finalized_fid = 0u;
-        uint16_t cur_delta_q4       = 160u;
-        int16_t  cur_eff_y_clean    = -1;
-        bool     cur_is_anchor      = false;
-        bool     cur_ref_excl_l2    = false;
-        uint8_t  cur_active_layers  = 7u;
-        uint64_t cur_b0_rx_ns       = 0ull;
-        uint64_t cur_first_rx_ns    = 0ull;
-        uint64_t cur_echo_tx_ns     = 0ull;
-        uint16_t cur_applied_hold   = 0u;
-        uint32_t prev_clean_slot    = 0u;
-        uint32_t rolling_inter_slot = 1u;
-        size_t   cur_l2_rx_cnt      = 0u;
-        bool     have_peer          = false;
+        bool     has_cur_frame         = false;
+        uint32_t cur_frame_id          = 0u;
+        uint32_t last_finalized_fid    = 0u;
+        uint8_t  cur_epoch_id          = 0u;
+        bool     epoch_initialized     = false;
+        uint32_t cur_ring_gen          = std::max(1u, impl_->shm_ring_.ring_generation());
+        uint16_t cur_delta_q4          = 160u;
+        int16_t  cur_eff_y_clean       = -1;
+        bool     cur_is_anchor         = false;
+        bool     cur_ref_excl_l2       = false;
+        uint8_t  cur_active_layers     = 7u;
+        uint64_t cur_b0_rx_ns          = 0ull;
+        uint64_t cur_first_rx_ns       = 0ull;
+        uint64_t cur_echo_tx_ns        = 0ull;
+        uint16_t cur_applied_hold      = 0u;
+        uint32_t prev_clean_slot       = 0u;
+        uint32_t rolling_inter_slot    = 1u;
+        size_t   cur_l2_rx_cnt         = 0u;
+        bool     have_peer             = false;
         sockaddr_in ctrl_peer{};
+
+        uint32_t last_urgent_tally_seq = impl_->shm_ring_.urgent_tally_seq();
+        uint8_t  last_sent_tally_air   = 0xFFu;
+        uint64_t last_shm_stats_ns     = mono_qpc_ns();
+        uint64_t prev_rate_ns          = last_shm_stats_ns;
+        uint64_t prev_rate_frames      = 0ull;
+        uint64_t accum_wire_bytes      = 0ull;
+        std::vector<uint32_t> qdel_samples_us;
+        qdel_samples_us.reserve(128u);
+
+        auto apply_resolution_or_epoch_change = [&](uint8_t new_epoch, uint32_t new_w, uint32_t new_h, bool from_lvsp_ctrl) {
+            const uint32_t aligned_w = (new_w + 31u) & ~31u;
+            const bool res_changed = (aligned_w != impl_->width_ || new_h != impl_->visible_height_);
+            if (epoch_initialized && new_epoch != 0u && cur_epoch_id != 0u) {
+                const uint8_t behind = static_cast<uint8_t>(cur_epoch_id - new_epoch);
+                if (behind >= 1u && behind <= 64u) {
+                    return; // Ignore stale packet or out-of-order notice from an already-superseded epoch
+                }
+            }
+            const bool ep_changed = (epoch_initialized && new_epoch != cur_epoch_id) ||
+                                    (from_lvsp_ctrl && !epoch_initialized && new_epoch != 0u);
+            if (!res_changed && !ep_changed) {
+                if (!epoch_initialized) {
+                    cur_epoch_id      = new_epoch;
+                    epoch_initialized = true;
+                }
+                return;
+            }
+            if (has_cur_frame) {
+                has_cur_frame = false;
+            }
+            if (res_changed) {
+                if (impl_->allocate_frame_resources(aligned_w, new_h)) {
+                    total_sb = impl_->sb_cols_ * impl_->sb_rows_;
+                    slot_bank = ReferenceSlotBank(int(impl_->width_), int(impl_->aligned_height_));
+                    cur_sbs.assign(total_sb, QuantizedSuperblock{});
+                    cur_ring_gen = impl_->shm_ring_.bump_ring_generation(impl_->width_, impl_->visible_height_);
+                }
+            } else if (ep_changed) {
+                slot_bank = ReferenceSlotBank(int(impl_->width_), int(impl_->aligned_height_));
+                impl_->clear_gpu_reference_slots();
+            }
+            cur_epoch_id       = new_epoch;
+            epoch_initialized  = true;
+            last_finalized_fid = 0u;
+            prev_clean_slot    = 0u;
+            if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+                rh->active_epoch_id.store(cur_epoch_id, std::memory_order_release);
+            }
+            {
+                std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                impl_->stats_.frame_width     = impl_->width_;
+                impl_->stats_.frame_height    = impl_->visible_height_;
+                impl_->stats_.total_sbs       = total_sb;
+                impl_->stats_.ring_generation = cur_ring_gen;
+                impl_->stats_.epoch_id        = cur_epoch_id;
+            }
+        };
+
+        auto publish_10hz_live_stats = [&](uint64_t now_ns) {
+            if ((now_ns - last_shm_stats_ns) < 100'000'000ULL) return;
+            const double dt_s = double(now_ns - prev_rate_ns) * 1e-9;
+            prev_rate_ns      = now_ns;
+            last_shm_stats_ns = now_ns;
+
+            uint32_t qdel_p99 = 0u;
+            if (!qdel_samples_us.empty()) {
+                std::sort(qdel_samples_us.begin(), qdel_samples_us.end());
+                const size_t idx99 = std::min(qdel_samples_us.size() - 1u, (qdel_samples_us.size() * 99u) / 100u);
+                qdel_p99 = qdel_samples_us[idx99];
+                qdel_samples_us.clear();
+            }
+
+            const uint32_t live_cons = impl_->shm_ring_.active_consumer_count();
+            bool fw_blocked = false;
+            if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+                const uint64_t cam_tx = rh->lvsp_confirmed_tx_frames.load(std::memory_order_acquire);
+                const uint64_t t_sess = rh->lvsp_session_start_ns.load(std::memory_order_acquire);
+                uint64_t cur_rx_pkts = 0ull;
+                {
+                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                    cur_rx_pkts = impl_->stats_.rx_packets;
+                }
+                if (cam_tx >= 60ull && t_sess > 0ull && now_ns > t_sess &&
+                    (now_ns - t_sess) >= 1'000'000'000ULL && cur_rx_pkts == 0ull) {
+                    fw_blocked = true;
+                }
+            }
+
+            UllcLiveStats ls{};
+            {
+                std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                const uint64_t df = impl_->stats_.frames_reconstructed - prev_rate_frames;
+                prev_rate_frames  = impl_->stats_.frames_reconstructed;
+                if (dt_s > 0.02) {
+                    impl_->stats_.measured_fps = double(df) / dt_s;
+                    impl_->stats_.wire_mbps    = (double(accum_wire_bytes) * 8.0) / (dt_s * 1e6);
+                }
+                accum_wire_bytes = 0ull;
+                if (qdel_p99 > 0u) {
+                    impl_->stats_.qdel_p99_ms = double(qdel_p99) * 1e-3;
+                }
+                impl_->stats_.active_consumers              = live_cons;
+                impl_->stats_.bound_udp_port                = bound_port;
+                impl_->stats_.ring_generation               = cur_ring_gen;
+                impl_->stats_.epoch_id                      = cur_epoch_id;
+                impl_->stats_.thermal_level                 = impl_->cam_thermal_level_.load(std::memory_order_relaxed);
+                impl_->stats_.cam_t_hal_p50_ms              = double(impl_->cam_t_hal_p50_us_.load(std::memory_order_relaxed)) * 1e-3;
+                impl_->stats_.estimated_photon_to_obs_ms    = impl_->stats_.cam_t_hal_p50_ms + 3.33 + 12.12 +
+                                                              std::max(4.5, impl_->stats_.qdel_p99_ms) +
+                                                              (impl_->stats_.last_gpu_recon_us * 1e-3) + 3.40;
+                impl_->stats_.firewall_or_isolation_blocked = fw_blocked;
+
+                ls.updated_qpc_ns                = now_ns;
+                ls.rx_packets                    = impl_->stats_.rx_packets;
+                ls.frames_reconstructed          = impl_->stats_.frames_reconstructed;
+                ls.fec_recovered_pkts            = impl_->stats_.fec_recovered_pkts;
+                ls.fps_x100                      = static_cast<uint32_t>(impl_->stats_.measured_fps * 100.0 + 0.5);
+                ls.wire_kbps                     = static_cast<uint32_t>(impl_->stats_.wire_mbps * 1000.0 + 0.5);
+                ls.qdel_p99_us                   = static_cast<uint32_t>(impl_->stats_.qdel_p99_ms * 1000.0 + 0.5);
+                ls.gpu_recon_us                  = static_cast<uint32_t>(impl_->stats_.last_gpu_recon_us + 0.5);
+                ls.rans_dec_us                   = static_cast<uint32_t>(impl_->stats_.last_rans_dec_us + 0.5);
+                ls.cam_t_hal_p50_us              = impl_->cam_t_hal_p50_us_.load(std::memory_order_relaxed);
+                ls.active_tdma_hold_us           = impl_->stats_.active_tdma_hold_us;
+                ls.primary_pid                   = detail::current_process_id();
+                ls.clean_sbs                     = static_cast<uint16_t>(impl_->stats_.last_clean_sbs);
+                ls.total_sbs                     = static_cast<uint16_t>(total_sb);
+                ls.bound_udp_port                = bound_port;
+                ls.effective_tally               = impl_->stats_.effective_tally;
+                ls.epoch_id                      = cur_epoch_id;
+                ls.thermal_level                 = impl_->stats_.thermal_level;
+                ls.firewall_or_isolation_blocked = fw_blocked ? 1u : 0u;
+                ls.qos2_cs6_active               = impl_->stats_.qos2_cs6_active ? 1u : 0u;
+            }
+            impl_->shm_ring_.publish_live_stats(ls);
+        };
+
+        auto check_and_send_urgent_tally_c = [&](uint64_t now_ns) {
+            const uint32_t cur_useq = impl_->shm_ring_.urgent_tally_seq();
+            const auto assign = impl_->tdma_reg_.compute_assignment(impl_->cfg_.stream_id, now_ns);
+            const uint8_t cur_air = (assign.effective_tally == TallyState::ProgramOnAir) ? 1u : 0u;
+            if (cur_useq == last_urgent_tally_seq && (last_sent_tally_air == 0xFFu || cur_air == last_sent_tally_air)) {
+                return;
+            }
+            last_urgent_tally_seq = cur_useq;
+            if (have_peer && sock_open && (cur_air == 1u || cur_air != last_sent_tally_air)) {
+                UllcCtrlFeedbackWire fb{};
+                fb.acked_frame_id   = last_finalized_fid;
+                fb.stream_id        = impl_->cfg_.stream_id;
+                fb.acked_slot       = static_cast<uint8_t>(prev_clean_slot);
+                fb.tally_on_air     = cur_air;
+                fb.clean_sb_count   = (last_finalized_fid > 0u) ? static_cast<uint16_t>(total_sb) : 0u;
+                fb.tx_hold_delay_us = assign.tx_hold_delay_us;
+                fb.reserved         = static_cast<uint32_t>(cur_epoch_id) | (static_cast<uint32_t>(total_sb) << 8u);
+                uint8_t wire_c[48]{};
+                serialize_ctrl_feedback(fb, wire_c);
+                if (rx_pool.send_ctrl_cs6(ctrl_peer, wire_c, sizeof(wire_c))) {
+                    last_sent_tally_air = cur_air;
+                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                    ++impl_->stats_.ctrl_cs6_sent;
+                    ++impl_->stats_.urgent_tally_c_sent;
+                    impl_->stats_.effective_tally     = cur_air;
+                    impl_->stats_.active_tdma_hold_us = assign.tx_hold_delay_us;
+                }
+            }
+        };
 
         auto all_sbs_complete = [&]() noexcept -> bool {
             const uint8_t req = (cur_active_layers != 0u) ? cur_active_layers : 7u;
@@ -753,10 +983,15 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 
             // Update slot_bank states from `rx_trk` (`Pending/CleanConfirmed` vs `Dirty`)
             uint16_t clean_cnt = 0u;
+            uint16_t missing_l2_cnt = 0u;
             for (uint32_t sb = 0u; sb < total_sb; ++sb) {
-                const bool u0_ok = rx_trk.has_layer(sb, SubbandLayer::L0_Base);
-                const bool u1_ok = rx_trk.has_layer(sb, SubbandLayer::L1_Mid);
-                const bool u2_ok = cur_ref_excl_l2 || rx_trk.has_layer(sb, SubbandLayer::L2_Detail);
+                const bool u0_ok  = rx_trk.has_layer(sb, SubbandLayer::L0_Base);
+                const bool u1_ok  = rx_trk.has_layer(sb, SubbandLayer::L1_Mid);
+                const bool has_l2 = rx_trk.has_layer(sb, SubbandLayer::L2_Detail);
+                if (!has_l2 && (cur_active_layers & 4u) != 0u) {
+                    ++missing_l2_cnt;
+                }
+                const bool u2_ok  = cur_ref_excl_l2 || has_l2;
                 if (u0_ok && u1_ok && u2_ok) {
                     slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::CleanConfirmed);
                     ++clean_cnt;
@@ -767,16 +1002,20 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 
             double gpu_us = 0.0;
             uint64_t shared_h = 0ull;
+            const int32_t batch_h_px = (impl_->visible_height_ <= 720u) ? 96 : kDefaultBatchHeightPx;
             if (reconstruct_frame_gpu(cur_sbs, &slot_bank, dst_slot, prev_clean_slot,
-                                      cur_delta_q4, kDefaultBatchHeightPx, cur_eff_y_clean,
+                                      cur_delta_q4, batch_h_px, cur_eff_y_clean,
                                       cur_ref_excl_l2, true, false, gpu_us, shared_h)) {
                 if (clean_cnt == total_sb) {
                     prev_clean_slot = dst_slot;
                 }
+                if (cur_b0_rx_ns != 0ull && now_ns >= cur_b0_rx_ns && qdel_samples_us.size() < 256u) {
+                    qdel_samples_us.push_back(static_cast<uint32_t>((now_ns - cur_b0_rx_ns) / 1000ULL));
+                }
 
                 UllcShmRingLayout* rhdr = impl_->shm_ring_.raw_header();
                 if (rhdr) {
-                    rhdr->listen_port       = impl_->cfg_.listen_port;
+                    rhdr->listen_port       = bound_port;
                     rhdr->adapter_luid_low  = static_cast<uint32_t>(impl_->adapter_luid_ & 0xFFFFFFFFull);
                     rhdr->adapter_luid_high = static_cast<int32_t>(impl_->adapter_luid_ >> 32u);
                 }
@@ -790,7 +1029,10 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 pub.protocol_frame_id  = cur_frame_id;
                 pub.clean_sbs          = clean_cnt;
                 pub.total_sbs          = static_cast<uint16_t>(total_sb);
-                pub.flags              = (cur_is_anchor ? 1u : 0u) | (cur_ref_excl_l2 ? 2u : 0u);
+                pub.flags              = (cur_is_anchor ? 1u : 0u)
+                                       | (cur_ref_excl_l2 ? 2u : 0u)
+                                       | (static_cast<uint32_t>(cur_epoch_id) << 8u)
+                                       | (static_cast<uint32_t>(cur_ring_gen & 0xFFFFu) << 16u);
                 impl_->shm_ring_.publish_gpu_frame(pub, now_ns);
                 if (impl_->frame_event_ != nullptr) {
                     ::SetEvent(impl_->frame_event_);
@@ -810,6 +1052,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     impl_->tdma_reg_.observe_batch0_arrival(impl_->cfg_.stream_id, cur_b0_rx_ns, eff_hold, now_ns);
                 }
                 const auto assign = impl_->tdma_reg_.compute_assignment(impl_->cfg_.stream_id, now_ns);
+                const uint8_t cur_air = (assign.effective_tally == TallyState::ProgramOnAir) ? 1u : 0u;
 
                 bool sent_c = false;
                 if (have_peer && sock_open) {
@@ -817,12 +1060,13 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     fb.acked_frame_id   = cur_frame_id;
                     fb.stream_id        = impl_->cfg_.stream_id;
                     fb.acked_slot       = static_cast<uint8_t>(dst_slot);
-                    fb.tally_on_air     = (assign.effective_tally == TallyState::ProgramOnAir) ? 1u : 0u;
+                    fb.tally_on_air     = cur_air;
                     fb.clean_sb_count   = clean_cnt;
-                    fb.lost_l2_pkts     = (cur_l2_rx_cnt == 0u && !cur_ref_excl_l2) ? 1u : 0u;
+                    fb.lost_l2_pkts     = static_cast<uint8_t>(std::min<uint16_t>(255u, missing_l2_cnt));
                     fb.tx_hold_delay_us = assign.tx_hold_delay_us;
                     fb.echo_tx_ns       = eff_echo;
                     fb.rx_slot_fnv1a64  = slot_hash;
+                    fb.reserved         = static_cast<uint32_t>(cur_epoch_id) | (static_cast<uint32_t>(total_sb) << 8u);
                     {
                         std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                         fb.rx_frames_total = static_cast<uint32_t>(impl_->stats_.frames_reconstructed + 1ull);
@@ -831,6 +1075,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     uint8_t wire_c[48]{};
                     serialize_ctrl_feedback(fb, wire_c);
                     sent_c = rx_pool.send_ctrl_cs6(ctrl_peer, wire_c, sizeof(wire_c));
+                    if (sent_c) last_sent_tally_air = cur_air;
                 }
 
                 {
@@ -862,6 +1107,18 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 
         auto ingest_alf = [&](std::span<const uint8_t> dgram, uint64_t rx_ns) {
             if (dgram.size() < kAlfHeaderBytes) return;
+            const uint8_t  pkt_epoch = unpack_alf_epoch_id(dgram);
+            if (epoch_initialized && pkt_epoch != 0u && cur_epoch_id != 0u) {
+                const uint8_t behind = static_cast<uint8_t>(cur_epoch_id - pkt_epoch);
+                if (behind >= 1u && behind <= 64u) {
+                    return; // Drop late tail packet belonging to an older lens/resolution epoch
+                }
+            }
+            const bool     pkt_720p  = unpack_alf_is_720p(dgram);
+            const uint32_t pkt_w     = pkt_720p ? 1280u : 1920u;
+            const uint32_t pkt_h     = pkt_720p ? 720u  : 1080u;
+            apply_resolution_or_epoch_change(pkt_epoch, pkt_w, pkt_h, false);
+
             const uint32_t fid = read_u32_le(dgram.data() + 4u);
             const uint8_t flg  = dgram[19];
             const bool is_anc  = (flg & 1u) != 0u;
@@ -908,6 +1165,14 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         while (impl_->running_.load(std::memory_order_acquire)) {
             const uint64_t now_ns = mono_qpc_ns();
 
+            if (impl_->has_pending_ext_epoch_.exchange(false, std::memory_order_acq_rel)) {
+                const uint8_t  ext_ep = impl_->pending_ext_epoch_.load(std::memory_order_relaxed);
+                const uint32_t ext_w  = impl_->pending_ext_width_.load(std::memory_order_relaxed);
+                const uint32_t ext_h  = impl_->pending_ext_height_.load(std::memory_order_relaxed);
+                apply_resolution_or_epoch_change(ext_ep, (ext_w > 0u) ? ext_w : impl_->width_,
+                                                 (ext_h > 0u) ? ext_h : impl_->visible_height_, true);
+            }
+
             if (impl_->cfg_.is_obs_host && impl_->cfg_.obs_required_luid != 0ull) {
                 impl_->tdma_reg_.publish_obs_required_luid(impl_->cfg_.obs_required_luid, now_ns);
             } else if (!impl_->cfg_.is_obs_host) {
@@ -918,7 +1183,10 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     if (sock_open) { rx_pool.close(); sock_open = false; }
                     impl_->owner_mutex_.release();
                     (void)impl_->owner_mutex_.open(impl_->cfg_.stream_id, impl_->cfg_.shm_tag_suffix.c_str());
-                    (void)impl_->init_d3d11_resources(impl_->cfg_.width, impl_->cfg_.visible_height, req_luid);
+                    (void)impl_->init_d3d11_resources(impl_->width_, impl_->visible_height_, req_luid);
+                    total_sb  = impl_->sb_cols_ * impl_->sb_rows_;
+                    slot_bank = ReferenceSlotBank(int(impl_->width_), int(impl_->aligned_height_));
+                    cur_sbs.assign(total_sb, QuantizedSuperblock{});
                     {
                         std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                         impl_->stats_.adapter_luid = impl_->adapter_luid_;
@@ -940,51 +1208,109 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 const auto el = impl_->owner_mutex_.try_acquire_primary();
                 if (el == OwnerElectionResult::SecondaryConsumer) {
                     was_secondary = true;
-                    sleeper.sleep_ns(1'500'000ULL); // 1.5 ms Secondary poll -> < 5 ms takeover on Primary crash!
+                    const uint16_t shm_p = impl_->shm_ring_.bound_udp_port();
+                    if (shm_p != 0u) impl_->bound_port_atomic_.store(shm_p, std::memory_order_release);
+                    initial_election_done.store(true, std::memory_order_release);
+                    sleeper.sleep_ns(1'000'000ULL); // 1.0 ms Secondary poll -> < 5 ms takeover on Primary crash!
                     continue;
                 }
 
-                // Elected Primary (or took over via `WAIT_ABANDONED`!) — bind UDP socket immediately!
-                for (int retry = 0; retry < 10 && !sock_open; ++retry) {
-                    if (rx_pool.open(impl_->cfg_.listen_port)) {
-                        sock_open = true;
-                        break;
+                // Elected Primary (or took over via `WAIT_ABANDONED`!):
+                //   1) If `shm_ring_.bound_udp_port()` is already set (e.g. `WAIT_ABANDONED` takeover!), strictly inherit
+                //      that exact UDP port so the camera NEVER needs reconfiguration (`T28`)!
+                //   2) Else if `cfg_.listen_port != 0`, bind `cfg_.listen_port`.
+                //   3) Else (`listen_port == 0` Auto), allocate the first free exclusive port in `51220..51235`!
+                const uint16_t inherited_port = impl_->shm_ring_.bound_udp_port();
+                if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+                    const uint32_t sw = rh->frame_width.load(std::memory_order_acquire);
+                    const uint32_t sh = rh->frame_height.load(std::memory_order_acquire);
+                    if (sw >= 320u && sh >= 240u && (sw != impl_->width_ || sh != impl_->visible_height_)) {
+                        (void)impl_->allocate_frame_resources(sw, sh);
+                        total_sb  = impl_->sb_cols_ * impl_->sb_rows_;
+                        slot_bank = ReferenceSlotBank(int(impl_->width_), int(impl_->aligned_height_));
+                        cur_sbs.assign(total_sb, QuantizedSuperblock{});
                     }
-                    sleeper.sleep_ns(1'000'000ULL);
+                    cur_ring_gen = impl_->shm_ring_.bump_ring_generation(impl_->width_, impl_->visible_height_);
+                }
+
+                if (inherited_port != 0u) {
+                    for (int retry = 0; retry < 12 && !sock_open; ++retry) {
+                        if (rx_pool.open(inherited_port, 4 * 1024 * 1024, false)) {
+                            sock_open  = true;
+                            bound_port = inherited_port;
+                            break;
+                        }
+                        sleeper.sleep_ns(800'000ULL);
+                    }
+                } else if (impl_->cfg_.listen_port != 0u) {
+                    for (int retry = 0; retry < 10 && !sock_open; ++retry) {
+                        if (rx_pool.open(impl_->cfg_.listen_port, 4 * 1024 * 1024, false)) {
+                            sock_open  = true;
+                            bound_port = impl_->cfg_.listen_port;
+                            break;
+                        }
+                        sleeper.sleep_ns(1'000'000ULL);
+                    }
+                } else {
+                    const uint16_t span = static_cast<uint16_t>(kUllcFirewallPortMax - kUllcFirewallPortMin + 1u);
+                    const uint16_t base_off = static_cast<uint16_t>(impl_->cfg_.stream_id % span);
+                    for (uint16_t step = 0u; step < span && !sock_open; ++step) {
+                        const uint16_t cand = static_cast<uint16_t>(kUllcFirewallPortMin + ((base_off + step) % span));
+                        if (rx_pool.open(cand, 4 * 1024 * 1024, true)) {
+                            sock_open  = true;
+                            bound_port = cand;
+                            break;
+                        }
+                    }
+                }
+
+                if (sock_open && bound_port != 0u) {
+                    impl_->shm_ring_.set_bound_udp_port(bound_port);
+                    impl_->bound_port_atomic_.store(bound_port, std::memory_order_release);
                 }
                 const double to_ms = static_cast<double>(mono_qpc_ns() - t_try) * 1e-6;
                 {
                     std::lock_guard<std::mutex> lk(impl_->stats_mu_);
-                    impl_->stats_.is_primary = sock_open;
+                    impl_->stats_.is_primary      = sock_open;
+                    impl_->stats_.bound_udp_port  = bound_port;
+                    impl_->stats_.ring_generation = cur_ring_gen;
                     if (el == OwnerElectionResult::PrimaryTakenOverAbandoned || was_secondary) {
-                        if (el == OwnerElectionResult::PrimaryTakenOverAbandoned) {
+                        if (el == OwnerElectionResult::PrimaryTakenOverAbandoned || inherited_port != 0u) {
                             ++impl_->stats_.takeover_events;
                         }
                         impl_->stats_.last_takeover_ms = to_ms;
                     }
                 }
+                initial_election_done.store(true, std::memory_order_release);
                 was_secondary = false;
             }
 
             if (!sock_open) {
+                initial_election_done.store(true, std::memory_order_release);
                 sleeper.sleep_ns(2'000'000ULL);
                 continue;
             }
 
-            const size_t got = rx_pool.reap_batch(batch, 2u);
+            check_and_send_urgent_tally_c(now_ns);
+            publish_10hz_live_stats(now_ns);
+
+            const size_t got = rx_pool.reap_batch(batch, 1u);
             const uint64_t rx_ns = mono_qpc_ns();
+            check_and_send_urgent_tally_c(rx_ns);
             if (got == 0u) {
                 // Partial-frame deadline: if a frame's tail packet was lost, finalize after 6.5 ms so video never freezes!
                 if (has_cur_frame && (rx_ns - cur_first_rx_ns) >= 6'500'000ULL) {
                     finalize_current_frame(rx_ns);
                 }
                 impl_->tdma_reg_.heartbeat_stream_owner(impl_->cfg_.stream_id, rx_ns);
+                publish_10hz_live_stats(rx_ns);
                 continue;
             }
 
             for (size_t i = 0u; i < got; ++i) {
                 const uint8_t* ptr = batch[i].data;
                 const size_t   len = batch[i].len;
+                accum_wire_bytes += len;
                 if (len >= 4u) {
                     const uint32_t magic = read_u32_le(ptr);
                     if (magic == kUllcHelloMagic && len >= 20u) {
@@ -1073,16 +1399,32 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         if (has_cur_frame) {
             finalize_current_frame(mono_qpc_ns());
         }
+        {
+            std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);
+            impl_->active_rx_pool_ = nullptr;
+        }
         if (sock_open) rx_pool.close();
         impl_->tdma_reg_.unregister_stream_owner(impl_->cfg_.stream_id);
         impl_->owner_mutex_.release();
     });
+
+    // Wait up to 30 ms for initial Primary/Secondary election + UDP port binding so `is_primary()` and
+    // `bound_udp_port()` are immediately valid when `start()` returns!
+    const uint64_t wait_t0 = mono_qpc_ns();
+    while (!initial_election_done.load(std::memory_order_acquire) &&
+           (mono_qpc_ns() - wait_t0) < 30'000'000ULL) {
+        ::Sleep(0);
+    }
     return true;
 }
 
-void UllcD3d11ReceiverEngine::stop() {
-    if (!impl_) return;
+bool UllcD3d11ReceiverEngine::stop_and_check_last_consumer() {
+    if (!impl_) return true;
     impl_->running_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);
+        if (impl_->active_rx_pool_ != nullptr) impl_->active_rx_pool_->wake();
+    }
     if (impl_->frame_event_ != nullptr) {
         ::SetEvent(impl_->frame_event_);
     }
@@ -1093,13 +1435,80 @@ void UllcD3d11ReceiverEngine::stop() {
         ::CloseHandle(impl_->frame_event_);
         impl_->frame_event_ = nullptr;
     }
+    bool was_last = true;
+    if (impl_->consumer_registered_.exchange(false, std::memory_order_acq_rel)) {
+        was_last = impl_->shm_ring_.unregister_consumer_and_check_last();
+        if (was_last) {
+            impl_->shm_ring_.set_bound_udp_port(0u);
+            if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+                rh->lvsp_confirmed_tx_frames.store(0ull, std::memory_order_relaxed);
+                rh->lvsp_session_start_ns.store(0ull, std::memory_order_relaxed);
+            }
+        }
+    }
+    impl_->bound_port_atomic_.store(0u, std::memory_order_relaxed);
+    return was_last;
+}
+
+void UllcD3d11ReceiverEngine::stop() {
+    (void)stop_and_check_last_consumer();
 }
 
 void UllcD3d11ReceiverEngine::set_obs_tally_state(uint8_t obs_level) noexcept {
-    impl_->local_obs_tally_.store(obs_level, std::memory_order_relaxed);
+    const uint8_t prev_lvl = impl_->local_obs_tally_.exchange(obs_level, std::memory_order_acq_rel);
     if (impl_->cfg_.is_obs_host) {
         impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, obs_level, mono_qpc_ns());
     }
+    if (obs_level != prev_lvl) {
+        impl_->shm_ring_.request_urgent_tally_push();
+        std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);
+        if (impl_->active_rx_pool_ != nullptr) {
+            impl_->active_rx_pool_->wake();
+        }
+    }
+}
+
+void UllcD3d11ReceiverEngine::notify_epoch_info(uint8_t epoch_id, uint32_t width, uint32_t height,
+                                                uint8_t thermal_level, uint32_t cam_t_hal_p50_us) noexcept {
+    impl_->cam_thermal_level_.store(thermal_level, std::memory_order_relaxed);
+    if (cam_t_hal_p50_us > 0u) {
+        impl_->cam_t_hal_p50_us_.store(cam_t_hal_p50_us, std::memory_order_relaxed);
+    }
+    impl_->pending_ext_epoch_.store(epoch_id, std::memory_order_relaxed);
+    impl_->pending_ext_width_.store(width, std::memory_order_relaxed);
+    impl_->pending_ext_height_.store(height, std::memory_order_relaxed);
+    impl_->has_pending_ext_epoch_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);
+    if (impl_->active_rx_pool_ != nullptr) {
+        impl_->active_rx_pool_->wake();
+    }
+}
+
+void UllcD3d11ReceiverEngine::notify_lvsp_camera_tx_frames(uint64_t tx_frames_sent) noexcept {
+    if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+        rh->lvsp_confirmed_tx_frames.store(tx_frames_sent, std::memory_order_release);
+        if (rh->lvsp_session_start_ns.load(std::memory_order_relaxed) == 0ull) {
+            rh->lvsp_session_start_ns.store(mono_qpc_ns(), std::memory_order_release);
+        }
+    }
+}
+
+bool UllcD3d11ReceiverEngine::is_primary() const noexcept {
+    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+    return impl_->stats_.is_primary;
+}
+
+uint16_t UllcD3d11ReceiverEngine::bound_udp_port() const noexcept {
+    const uint16_t p = impl_->bound_port_atomic_.load(std::memory_order_acquire);
+    return (p != 0u) ? p : impl_->shm_ring_.bound_udp_port();
+}
+
+uint32_t UllcD3d11ReceiverEngine::ring_generation() const noexcept {
+    return impl_->shm_ring_.ring_generation();
+}
+
+uint32_t UllcD3d11ReceiverEngine::active_consumer_count() noexcept {
+    return impl_->shm_ring_.active_consumer_count();
 }
 
 bool UllcD3d11ReceiverEngine::acquire_latest_shared_frame(uint64_t min_seq_exclusive,
@@ -1129,8 +1538,43 @@ std::string UllcD3d11ReceiverEngine::adapter_description() const {
 }
 
 UllcD3d11ReceiverStats UllcD3d11ReceiverEngine::stats() const noexcept {
-    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
-    return impl_->stats_;
+    UllcD3d11ReceiverStats out{};
+    {
+        std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+        out = impl_->stats_;
+    }
+    out.ring_generation = impl_->shm_ring_.ring_generation();
+    if (!out.is_primary) {
+        UllcLiveStats ls{};
+        if (impl_->shm_ring_.read_live_stats(ls)) {
+            out.bound_udp_port                = ls.bound_udp_port;
+            out.rx_packets                    = ls.rx_packets;
+            out.frames_reconstructed          = ls.frames_reconstructed;
+            out.fec_recovered_pkts            = ls.fec_recovered_pkts;
+            out.measured_fps                  = double(ls.fps_x100) * 0.01;
+            out.wire_mbps                     = double(ls.wire_kbps) * 0.001;
+            out.qdel_p99_ms                   = double(ls.qdel_p99_us) * 1e-3;
+            out.last_gpu_recon_us             = double(ls.gpu_recon_us);
+            out.last_rans_dec_us              = double(ls.rans_dec_us);
+            out.cam_t_hal_p50_ms              = double(ls.cam_t_hal_p50_us) * 1e-3;
+            out.active_tdma_hold_us           = ls.active_tdma_hold_us;
+            out.last_clean_sbs                = ls.clean_sbs;
+            out.total_sbs                     = ls.total_sbs;
+            out.effective_tally               = ls.effective_tally;
+            out.epoch_id                      = ls.epoch_id;
+            out.thermal_level                 = ls.thermal_level;
+            out.firewall_or_isolation_blocked = (ls.firewall_or_isolation_blocked != 0u);
+            out.qos2_cs6_active               = (ls.qos2_cs6_active != 0u);
+            out.estimated_photon_to_obs_ms    = out.cam_t_hal_p50_ms + 3.33 + 12.12 +
+                                                std::max(4.5, out.qdel_p99_ms) +
+                                                (out.last_gpu_recon_us * 1e-3) + 3.40;
+        }
+        if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+            out.frame_width  = rh->frame_width.load(std::memory_order_acquire);
+            out.frame_height = rh->frame_height.load(std::memory_order_acquire);
+        }
+    }
+    return out;
 }
 
 } // namespace ullc

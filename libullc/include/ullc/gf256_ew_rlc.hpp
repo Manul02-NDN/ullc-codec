@@ -62,6 +62,11 @@ void gf256_mul_scale_region(uint8_t* buf, uint8_t coeff, size_t len) noexcept;
 // and updates its trailing 32-bit FNV-1a wire digest.
 void stamp_alf_stream_and_fec_tag(AlfPacket& pkt, uint16_t stream_id, uint8_t gen_id, uint8_t seq_in_gen) noexcept;
 
+// Stamps 8-bit `epoch_id` (lens/resolution epoch) and `is_720p` (`1 = 1280x720`, `0 = 1920x1080`) into the unused
+// upper bits (`bits 11..15`) of `fwd_bytes` & `payload_bytes` (`<= 1168 = 0x0490`) and updates `fnv1a32`.
+// When `epoch_id == 0 && !is_720p`, wire bytes are 100% bit-identical to baseline v12.2.
+void stamp_alf_epoch_and_res(AlfPacket& pkt, uint8_t epoch_id, bool is_720p) noexcept;
+
 // Intra-Frame Causal Cauchy Expanding-Window RLC Encoder (Invariants 1..4):
 class EwRlcEncoder {
 public:
