@@ -888,6 +888,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         // ======================================================================
         id<MTLCommandBuffer> cb1a = [impl_->queue commandBuffer];
         id<MTLCommandBuffer> cb1b = [impl_->queue commandBuffer];
+        id<MTLCommandBuffer> cb1c = [impl_->queue commandBuffer];
 
         {
             id<MTLComputeCommandEncoder> enc1a = [cb1a computeCommandEncoder];
@@ -949,48 +950,53 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
                 [enc1b dispatchThreadgroups:MTLSizeMake(rest_sbs, 1u, 1u)
                       threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
             }
-
-            // Pass 1: Dequant + Col->Row IDCT + 14-bit ExactOBMC -> `scratch_y/cb/cr`
-            [enc1b setComputePipelineState:impl_->pso_k7a_recon];
-            [enc1b setBuffer:impl_->buf_quant_packed offset:0 atIndex:0];
-            [enc1b setBuffer:impl_->buf_sb_meta      offset:0 atIndex:1];
-            [enc1b setBuffer:impl_->buf_slot_y       offset:0 atIndex:2];
-            [enc1b setBuffer:impl_->buf_slot_cb      offset:0 atIndex:3];
-            [enc1b setBuffer:impl_->buf_slot_cr      offset:0 atIndex:4];
-            [enc1b setBuffer:impl_->buf_scratch_y    offset:0 atIndex:5];
-            [enc1b setBuffer:impl_->buf_scratch_cb   offset:0 atIndex:6];
-            [enc1b setBuffer:impl_->buf_scratch_cr   offset:0 atIndex:7];
-            [enc1b setBuffer:impl_->buf_recon_params offset:0 atIndex:8];
-            [enc1b dispatchThreadgroups:MTLSizeMake(sb_cols, sb_rows, 1u)
-                  threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-
-            // Pass 2 (strictly FIRST deblock): Vertical 8x8 edges `x = 8, 16, ..., W - 8`
-            [enc1b setComputePipelineState:impl_->pso_k7b_deb_v];
-            [enc1b setBuffer:impl_->buf_sb_meta      offset:0 atIndex:0];
-            [enc1b setBuffer:impl_->buf_scratch_y    offset:0 atIndex:1];
-            [enc1b setBuffer:impl_->buf_recon_params offset:0 atIndex:2];
-            [enc1b dispatchThreadgroups:MTLSizeMake((H + 63u) / 64u, (W / 8u) - 1u, 1u)
-                  threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-
-            // Pass 3 (strictly SECOND deblock + commit): Horizontal 8x8 edges `y = 8, 16, ..., H - 8` -> `SlotBank[dst_slot]`
-            [enc1b setComputePipelineState:impl_->pso_k7c_deb_h];
-            [enc1b setBuffer:impl_->buf_sb_meta      offset:0 atIndex:0];
-            [enc1b setBuffer:impl_->buf_scratch_y    offset:0 atIndex:1];
-            [enc1b setBuffer:impl_->buf_scratch_cb   offset:0 atIndex:2];
-            [enc1b setBuffer:impl_->buf_scratch_cr   offset:0 atIndex:3];
-            [enc1b setBuffer:impl_->buf_slot_y       offset:0 atIndex:4];
-            [enc1b setBuffer:impl_->buf_slot_cb      offset:0 atIndex:5];
-            [enc1b setBuffer:impl_->buf_slot_cr      offset:0 atIndex:6];
-            [enc1b setBuffer:impl_->buf_recon_params offset:0 atIndex:7];
-            [enc1b dispatchThreadgroups:MTLSizeMake((W + 63u) / 64u, (H / 8u) - 1u, 1u)
-                  threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-
             [enc1b endEncoding];
         }
 
-        // Commit `cb1a` and `cb1b` back-to-back into the single hardware queue (0 us GPU idle gap!)
+        {
+            id<MTLComputeCommandEncoder> enc1c = [cb1c computeCommandEncoder];
+            // Pass 1: Dequant + Col->Row IDCT + cached 8-bit ExactOBMC -> `scratch_y/cb/cr`
+            [enc1c setComputePipelineState:impl_->pso_k7a_recon];
+            [enc1c setBuffer:impl_->buf_quant_packed offset:0 atIndex:0];
+            [enc1c setBuffer:impl_->buf_sb_meta      offset:0 atIndex:1];
+            [enc1c setBuffer:impl_->buf_slot_y       offset:0 atIndex:2];
+            [enc1c setBuffer:impl_->buf_slot_cb      offset:0 atIndex:3];
+            [enc1c setBuffer:impl_->buf_slot_cr      offset:0 atIndex:4];
+            [enc1c setBuffer:impl_->buf_scratch_y    offset:0 atIndex:5];
+            [enc1c setBuffer:impl_->buf_scratch_cb   offset:0 atIndex:6];
+            [enc1c setBuffer:impl_->buf_scratch_cr   offset:0 atIndex:7];
+            [enc1c setBuffer:impl_->buf_recon_params offset:0 atIndex:8];
+            [enc1c dispatchThreadgroups:MTLSizeMake(sb_cols, sb_rows, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+            // Pass 2 (strictly FIRST deblock): Vertical 8x8 edges `x = 8, 16, ..., W - 8`
+            [enc1c setComputePipelineState:impl_->pso_k7b_deb_v];
+            [enc1c setBuffer:impl_->buf_sb_meta      offset:0 atIndex:0];
+            [enc1c setBuffer:impl_->buf_scratch_y    offset:0 atIndex:1];
+            [enc1c setBuffer:impl_->buf_recon_params offset:0 atIndex:2];
+            [enc1c dispatchThreadgroups:MTLSizeMake((H + 63u) / 64u, (W / 8u) - 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+            // Pass 3 (strictly SECOND deblock + commit): Horizontal 8x8 edges `y = 8, 16, ..., H - 8` -> `SlotBank[dst_slot]`
+            [enc1c setComputePipelineState:impl_->pso_k7c_deb_h];
+            [enc1c setBuffer:impl_->buf_sb_meta      offset:0 atIndex:0];
+            [enc1c setBuffer:impl_->buf_scratch_y    offset:0 atIndex:1];
+            [enc1c setBuffer:impl_->buf_scratch_cb   offset:0 atIndex:2];
+            [enc1c setBuffer:impl_->buf_scratch_cr   offset:0 atIndex:3];
+            [enc1c setBuffer:impl_->buf_slot_y       offset:0 atIndex:4];
+            [enc1c setBuffer:impl_->buf_slot_cb      offset:0 atIndex:5];
+            [enc1c setBuffer:impl_->buf_slot_cr      offset:0 atIndex:6];
+            [enc1c setBuffer:impl_->buf_recon_params offset:0 atIndex:7];
+            [enc1c dispatchThreadgroups:MTLSizeMake((W + 63u) / 64u, (H / 8u) - 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+            [enc1c endEncoding];
+        }
+
+        // Commit `cb1a`, `cb1b`, and `cb1c` back-to-back into the single hardware queue (0 us GPU idle gap!)
         [cb1a commit];
         [cb1b commit];
+        [cb1c commit];
 
         [cb1a waitUntilCompleted];
         if (!in.on_batch0_ready) {
@@ -1003,6 +1009,12 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         if (rest_sbs > 0u) {
             unpack_sbs_range(meta_ptr, quant_ptr, batch0_sbs, rest_sbs, out_frame_sbs.data() + batch0_sbs);
         }
+        // Run 3-thread NEON `rans4` + UDP dispatch of Batches 1..7 on CPU in parallel while `cb1c` (`k7`) finishes on GPU!
+        if (in.on_rest_ready) {
+            in.on_rest_ready(std::span<const QuantizedSuperblock>(out_frame_sbs.data(), total_sb), solved_delta_q4);
+        }
+
+        [cb1c waitUntilCompleted];
 
         const uint64_t t_wall1 = metal_mono_ns();
         const uint64_t b0_ns   = b0_ready_ns.load(std::memory_order_acquire);
@@ -1010,15 +1022,17 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         // Public Apple GPU hardware tachometer (`GPUEndTime - GPUStartTime`, zero root/private SPI!)
         const double cb0_us  = (cb0.GPUEndTime  > cb0.GPUStartTime)  ? ((cb0.GPUEndTime  - cb0.GPUStartTime)  * 1e6) : 0.0;
         const double cb1a_us = (cb1a.GPUEndTime > cb1a.GPUStartTime) ? ((cb1a.GPUEndTime - cb1a.GPUStartTime) * 1e6) : 0.0;
-        const double cb1b_us = (cb1b.GPUEndTime > cb1b.GPUStartTime) ? ((cb1b.GPUEndTime - cb1b.GPUStartTime) * 1e6) : 0.0;
+        const double cb1b_us = ((cb1b.GPUEndTime > cb1b.GPUStartTime) ? ((cb1b.GPUEndTime - cb1b.GPUStartTime) * 1e6) : 0.0)
+                             + ((cb1c.GPUEndTime > cb1c.GPUStartTime) ? ((cb1c.GPUEndTime - cb1c.GPUStartTime) * 1e6) : 0.0);
         const double tot_gpu = cb0_us + cb1a_us + cb1b_us;
         if (tot_gpu > 10.0) {
             impl_->ema_gpu_us = 0.85 * impl_->ema_gpu_us + 0.15 * tot_gpu;
         }
 
-        out_stats.ok                     = (cb0.status == MTLCommandBufferStatusCompleted &&
+        out_stats.ok                     = (cb0.status  == MTLCommandBufferStatusCompleted &&
                                             cb1a.status == MTLCommandBufferStatusCompleted &&
-                                            cb1b.status == MTLCommandBufferStatusCompleted);
+                                            cb1b.status == MTLCommandBufferStatusCompleted &&
+                                            cb1c.status == MTLCommandBufferStatusCompleted);
         out_stats.solved_delta_q4        = solved_delta_q4;
         out_stats.probe_sub_shift        = sub_shift;
         out_stats.auto_thermal_throttled = impl_->auto_q8_hysteresis;

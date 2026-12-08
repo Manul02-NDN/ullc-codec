@@ -1102,6 +1102,43 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 transmit_encoded_batch(0u, batch_pkts[0]);
             };
 
+            // Subframe Batches 1..7 immediate 3-thread NEON `rans4` + UDP dispatch in parallel while `cb1c` (`k7`) runs on GPU!
+            const uint16_t batch_stride = is_720p ? 240u : 540u;
+            const uint16_t last_cnt     = is_720p ? 120u : 300u;
+            min.on_rest_ready = [&](std::span<const QuantizedSuperblock> full_sbs, uint16_t solved_dq4) {
+                const uint64_t r1 = ios_host_time_ns();
+                rans_pool.run_3way([&](int wid) {
+                    const int b_start = (wid == 0) ? 1 : ((wid == 1) ? 3 : 5);
+                    const int b_end   = (wid == 0) ? 3 : ((wid == 1) ? 5 : 8);
+                    for (int b = b_start; b < b_end; ++b) {
+                        const uint16_t sb0 = static_cast<uint16_t>(b * batch_stride);
+                        const uint16_t cnt = (b == 7) ? last_cnt : batch_stride;
+                        batch_pkts[size_t(b)].clear();
+                        encode_batch_rans4_alf({&full_sbs[sb0], cnt}, frame_id, static_cast<uint8_t>(b), sb0,
+                                               solved_dq4, static_cast<int16_t>(eff_y_clean), pkt_flags, 8u,
+                                               batch_pkts[size_t(b)]);
+                    }
+                });
+                rans_ns_accum += (ios_host_time_ns() - r1);
+
+                for (uint8_t b = 1u; b < 8u; ++b) {
+                    if (b == 4u) {
+                        send_ulhi_beacon(static_cast<uint16_t>(hold_us),
+                                         static_cast<uint8_t>(0x80u | (uint32_t(dst_slot) & 0x07u)),
+                                         static_cast<uint8_t>(frame_id & 0xFFu),
+                                         t_send_echo_ns);
+                    }
+                    transmit_encoded_batch(b, batch_pkts[b]);
+                    // Only pace heavy Anchor bursts (>= 8 pkts/batch -> >60 pkts/frame) using zero-slop mach yield!
+                    if (b < 7u && (batch_pkts[b].size() + reps.size()) >= 8u) {
+                        const uint64_t pace_dl = ios_host_time_ns() + 140'000ULL;
+                        while (ios_host_time_ns() < pace_dl) {
+                            std::this_thread::yield();
+                        }
+                    }
+                }
+            };
+
             UllcMetalFrameOutput mout{};
             const bool enc_ok = metal.encode_frame(min, frame_sbs, mout, impl_->cfg.audit_slot_hash);
             if (frm.cv_pix != nullptr) {
@@ -1109,39 +1146,6 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 frm.cv_pix = nullptr;
             }
             if (!enc_ok) continue;
-
-            // Parallel 3-thread NEON `rans4` across remaining Batches `1..7` (`cb1b` output in Unified Memory!)
-            const uint16_t batch_stride = is_720p ? 240u : 540u;
-            const uint16_t last_cnt     = is_720p ? 120u : 300u;
-            const uint64_t r1           = ios_host_time_ns();
-            rans_pool.run_3way([&](int wid) {
-                const int b_start = (wid == 0) ? 1 : ((wid == 1) ? 3 : 5);
-                const int b_end   = (wid == 0) ? 3 : ((wid == 1) ? 5 : 8);
-                for (int b = b_start; b < b_end; ++b) {
-                    const uint16_t sb0 = static_cast<uint16_t>(b * batch_stride);
-                    const uint16_t cnt = (b == 7) ? last_cnt : batch_stride;
-                    batch_pkts[size_t(b)].clear();
-                    encode_batch_rans4_alf({&frame_sbs[sb0], cnt}, frame_id, static_cast<uint8_t>(b), sb0,
-                                           mout.solved_delta_q4, static_cast<int16_t>(eff_y_clean), pkt_flags, 8u,
-                                           batch_pkts[size_t(b)]);
-                }
-            });
-            rans_ns_accum += (ios_host_time_ns() - r1);
-
-            for (uint8_t b = 1u; b < 8u; ++b) {
-                if (b == 4u) {
-                    send_ulhi_beacon(static_cast<uint16_t>(hold_us),
-                                     static_cast<uint8_t>(0x80u | (uint32_t(dst_slot) & 0x07u)),
-                                     static_cast<uint8_t>(frame_id & 0xFFu),
-                                     t_send_echo_ns);
-                }
-                transmit_encoded_batch(b, batch_pkts[b]);
-                // Pace inter-batch WMM injection (~220 us quantum -> 1.32 ms across Batches 1..7)
-                // so a 65-packet Anchor never overflows Broadcom AppleBCMWLANCore's 64-slot hardware ring!
-                if (b < 7u && (batch_pkts[b].size() + reps.size()) >= 4u) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(220));
-                }
-            }
 
             // Record newly encoded slot as `Pending` in `ReferenceSlotBank` (`pinned_clean_slot()` stays untouched!)
             uint8_t clean_slots_now = 0u;

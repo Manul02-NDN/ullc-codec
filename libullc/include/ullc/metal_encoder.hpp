@@ -81,6 +81,8 @@ struct UllcMetalFrameInput {
 
     // Fired immediately on `cb1a` completion (`Batch 0` ready in coherent Unified Memory) while `cb1b` runs on GPU!
     std::function<void(std::span<const QuantizedSuperblock> batch0_sbs, uint16_t solved_delta_q4)> on_batch0_ready{};
+    // Optional: fired immediately on `cb1b` (`Batches 1..7` quant) completion while `cb1c` (`k7` Recon+Deblock) runs on GPU!
+    std::function<void(std::span<const QuantizedSuperblock> full_frame_sbs, uint16_t solved_delta_q4)> on_rest_ready{};
 };
 
 struct UllcMetalFrameOutput {
