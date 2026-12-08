@@ -233,8 +233,15 @@ struct UllcLiveStats {
 
 struct alignas(64) UllcShmRingLayout {
     static constexpr uint32_t kMagic        = 0x5246564Cu; // "LVFR"
-    static constexpr uint32_t kVersion      = 2u;
-    static constexpr size_t   kSlotCount    = 3u;          // Lock-free triple buffer (0 `IDXGIKeyedMutex` stalls!)
+    static constexpr uint32_t kVersion      = 3u;          // v3: 8-slot ring (Gate M6.1 multicam sync delay)
+    // 8 published slots <-> 8 `MISC_SHARED` BGRA8 KMT textures (lock-free, 0 `IDXGIKeyedMutex` stalls!).
+    // Consumers may read up to `kMaxSyncDelayFrames` behind `published_seq` while the Primary writes
+    // `published_seq + 1`, leaving >= kWriterGuardSlots untouched slots between reader and writer.
+    static constexpr size_t   kSlotCount          = 8u;
+    static constexpr uint32_t kMaxSyncDelayFrames = 4u;
+    static constexpr size_t   kWriterGuardSlots   = 2u;
+    static_assert(kMaxSyncDelayFrames + 1u + kWriterGuardSlots <= kSlotCount,
+                  "sync delay window must never alias the slot the Primary is rendering into");
     static constexpr size_t   kMaxConsumers = 4u;          // Concurrent local PC consumers (`obs64.exe`, `LanVidMonitor.exe`, ...)
 
     uint32_t              magic               = 0u;
@@ -584,6 +591,27 @@ public:
         out_slot = hdr_->slots[idx];
         const uint64_t seq_after = hdr_->published_seq.load(std::memory_order_acquire);
         return (out_slot.frame_seq == seq) && (seq_after - seq < UllcShmRingLayout::kSlotCount);
+    }
+
+    // Gate M6.1 multicam alignment: returns the slot published `delay_frames` frames before the newest one
+    // (pure index arithmetic on the 8-slot ring: 0 copies, 0 allocations). Fails (caller keeps its current
+    // texture) if that frame is not newer than `min_seq_exclusive`, was already recycled by the writer, or
+    // belongs to an older KMT ring generation (resolution / Primary change).
+    bool acquire_delayed_gpu_frame(uint64_t min_seq_exclusive, uint32_t delay_frames,
+                                   UllcSharedGpuSlot& out_slot) const noexcept {
+        if (delay_frames == 0u) return acquire_latest_gpu_frame(min_seq_exclusive, out_slot);
+        if (!hdr_ || hdr_->magic != UllcShmRingLayout::kMagic) return false;
+        if (delay_frames > UllcShmRingLayout::kMaxSyncDelayFrames) delay_frames = UllcShmRingLayout::kMaxSyncDelayFrames;
+        const uint64_t seq = hdr_->published_seq.load(std::memory_order_acquire);
+        if (seq <= uint64_t(delay_frames)) return false;
+        const uint64_t target = seq - uint64_t(delay_frames);
+        if (target <= min_seq_exclusive) return false;
+        out_slot = hdr_->slots[static_cast<size_t>(target % UllcShmRingLayout::kSlotCount)];
+        const uint64_t seq_after = hdr_->published_seq.load(std::memory_order_acquire);
+        const uint32_t gen = hdr_->ring_generation.load(std::memory_order_acquire);
+        return out_slot.frame_seq == target &&
+               (seq_after - target) + UllcShmRingLayout::kWriterGuardSlots < UllcShmRingLayout::kSlotCount &&
+               ((out_slot.flags >> 16u) & 0xFFFFu) == (gen & 0xFFFFu);
     }
 
     uint64_t current_published_seq() const noexcept {

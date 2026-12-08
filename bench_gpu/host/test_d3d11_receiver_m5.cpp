@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <utility>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -517,12 +519,426 @@ int run_obs_live_consumer_mode(uint16_t port, uint16_t sid, int run_seconds) {
     return 0;
 }
 
+// ==============================================================================
+// Gate M6.1 T32: Chaotic Primary/Secondary Process Churn
+// ==============================================================================
+// Shared "scoreboard" between the T32 parent harness and its `--child-churn` processes.
+struct T32Board {
+    static constexpr int kMaxChildren = 8;
+    std::atomic<uint32_t> role[kMaxChildren];          // 0 = none, 1 = Primary, 2 = Secondary
+    std::atomic<uint64_t> frames[kMaxChildren];        // acquired shared KMT frames
+    std::atomic<uint32_t> stop[kMaxChildren];          // parent -> child graceful stop
+    std::atomic<uint32_t> restarts[kMaxChildren];      // in-process engine start/stop cycles
+    std::atomic<uint32_t> kmt_opens[kMaxChildren];     // successful `OpenSharedResource`
+    std::atomic<int32_t>  handle_growth[kMaxChildren]; // child-side `GetProcessHandleCount` growth
+    std::atomic<uint32_t> start_us_max[kMaxChildren];  // slowest `UllcD3d11ReceiverEngine::start()` (device + HLSL)
+    std::atomic<uint32_t> starting[kMaxChildren];      // 1 while inside start() (no election possible yet)
+    std::atomic<uint64_t> rx_pkts[kMaxChildren];       // Primary-side UDP packets (diagnostics)
+    std::atomic<uint64_t> recon[kMaxChildren];         // Primary-side frames_reconstructed (diagnostics)
+    std::atomic<uint64_t> seen_seq[kMaxChildren];      // last acquired shared frame_seq (diagnostics)
+};
+
+constexpr uint16_t kT32Port = 51463u;
+constexpr uint16_t kT32Sid  = 3201u;
+constexpr int      kT32ExitCanary     = 77;
+constexpr int      kT32ExitHandleLeak = 66;
+constexpr int      kT32ExitStartFail  = 2;
+constexpr UINT     kT32KillCode       = 9u;
+
+// Stack canary probe: occupies the stack region that `UllcD3d11ReceiverEngine::start()` just used (same caller,
+// same depth) and sleeps, so any thread still writing through a dangling reference into that dead frame
+// (the exact Gate M6.1 0xc0000409 root cause) is caught deterministically instead of corrupting a later frame.
+__declspec(noinline) int t32_stack_canary_probe(uint32_t salt) {
+    volatile uint8_t buf[32 * 1024];
+    for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = static_cast<uint8_t>((i * 131u) ^ salt ^ 0xA5u);
+    ::Sleep(1);
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        if (buf[i] != static_cast<uint8_t>((i * 131u) ^ salt ^ 0xA5u)) return 1;
+    }
+    return 0;
+}
+
+int run_child_churn_mode(const char* board_name, int idx, uint32_t seed) {
+    if (idx < 0 || idx >= T32Board::kMaxChildren) return 3;
+    HANDLE hmap = ::OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, board_name);
+    if (!hmap) return 4;
+    auto* board = static_cast<T32Board*>(::MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(T32Board)));
+    if (!board) return 5;
+    board->starting[idx].store(1u, std::memory_order_release); // until the first start() returns
+
+    // KMT handles only open on the receiver's own physical GPU (studio PC: RX 570, not the iGPU driving the TV).
+    ComPtr<ID3D11Device> dev;
+    {
+        UllcD3d11ReceiverEngine probe{};
+        if (!probe.init_gpu_only(1920, 1080, 0ull)) return 6;
+        const uint64_t luid = probe.adapter_luid();
+        ComPtr<IDXGIFactory1> fac;
+        if (FAILED(::CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(fac.GetAddressOf())))) return 6;
+        ComPtr<IDXGIAdapter1> adp;
+        for (UINT a = 0; fac->EnumAdapters1(a, &adp) != DXGI_ERROR_NOT_FOUND; ++a) {
+            DXGI_ADAPTER_DESC1 d{};
+            (void)adp->GetDesc1(&d);
+            const uint64_t l = (uint64_t(uint32_t(d.AdapterLuid.HighPart)) << 32u) | uint64_t(d.AdapterLuid.LowPart);
+            if (l == luid) break;
+            adp.Reset();
+        }
+        const D3D_FEATURE_LEVEL fl11 = D3D_FEATURE_LEVEL_11_0;
+        if (!adp || FAILED(::D3D11CreateDevice(adp.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl11, 1u, D3D11_SDK_VERSION,
+                                               &dev, nullptr, nullptr))) {
+            return 6;
+        }
+    }
+
+    uint32_t rng = seed ? seed : 0x9E3779B9u;
+    auto rnd = [&](uint32_t mod) -> uint32_t {
+        rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u;
+        return mod ? (rng % mod) : 0u;
+    };
+
+    DWORD base_handles = 0;
+    int32_t max_growth = 0;
+    uint32_t r = 0;
+    while (board->stop[idx].load(std::memory_order_acquire) == 0u) {
+        UllcD3d11ReceiverEngine eng{};
+        UllcD3d11ReceiverConfig cfg{};
+        cfg.listen_port    = kT32Port;
+        cfg.stream_id      = kT32Sid;
+        cfg.width          = 1920u;
+        cfg.visible_height = 1080u;
+        cfg.shm_tag_suffix = "m61_t32";
+        board->starting[idx].store(1u, std::memory_order_release);
+        const uint64_t ts0 = mono_ns();
+        if (!eng.start(cfg)) return kT32ExitStartFail;
+        const uint32_t st_us = static_cast<uint32_t>((mono_ns() - ts0) / 1000ull);
+        board->starting[idx].store(0u, std::memory_order_release);
+        if (st_us > board->start_us_max[idx].load()) board->start_us_max[idx].store(st_us);
+        if (t32_stack_canary_probe(rnd(256u)) != 0) return kT32ExitCanary;
+
+        std::array<std::pair<uint64_t, ComPtr<ID3D11Texture2D>>, 8> opened{};
+        size_t opened_n = 0;
+        uint64_t seen = 0ull;
+        const uint64_t seg_end = mono_ns() + (600ull + rnd(1400u)) * 1'000'000ULL;
+        while (board->stop[idx].load(std::memory_order_acquire) == 0u && mono_ns() < seg_end) {
+            const auto est = eng.stats();
+            board->role[idx].store(est.is_primary ? 1u : 2u, std::memory_order_release);
+            board->rx_pkts[idx].store(est.rx_packets, std::memory_order_relaxed);
+            board->recon[idx].store(est.frames_reconstructed, std::memory_order_relaxed);
+            UllcSharedGpuSlot slot{};
+            if (eng.acquire_latest_shared_frame(seen, slot)) {
+                seen = slot.frame_seq;
+                board->seen_seq[idx].store(seen, std::memory_order_relaxed);
+                board->frames[idx].fetch_add(1u, std::memory_order_acq_rel);
+                bool have = false;
+                for (size_t k = 0; k < opened_n; ++k) have = have || (opened[k].first == slot.dxgi_shared_handle);
+                if (!have && slot.dxgi_shared_handle != 0ull) {
+                    ComPtr<ID3D11Texture2D> tex;
+                    if (SUCCEEDED(dev->OpenSharedResource(
+                            reinterpret_cast<HANDLE>(static_cast<uintptr_t>(slot.dxgi_shared_handle)),
+                            __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(tex.GetAddressOf()))) && tex) {
+                        board->kmt_opens[idx].fetch_add(1u, std::memory_order_relaxed);
+                        if (opened_n == opened.size()) opened_n = 0; // recycle (old ring generations)
+                        opened[opened_n++] = {slot.dxgi_shared_handle, std::move(tex)};
+                    }
+                }
+            }
+            if (t32_stack_canary_probe(rnd(256u)) != 0) return kT32ExitCanary;
+        }
+        board->role[idx].store(0u, std::memory_order_release);
+        (void)eng.stop_and_check_last_consumer();
+        if (t32_stack_canary_probe(rnd(256u)) != 0) return kT32ExitCanary;
+        ++r;
+        board->restarts[idx].store(r, std::memory_order_relaxed);
+        DWORD hc = 0;
+        (void)::GetProcessHandleCount(::GetCurrentProcess(), &hc);
+        if (r == 2u) base_handles = hc;
+        if (r > 2u) {
+            max_growth = std::max(max_growth, int32_t(hc) - int32_t(base_handles));
+            board->handle_growth[idx].store(max_growth, std::memory_order_relaxed);
+        }
+    }
+    ::UnmapViewOfFile(board);
+    ::CloseHandle(hmap);
+    return (max_growth > 32) ? kT32ExitHandleLeak : 0;
+}
+
+struct T32Child {
+    PROCESS_INFORMATION pi{};
+    bool alive = false;
+};
+
+bool t32_spawn(const char* exe_path, const char* board_name, int idx, uint32_t seed, T32Child& out) {
+    char cmd[1024]{};
+    std::snprintf(cmd, sizeof(cmd), "\"%s\" --child-churn %s %d %u", exe_path, board_name, idx, unsigned(seed));
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    out = T32Child{};
+    if (!::CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &out.pi)) return false;
+    out.alive = true;
+    return true;
+}
+
+// Returns the exit code observed BEFORE the kill (STILL_ACTIVE if it was alive), then kills & reaps it.
+DWORD t32_kill(T32Child& c, double* exit_ms = nullptr) {
+    DWORD pre = 0;
+    (void)::GetExitCodeProcess(c.pi.hProcess, &pre);
+    const uint64_t t0 = mono_ns();
+    if (pre == STILL_ACTIVE) (void)::TerminateProcess(c.pi.hProcess, kT32KillCode);
+    (void)::WaitForSingleObject(c.pi.hProcess, 5000);
+    if (exit_ms) *exit_ms = double(mono_ns() - t0) * 1e-6;
+    ::CloseHandle(c.pi.hThread);
+    ::CloseHandle(c.pi.hProcess);
+    c.alive = false;
+    return pre;
+}
+
+int run_t32_chaotic_churn(const char* exe_path, uint32_t seed, int cycles) {
+    constexpr int W = 1920, H = 1088;
+    constexpr int TOTAL_SB = (W / 32) * (H / 16);
+    char board_name[96]{};
+    std::snprintf(board_name, sizeof(board_name), "Local\\LanVidT32Board_%lu", ::GetCurrentProcessId());
+    HANDLE hmap = ::CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(T32Board), board_name);
+    if (!hmap) { std::fprintf(stderr, "[FAIL] T32 board mapping failed\n"); return 1; }
+    auto* board = static_cast<T32Board*>(::MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(T32Board)));
+    std::memset(static_cast<void*>(board), 0, sizeof(T32Board));
+
+    uint32_t rng = seed;
+    auto rnd = [&](uint32_t mod) -> uint32_t {
+        rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u;
+        return mod ? (rng % mod) : 0u;
+    };
+    auto reset_slot = [&](int i) {
+        board->role[i].store(0u); board->frames[i].store(0u); board->stop[i].store(0u);
+        board->start_us_max[i].store(0u); board->starting[i].store(0u);
+        board->restarts[i].store(0u); board->kmt_opens[i].store(0u); board->handle_growth[i].store(0);
+    };
+
+    // 60 fps active input for the whole test (sender never reconfigured: Secondary inherits the SHM port).
+    std::vector<QuantizedSuperblock> frame_sbs(TOTAL_SB);
+    for (int i = 0; i < TOTAL_SB; ++i) {
+        frame_sbs[size_t(i)].is_intra = 1u;
+        frame_sbs[size_t(i)].q[0] = static_cast<int16_t>((i % 29) - 14);
+    }
+    std::atomic<bool> stop_tx{false};
+    std::thread tx_thr([&]() {
+        HighResSubMsSleeper sl{};
+        ConnectedDscpTransport tx{};
+        (void)tx.open_connected("127.0.0.1", kT32Port);
+        EwRlcEncoder fec{};
+        std::vector<AlfPacket> pkts;
+        std::vector<EwRlcRepairPacket> reps;
+        uint32_t fid = 1u;
+        uint64_t next = mono_ns();
+        while (!stop_tx.load(std::memory_order_acquire)) {
+            fec.reset_frame(fid);
+            for (uint8_t b = 0u; b < 8u; ++b) {
+                const uint16_t sb0 = static_cast<uint16_t>(b * 540u);
+                const uint16_t cnt = (b == 7u) ? 300u : 540u;
+                pkts.clear();
+                reps.clear();
+                encode_batch_rans4_alf({&frame_sbs[sb0], cnt}, fid, b, sb0, 128u, 160, 0u, 8u, pkts);
+                for (auto& p : pkts) stamp_alf_epoch_and_res(p, 1u, false);
+                fec.encode_batch(pkts, fid, kT32Sid, b, b == 7u, reps);
+                for (const auto& p : pkts) (void)tx.send_one(p.bytes.data(), p.size, 32u);
+                for (const auto& r : reps) (void)tx.send_one(r.bytes.data(), r.size, 32u);
+            }
+            ++fid;
+            next += 16'666'667ULL;
+            const uint64_t now = mono_ns();
+            if (next > now) sl.sleep_ns(next - now); else next = now;
+        }
+    });
+
+    // Parent handle baseline is taken after cycle 1 (first CreateProcess / Winsock / loader caches warm up once).
+    DWORD parent_h0 = 0;
+    int crashes = 0, fastfail_409 = 0, canary_hits = 0, handle_leaks = 0, kills_pri = 0, kills_sec = 0;
+    int32_t child_growth_max = 0;
+    uint32_t kmt_opens_total = 0, restarts_total = 0;
+    std::vector<double> takeover_ms, reelect_ms, hot_ms, cold_ms;
+    std::string fail_msg;
+
+    auto account_exit = [&](DWORD code, const char* what, int cyc) {
+        if (code == STILL_ACTIVE || code == kT32KillCode || code == 0u) return;
+        ++crashes;
+        if (code == 0xC0000409u) ++fastfail_409;
+        if (code == DWORD(kT32ExitCanary)) ++canary_hits;
+        if (code == DWORD(kT32ExitHandleLeak)) ++handle_leaks;
+        if (fail_msg.empty()) {
+            char m[160];
+            std::snprintf(m, sizeof(m), "cycle %d %s exit=0x%08lX", cyc, what, static_cast<unsigned long>(code));
+            fail_msg = m;
+        }
+    };
+
+    for (int cyc = 0; cyc < cycles && fail_msg.empty(); ++cyc) {
+        T32Child ch[4];
+        // (1) Concurrent start race: 3 processes, random 0..200 ms apart.
+        for (int i = 0; i < 3; ++i) {
+            reset_slot(i);
+            if (!t32_spawn(exe_path, board_name, i, rnd(0xFFFFFFFFu) | 1u, ch[i])) { fail_msg = "spawn failed"; break; }
+            ::Sleep(rnd(201u));
+        }
+        if (!fail_msg.empty()) break;
+        // (2) Wait until a Primary exists and every child sees live frames.
+        const uint64_t dl = mono_ns() + 6'000'000'000ULL; // 3 x ~1.3 s D3D11 init + stagger + early restart
+        bool flowing = false;
+        while (mono_ns() < dl && !flowing) {
+            bool has_pri = false, all = true;
+            for (int i = 0; i < 3; ++i) {
+                has_pri = has_pri || board->role[i].load() == 1u;
+                all = all && board->frames[i].load() >= 3u;
+            }
+            flowing = has_pri && all;
+            ::Sleep(2);
+        }
+        if (!flowing) { fail_msg = "cycle " + std::to_string(cyc) + ": frames not flowing to all 3 consumers"; }
+        ::Sleep(rnd(201u));
+        // (3) Abrupt kill of the current Primary (+ concurrent replacement start), then of a Secondary.
+        int pri = -1;
+        for (int i = 0; i < 3; ++i) if (board->role[i].load() == 1u) pri = i;
+        if (pri < 0) pri = int(rnd(3u));
+        reset_slot(3);
+        if (!t32_spawn(exe_path, board_name, 3, rnd(0xFFFFFFFFu) | 1u, ch[3])) { fail_msg = "spawn failed"; }
+        ::Sleep(rnd(201u));
+        const uint64_t t_kill = mono_ns();
+        int starting_at_kill = 0, running_at_kill = 0;
+        bool was_running[4] = {false, false, false, false};
+        uint32_t rs_at_kill[4] = {0u, 0u, 0u, 0u};
+        for (int i = 0; i < 4; ++i) {
+            if (i == pri || !ch[i].alive) continue;
+            starting_at_kill += int(board->starting[i].load());
+            was_running[i] = board->role[i].load() == 2u && board->starting[i].load() == 0u;
+            rs_at_kill[i]  = board->restarts[i].load();
+            running_at_kill += int(was_running[i]);
+        }
+        double pri_exit_ms = 0.0;
+        account_exit(t32_kill(ch[pri], &pri_exit_ms), "pre-kill Primary", cyc);
+        board->role[pri].store(0u);
+        ++kills_pri;
+        {
+            // During the random 0..200 ms gap, time how fast a surviving process becomes a socket-bound Primary.
+            const uint64_t gap_end = t_kill + uint64_t(rnd(201u)) * 1'000'000ULL;
+            double el_ms = -1.0;
+            while (mono_ns() < gap_end || el_ms < 0.0) {
+                for (int i = 0; i < 4 && el_ms < 0.0; ++i) {
+                    if (i != pri && board->role[i].load() == 1u) el_ms = double(mono_ns() - t_kill) * 1e-6;
+                }
+                if (el_ms < 0.0 && mono_ns() - t_kill > 3'000'000'000ULL) break;
+                ::Sleep(0);
+            }
+            reelect_ms.push_back(el_ms);
+            // HOT = some candidate was a running Secondary at the kill AND stayed running (no own restart) until
+            // the new Primary bound its socket; otherwise every candidate was (re)initialising D3D11 -> COLD.
+            bool hot = false;
+            for (int i = 0; i < 4; ++i) {
+                hot = hot || (was_running[i] && board->restarts[i].load() == rs_at_kill[i] && board->role[i].load() != 0u);
+            }
+            running_at_kill = hot ? running_at_kill : 0;
+            if (hot) hot_ms.push_back(el_ms); else cold_ms.push_back(el_ms);
+            if (el_ms < 0.0 && fail_msg.empty()) fail_msg = "cycle " + std::to_string(cyc) + ": no Primary re-elected";
+        }
+        int sec = -1;
+        for (int i = 0; i < 3; ++i) if (i != pri && ch[i].alive) { sec = i; if (rnd(2u)) break; }
+        account_exit(t32_kill(ch[sec]), "pre-kill Secondary", cyc);
+        board->role[sec].store(0u);
+        ++kills_sec;
+        // (4) Survivors must re-elect a Primary and keep receiving frames.
+        int surv = -1;
+        for (int i = 0; i < 3; ++i) if (ch[i].alive) surv = i;
+        const uint64_t f0 = board->frames[surv].load() + board->frames[3].load();
+        double tk = -1.0;
+        const uint64_t dl2 = mono_ns() + 3'000'000'000ULL;
+        const uint64_t t_diag0 = mono_ns();
+        uint64_t next_dump = mono_ns();
+        while (mono_ns() < dl2) {
+            if (std::getenv("T32_TRACE") && mono_ns() >= next_dump) {
+                next_dump += 100'000'000ULL;
+                std::printf("    [t=%6.1f] surv#%d role=%u st=%u fr=%llu seen=%llu rec=%llu | #3 role=%u st=%u fr=%llu seen=%llu rec=%llu\n",
+                            double(mono_ns() - t_diag0) * 1e-6, surv, board->role[surv].load(), board->starting[surv].load(),
+                            (unsigned long long)board->frames[surv].load(), (unsigned long long)board->seen_seq[surv].load(),
+                            (unsigned long long)board->recon[surv].load(), board->role[3].load(), board->starting[3].load(),
+                            (unsigned long long)board->frames[3].load(), (unsigned long long)board->seen_seq[3].load(),
+                            (unsigned long long)board->recon[3].load());
+            }
+            const bool pri_ok = board->role[surv].load() == 1u || board->role[3].load() == 1u;
+            if (pri_ok && board->frames[surv].load() + board->frames[3].load() >= f0 + 6u) {
+                tk = double(mono_ns() - t_kill) * 1e-6;
+                break;
+            }
+            ::Sleep(1);
+        }
+        if (tk < 0.0 && fail_msg.empty()) fail_msg = "cycle " + std::to_string(cyc) + ": no re-election / frames after kills";
+        takeover_ms.push_back(tk);
+        // (5) Graceful stop of survivors: must exit 0 (canary intact, no handle growth).
+        for (int i : {surv, 3}) board->stop[i].store(1u, std::memory_order_release);
+        for (int i : {surv, 3}) {
+            if (!ch[i].alive) continue;
+            const DWORD w = ::WaitForSingleObject(ch[i].pi.hProcess, 8000);
+            DWORD code = 0;
+            (void)::GetExitCodeProcess(ch[i].pi.hProcess, &code);
+            if (w != WAIT_OBJECT_0) { (void)::TerminateProcess(ch[i].pi.hProcess, 1); code = 0xDEAD0001u; }
+            account_exit(code, "survivor", cyc);
+            ::CloseHandle(ch[i].pi.hThread);
+            ::CloseHandle(ch[i].pi.hProcess);
+            ch[i].alive = false;
+        }
+        for (int i = 0; i < 4; ++i) {
+            child_growth_max = std::max(child_growth_max, board->handle_growth[i].load());
+            kmt_opens_total += board->kmt_opens[i].load();
+            restarts_total += board->restarts[i].load();
+        }
+        if (cyc == 0) (void)::GetProcessHandleCount(::GetCurrentProcess(), &parent_h0);
+        std::printf("  T32 cycle %2d: kill Primary #%d (exit %.1f ms) -> %s re-elect+bind %.2f ms; kill Secondary #%d; "
+                    "+6 frames %.1f ms; running/starting candidates %d/%d; crashes=%d\n",
+                    cyc + 1, pri, pri_exit_ms, running_at_kill > 0 ? "HOT" : "COLD", reelect_ms.back(), sec, tk,
+                    running_at_kill, starting_at_kill, crashes);
+    }
+
+    stop_tx.store(true, std::memory_order_release);
+    tx_thr.join();
+    DWORD parent_h1 = 0;
+    (void)::GetProcessHandleCount(::GetCurrentProcess(), &parent_h1);
+    ::UnmapViewOfFile(board);
+    ::CloseHandle(hmap);
+    const int parent_growth = int(parent_h1) - int(parent_h0);
+
+    const double hot_max = hot_ms.empty() ? 0.0 : pct(hot_ms, 100.0);
+    if (hot_ms.size() < 5u && fail_msg.empty()) fail_msg = "too few HOT takeover samples (" + std::to_string(hot_ms.size()) + ")";
+    if (hot_max > 100.0 && fail_msg.empty()) fail_msg = "HOT Primary re-elect+bind max " + std::to_string(hot_max) + " ms > 100 ms";
+    if (!fail_msg.empty() || crashes != 0 || parent_growth > 8 || child_growth_max > 32) {
+        std::fprintf(stderr,
+                     "[FAIL] T32 Chaotic Churn: %s | crashes=%d 0xc0000409=%d canary=%d child_leaks=%d "
+                     "parent_handle_delta=%d child_handle_growth_max=%d (seed=0x%08X)\n",
+                     fail_msg.empty() ? "-" : fail_msg.c_str(), crashes, fastfail_409, canary_hits, handle_leaks,
+                     parent_growth, child_growth_max, unsigned(seed));
+        return 1;
+    }
+    std::printf("[PASS] T32 (Chaotic Primary/Secondary Process Churn): %d cycles @60fps, %d Primary + %d Secondary "
+                "TerminateProcess, %u in-process restarts, %u KMT reopens, HOT re-elect+bind (n=%zu) P50=%.2f Max=%.2f ms, "
+                "COLD (all candidates in start(), n=%zu) Max=%.0f ms, "
+                "crashes=0, 0xc0000409=0, stack-canary hits=0, handle delta parent=%d child_max=%d (seed=0x%08X)\n",
+                cycles, kills_pri, kills_sec, restarts_total, kmt_opens_total, hot_ms.size(), pct(hot_ms, 50.0),
+                hot_max, cold_ms.size(), pct(cold_ms, 100.0), parent_growth, child_growth_max, unsigned(seed));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     configure_realtime_pacer_thread();
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--child-churn") == 0 && i + 3 < argc) {
+            return run_child_churn_mode(argv[i + 1], std::atoi(argv[i + 2]),
+                                        static_cast<uint32_t>(std::strtoul(argv[i + 3], nullptr, 10)));
+        }
+        if (std::strcmp(argv[i], "--t32-only") == 0) {
+            char self[MAX_PATH]{};
+            ::GetModuleFileNameA(nullptr, self, MAX_PATH);
+            const uint32_t sd = (i + 1 < argc) ? static_cast<uint32_t>(std::strtoul(argv[i + 1], nullptr, 0))
+                                               : static_cast<uint32_t>(::GetTickCount64() | 1ull);
+            return run_t32_chaotic_churn(self, sd, 20);
+        }
         if (std::strcmp(argv[i], "--child-primary") == 0 && i + 2 < argc) {
             const auto port = static_cast<uint16_t>(std::atoi(argv[i + 1]));
             const auto sid  = static_cast<uint16_t>(std::atoi(argv[i + 2]));
@@ -1171,6 +1587,9 @@ int main(int argc, char** argv) {
         std::printf("[PASS] T29 (Multi-Consumer Refcount & Tally Promotion): 2->1 consumer kept camera live, 1->0 triggered LVSP_STOP, urgent C(t)=%.3f ms (< 1.0 ms)!\n",
                     c_lat_ms);
     }
+
+    // 7) Gate M6.1 T32: Chaotic Primary/Secondary Process Churn (20 cycles, random 0..200 ms, 60 fps input)
+    if (run_t32_chaotic_churn(exe_path, static_cast<uint32_t>(::GetTickCount64() | 1ull), 20) != 0) return 1;
 
     return 0;
 }

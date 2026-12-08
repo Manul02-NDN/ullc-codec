@@ -148,9 +148,10 @@ struct UllcD3d11ReceiverEngine::Impl {
     bool                                               direct_shared_uav_ = false;
     ComPtr<ID3D11Texture2D>                            internal_uav_tex_;
     ComPtr<ID3D11UnorderedAccessView>                  internal_uav_view_;
-    std::array<ComPtr<ID3D11Texture2D>, 3>             shared_tex_{};
-    std::array<ComPtr<ID3D11UnorderedAccessView>, 3>   shared_uav_{};
-    std::array<uint64_t, 3>                            shared_kmt_handles_{0ull, 0ull, 0ull};
+    static constexpr size_t kRing = UllcShmRingLayout::kSlotCount; // 8 KMT textures (multicam sync-delay window)
+    std::array<ComPtr<ID3D11Texture2D>, kRing>             shared_tex_{};
+    std::array<ComPtr<ID3D11UnorderedAccessView>, kRing>   shared_uav_{};
+    std::array<uint64_t, kRing>                        shared_kmt_handles_{};
     uint32_t                                           ring_cursor_ = 0u;
 
     ComPtr<ID3D11Query> query_event_;
@@ -171,6 +172,10 @@ struct UllcD3d11ReceiverEngine::Impl {
     Win32UdpIocpRxPool*      active_rx_pool_   = nullptr;
     std::mutex               pool_wake_mu_;
     std::atomic<bool>        running_{false};
+    // Owned by Impl (NOT a stack local of start()): rx_thread_ keeps publishing election state every
+    // Secondary poll (1 ms) long after start() returns, so a by-reference stack capture would scribble
+    // 0x01 into whatever caller frame later reuses that stack slot (Gate M6.1 0xc0000409 post-mortem).
+    std::atomic<bool>        initial_election_done_{false};
     std::atomic<bool>        consumer_registered_{false};
     std::atomic<uint16_t>    bound_port_atomic_{0u};
     std::atomic<uint8_t>     local_obs_tally_{0u};
@@ -273,7 +278,7 @@ struct UllcD3d11ReceiverEngine::Impl {
         buf_scratch_cr_.Reset();uav_scratch_cr_.Reset();
         internal_uav_tex_.Reset();
         internal_uav_view_.Reset();
-        for (size_t i = 0; i < 3u; ++i) {
+        for (size_t i = 0; i < kRing; ++i) {
             shared_uav_[i].Reset();
             shared_tex_[i].Reset();
             shared_kmt_handles_[i] = 0ull;
@@ -303,7 +308,7 @@ struct UllcD3d11ReceiverEngine::Impl {
         cpu_q_upload_.assign(size_t(total_sb) * 384u, 0);
         cpu_meta_upload_.assign(total_sb, SbMetaGpu{});
 
-        // Create 3-slot `D3D11_RESOURCE_MISC_SHARED` (`DXGI_FORMAT_B8G8R8A8_UNORM`) texture ring (32-bit KMT handles!)
+        // Create 8-slot `D3D11_RESOURCE_MISC_SHARED` (`DXGI_FORMAT_B8G8R8A8_UNORM`) texture ring (32-bit KMT handles!)
         D3D11_TEXTURE2D_DESC td{};
         td.Width            = width_;
         td.Height           = visible_height_;
@@ -316,7 +321,7 @@ struct UllcD3d11ReceiverEngine::Impl {
         td.MiscFlags        = D3D11_RESOURCE_MISC_SHARED;
 
         direct_shared_uav_ = true;
-        for (size_t i = 0; i < 3u; ++i) {
+        for (size_t i = 0; i < kRing; ++i) {
             if (FAILED(dev_->CreateTexture2D(&td, nullptr, &shared_tex_[i])) ||
                 FAILED(dev_->CreateUnorderedAccessView(shared_tex_[i].Get(), nullptr, &shared_uav_[i]))) {
                 direct_shared_uav_ = false;
@@ -325,7 +330,7 @@ struct UllcD3d11ReceiverEngine::Impl {
         }
 
         if (!direct_shared_uav_) {
-            for (size_t i = 0; i < 3u; ++i) {
+            for (size_t i = 0; i < kRing; ++i) {
                 shared_uav_[i].Reset();
                 shared_tex_[i].Reset();
             }
@@ -339,12 +344,12 @@ struct UllcD3d11ReceiverEngine::Impl {
 
             td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
             td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-            for (size_t i = 0; i < 3u; ++i) {
+            for (size_t i = 0; i < kRing; ++i) {
                 if (FAILED(dev_->CreateTexture2D(&td, nullptr, &shared_tex_[i]))) return false;
             }
         }
 
-        for (size_t i = 0; i < 3u; ++i) {
+        for (size_t i = 0; i < kRing; ++i) {
             ComPtr<IDXGIResource> dxgi_res;
             HANDLE h_shared = nullptr;
             if (FAILED(shared_tex_[i].As(&dxgi_res)) || FAILED(dxgi_res->GetSharedHandle(&h_shared)) || !h_shared) {
@@ -583,8 +588,8 @@ bool UllcD3d11ReceiverEngine::reconstruct_frame_gpu(
 
     impl_->ctx_->UpdateSubresource(impl_->cb_params_.Get(), 0u, nullptr, &cb, 0u, 0u);
 
-    const uint32_t out_ring = impl_->ring_cursor_ % 3u;
-    impl_->ring_cursor_     = (impl_->ring_cursor_ + 1u) % 3u;
+    const uint32_t out_ring = impl_->ring_cursor_ % uint32_t(Impl::kRing);
+    impl_->ring_cursor_     = (impl_->ring_cursor_ + 1u) % uint32_t(Impl::kRing);
 
     ID3D11Buffer* cbs[1] = {impl_->cb_params_.Get()};
     ID3D11ShaderResourceView* srvs[2] = {impl_->srv_q_packed_.Get(), impl_->srv_sb_meta_.Get()};
@@ -742,9 +747,9 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         impl_->stats_.total_sbs        = impl_->sb_cols_ * impl_->sb_rows_;
     }
 
-    std::atomic<bool> initial_election_done{false};
+    impl_->initial_election_done_.store(false, std::memory_order_relaxed);
     impl_->running_.store(true, std::memory_order_release);
-    impl_->rx_thread_ = std::thread([this, &initial_election_done]() {
+    impl_->rx_thread_ = std::thread([this]() {
         configure_realtime_pacer_thread();
         HighResSubMsSleeper sleeper{};
 
@@ -1239,7 +1244,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     was_secondary = true;
                     const uint16_t shm_p = impl_->shm_ring_.bound_udp_port();
                     if (shm_p != 0u) impl_->bound_port_atomic_.store(shm_p, std::memory_order_release);
-                    initial_election_done.store(true, std::memory_order_release);
+                    impl_->initial_election_done_.store(true, std::memory_order_release);
                     sleeper.sleep_ns(1'000'000ULL); // 1.0 ms Secondary poll -> < 5 ms takeover on Primary crash!
                     continue;
                 }
@@ -1310,14 +1315,30 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         impl_->stats_.last_takeover_ms = to_ms;
                     }
                 }
-                initial_election_done.store(true, std::memory_order_release);
+                impl_->initial_election_done_.store(true, std::memory_order_release);
                 was_secondary = false;
             }
 
             if (!sock_open) {
-                initial_election_done.store(true, std::memory_order_release);
-                sleeper.sleep_ns(2'000'000ULL);
-                continue;
+                // Elected Primary (owner mutex held) but the UDP bind failed: after `TerminateProcess` of the old
+                // Primary its threads die first (mutex -> WAIT_ABANDONED immediately) while its socket handle is
+                // closed later during handle-table rundown. Keep retrying the inherited / configured port every
+                // 2 ms instead of staying a socket-less Primary until the next restart (Gate M6.1 T32 finding).
+                const uint16_t want = impl_->shm_ring_.bound_udp_port() != 0u ? impl_->shm_ring_.bound_udp_port()
+                                                                               : impl_->cfg_.listen_port;
+                if (want != 0u && rx_pool.open(want, 4 * 1024 * 1024, false)) {
+                    sock_open  = true;
+                    bound_port = want;
+                    impl_->shm_ring_.set_bound_udp_port(bound_port);
+                    impl_->bound_port_atomic_.store(bound_port, std::memory_order_release);
+                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                    impl_->stats_.is_primary     = true;
+                    impl_->stats_.bound_udp_port = bound_port;
+                } else {
+                    impl_->initial_election_done_.store(true, std::memory_order_release);
+                    sleeper.sleep_ns(2'000'000ULL);
+                    continue;
+                }
             }
 
             check_and_send_urgent_tally_c(now_ns);
@@ -1452,7 +1473,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
     // Wait up to 30 ms for initial Primary/Secondary election + UDP port binding so `is_primary()` and
     // `bound_udp_port()` are immediately valid when `start()` returns!
     const uint64_t wait_t0 = mono_qpc_ns();
-    while (!initial_election_done.load(std::memory_order_acquire) &&
+    while (!impl_->initial_election_done_.load(std::memory_order_acquire) &&
            (mono_qpc_ns() - wait_t0) < 30'000'000ULL) {
         ::Sleep(0);
     }
@@ -1568,6 +1589,11 @@ uint32_t UllcD3d11ReceiverEngine::active_consumer_count() noexcept {
 bool UllcD3d11ReceiverEngine::acquire_latest_shared_frame(uint64_t min_seq_exclusive,
                                                           UllcSharedGpuSlot& out_slot) const noexcept {
     return impl_->shm_ring_.acquire_latest_gpu_frame(min_seq_exclusive, out_slot);
+}
+
+bool UllcD3d11ReceiverEngine::acquire_shared_frame_delayed(uint64_t min_seq_exclusive, uint32_t delay_frames,
+                                                           UllcSharedGpuSlot& out_slot) const noexcept {
+    return impl_->shm_ring_.acquire_delayed_gpu_frame(min_seq_exclusive, delay_frames, out_slot);
 }
 
 bool UllcD3d11ReceiverEngine::wait_for_shared_frame(uint64_t min_seq_exclusive,

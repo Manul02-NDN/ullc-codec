@@ -565,6 +565,7 @@ struct UllcAndroidLiveTransmitter::Impl {
     // Encoder & TX threads
     std::thread enc_thread;
     std::thread tx_thread;
+    std::atomic<bool> tx_socket_init_done{false}; // Impl-owned: tx_thread may publish after start() times out
 
     struct EncodedFrameJob {
         uint32_t                                          frame_id      = 0u;
@@ -755,7 +756,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         impl_->slot_clean_acked[s].store(false, std::memory_order_relaxed);
     }
 
-    std::atomic<bool> tx_socket_init_done{false};
+    impl_->tx_socket_init_done.store(false, std::memory_order_relaxed);
     impl_->running.store(true, std::memory_order_release);
 
 #if defined(__ANDROID__)
@@ -797,12 +798,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #endif
 
     // 2) Dedicated Network TX + EW-RLC + QoS2 CS6 C(t) Rx Thread (`cpu4`)
-    impl_->tx_thread = std::thread([this, &tx_socket_init_done]() {
+    impl_->tx_thread = std::thread([this]() {
         pin_to_perf_cluster(true);
         ConnectedDscpTransport tx{};
         const bool opened = tx.open_connected(impl_->cfg.dst_ipv4.c_str(), impl_->cfg.dst_port);
         if (!opened) {
-            tx_socket_init_done.store(true, std::memory_order_release);
+            impl_->tx_socket_init_done.store(true, std::memory_order_release);
 #if defined(__ANDROID__)
             __android_log_print(ANDROID_LOG_ERROR, "UllcLiveTx", "ConnectedDscpTransport open failed for %s:%u",
                                 impl_->cfg.dst_ipv4.c_str(), unsigned(impl_->cfg.dst_port));
@@ -815,7 +816,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             std::lock_guard<std::mutex> slk(impl_->stats_mu);
             impl_->stats.canonical_ctrl_port = cport;
         }
-        tx_socket_init_done.store(true, std::memory_order_release);
+        impl_->tx_socket_init_done.store(true, std::memory_order_release);
 
         EwRlcEncoder fec_enc{};
         std::vector<AlfPacket> batch_pkts[8];
@@ -1142,7 +1143,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
     // Wait briefly so `canonical_ctrl_port()` is immediately ready for `LVSP_ULLC_START_ACK`!
     const uint64_t wait_dl = mono_ns() + 60'000'000ULL;
-    while (!tx_socket_init_done.load(std::memory_order_acquire) && mono_ns() < wait_dl) {
+    while (!impl_->tx_socket_init_done.load(std::memory_order_acquire) && mono_ns() < wait_dl) {
         std::this_thread::sleep_for(std::chrono::microseconds(250));
     }
 

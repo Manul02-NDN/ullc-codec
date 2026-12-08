@@ -2541,6 +2541,67 @@ void test_t31_awdl_60frame_blackout_clean_slot_pinning_and_darwin_wmm() {
 
 } // namespace
 
+// Gate M6.1 T33: multicam alignment read on the 8-slot KMT ring (index-only `published_seq - d`, d = 0..4).
+void test_t33_multicam_sync_delay_ring() {
+    static_assert(UllcShmRingLayout::kSlotCount == 8u, "Gate M6.1 ring must hold 8 KMT slots");
+    static_assert(sizeof(UllcShmRingLayout) <= 4096u, "ring header must stay inside one page");
+    constexpr uint16_t kSid = 3301u;
+    UllcSharedFrameRing writer{}, reader{};
+    ULLC_CHECK(writer.open(kSid, "t33"));
+    ULLC_CHECK(reader.open(kSid, "t33"));
+    const uint64_t seq0 = reader.current_published_seq();
+    const uint32_t gen  = writer.ring_generation();
+
+    auto publish = [&](uint32_t f, uint32_t g) {
+        UllcSharedGpuSlot slot{};
+        slot.dxgi_shared_handle = 0x00000000BEEF0000ULL + f;
+        slot.width = 1920u;
+        slot.height = 1080u;
+        slot.protocol_frame_id = f;
+        slot.flags = (g & 0xFFFFu) << 16u;
+        writer.publish_gpu_frame(slot, 1'000'000ULL * f);
+    };
+    // Not enough history yet: d=4 needs >= 5 published frames.
+    UllcSharedGpuSlot out{};
+    if (seq0 == 0u) {
+        publish(1u, gen);
+        ULLC_CHECK(!reader.acquire_delayed_gpu_frame(0u, 4u, out));
+    }
+    const uint64_t base = reader.current_published_seq();
+    for (uint32_t f = 2u; f <= 21u; ++f) publish(f, gen);
+    const uint64_t head = base + 20u;
+    ULLC_CHECK(reader.current_published_seq() == head);
+
+    for (uint32_t d = 0u; d <= 4u; ++d) {
+        ULLC_CHECK(reader.acquire_delayed_gpu_frame(base, d, out));
+        ULLC_CHECK(out.frame_seq == head - d);
+        ULLC_CHECK(out.protocol_frame_id == 21u - d);
+        ULLC_CHECK(out.dxgi_shared_handle == 0x00000000BEEF0000ULL + (21u - d));
+    }
+    // d is clamped to kMaxSyncDelayFrames (66.7 ms @ 60 fps).
+    ULLC_CHECK(reader.acquire_delayed_gpu_frame(base, 7u, out) && out.frame_seq == head - 4u);
+    // Already consumed -> no re-delivery (caller keeps its current texture, no stall/copy).
+    ULLC_CHECK(!reader.acquire_delayed_gpu_frame(head - 2u, 2u, out));
+    ULLC_CHECK(reader.acquire_delayed_gpu_frame(head - 3u, 2u, out) && out.frame_seq == head - 2u);
+    // Steady state at 60 fps with d=3: every new publish yields exactly the frame 3 behind it.
+    uint64_t last = 0u;
+    for (uint32_t f = 22u; f <= 40u; ++f) {
+        publish(f, gen);
+        ULLC_CHECK(reader.acquire_delayed_gpu_frame(last, 3u, out));
+        ULLC_CHECK(out.protocol_frame_id == f - 3u);
+        last = out.frame_seq;
+    }
+    // A KMT ring re-generation (resolution / Primary change) invalidates delayed slots of the old textures.
+    const uint32_t gen2 = writer.bump_ring_generation(1280u, 720u);
+    publish(41u, gen2);
+    ULLC_CHECK(!reader.acquire_delayed_gpu_frame(0u, 2u, out));          // frame 39 belongs to old textures
+    ULLC_CHECK(reader.acquire_delayed_gpu_frame(0u, 0u, out) && out.protocol_frame_id == 41u);
+    for (uint32_t f = 42u; f <= 44u; ++f) publish(f, gen2);
+    ULLC_CHECK(reader.acquire_delayed_gpu_frame(0u, 2u, out) && out.protocol_frame_id == 42u);
+    std::printf("[PASS] T33 (Multicam Sync-Delay Ring): 8-slot KMT ring, d=0..4 frames index-only reads, clamp, "
+                "no re-delivery, ring-generation guard\n");
+}
+
 int main() {
     test_edct8x8_roundtrip_and_parseval();
     test_dequant_v122_mmse_and_chroma_scaling();
@@ -2571,6 +2632,7 @@ int main() {
     test_t28_zero_reconfig_bound_port_handover();
     test_t29_multi_consumer_refcount_and_sub_ms_tally_promotion();
     test_t31_awdl_60frame_blackout_clean_slot_pinning_and_darwin_wmm();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5, GATE M5.2 & GATE M6 (T01..T31) TESTS PASSED\n");
+    test_t33_multicam_sync_delay_ring();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5, GATE M5.2, GATE M6 & GATE M6.1 (T01..T33) TESTS PASSED\n");
     return 0;
 }

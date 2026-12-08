@@ -214,6 +214,11 @@ public:
     // Zero-copy consumer query (works identically whether this instance is Primary OR Secondary!):
     // Returns true if a newer frame (`frame_seq > min_seq_exclusive`) is ready in the 3-slot DXGI shared ring.
     bool acquire_latest_shared_frame(uint64_t min_seq_exclusive, UllcSharedGpuSlot& out_slot) const noexcept;
+    // Gate M6.1: same as above but returns the frame published `delay_frames` (0..4 @ 60 fps = 0..66.7 ms) before
+    // the newest one, for aligning faster cameras (e.g. iOS ~42 ms) to slower ones (Android ~74 ms) in the mixer.
+    // Index-only read from the 8-slot KMT ring: no extra copies or allocations.
+    bool acquire_shared_frame_delayed(uint64_t min_seq_exclusive, uint32_t delay_frames,
+                                      UllcSharedGpuSlot& out_slot) const noexcept;
 
     // Event-driven presenter wakeup (`Local\LanVidUllcFrameEvent_<stream_id>`):
     // Returns immediately if `published_seq > min_seq_exclusive`, else sleeps in `WaitForSingleObject(..., timeout_ms)`
