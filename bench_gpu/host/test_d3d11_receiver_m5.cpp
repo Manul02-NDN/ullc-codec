@@ -873,6 +873,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[FAIL] T27 Secondary start() failed or wrongly claimed Primary!\n");
             return 1;
         }
+        ::Sleep(15);
 
         ConnectedDscpTransport tx27{};
         (void)tx27.open_connected("127.0.0.1", pool_port);
@@ -934,7 +935,7 @@ int main(int argc, char** argv) {
                     fec27.encode_batch(pkts, fid, kSidT27, b, (b == 7u), reps);
                     for (const auto& pkt : pkts) (void)tx27.send_one(pkt.bytes.data(), pkt.size, 32u);
                     for (const auto& rp : reps)  (void)tx27.send_one(rp.bytes.data(), rp.size, 32u);
-                    if ((b & 3u) == 3u && b < 7u) ::Sleep(1);
+                    if (b < 7u) ::Sleep(1);
                 }
 
                 UllcSharedGpuSlot sec_slot{};
