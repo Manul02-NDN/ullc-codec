@@ -776,7 +776,10 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         [enc0 setBuffer:impl_->buf_mv_scratch offset:0 atIndex:6];
         [enc0 setBuffer:impl_->buf_sb_meta    offset:0 atIndex:7];
         [enc0 setBuffer:impl_->buf_res_packed offset:0 atIndex:8];
-        [enc0 setBuffer:impl_->buf_params_cb0 offset:0 atIndex:9];
+        [enc0 setBuffer:impl_->buf_scratch_y  offset:0 atIndex:9];
+        [enc0 setBuffer:impl_->buf_scratch_cb offset:0 atIndex:10];
+        [enc0 setBuffer:impl_->buf_scratch_cr offset:0 atIndex:11];
+        [enc0 setBuffer:impl_->buf_params_cb0 offset:0 atIndex:12];
         [enc0 dispatchThreadgroups:MTLSizeMake(total_sb, 1u, 1u)
              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
@@ -869,7 +872,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         p_rec->batch_height_px = int32_t(batch_h_px);
         p_rec->eff_y_clean     = in.eff_y_clean;
         p_rec->ref_excludes_l2 = in.ref_excludes_l2 ? 1u : 0u;
-        p_rec->use_single_step = 0u;
+        p_rec->use_single_step = 2u; // Bit 1 (`2u`): reuse exact 8-bit OBMC `pred` cached in `scratch_y/cb/cr` by `k3_obmc_pred`!
         std::memcpy(p_rec->pos_of_rank, impl_->rom_pos_of_rank, sizeof(impl_->rom_pos_of_rank));
 
         out_frame_sbs.resize(total_sb);
@@ -1238,7 +1241,10 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
             [enc setBuffer:impl_->buf_mv_scratch offset:0 atIndex:6];
             [enc setBuffer:impl_->buf_sb_meta    offset:0 atIndex:7];
             [enc setBuffer:impl_->buf_res_packed offset:0 atIndex:8];
-            [enc setBuffer:impl_->buf_params_cb0 offset:0 atIndex:9];
+            [enc setBuffer:impl_->buf_scratch_y  offset:0 atIndex:9];
+            [enc setBuffer:impl_->buf_scratch_cb offset:0 atIndex:10];
+            [enc setBuffer:impl_->buf_scratch_cr offset:0 atIndex:11];
+            [enc setBuffer:impl_->buf_params_cb0 offset:0 atIndex:12];
             [enc dispatchThreadgroups:MTLSizeMake(total_sb, 1u, 1u)
                 threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
         });

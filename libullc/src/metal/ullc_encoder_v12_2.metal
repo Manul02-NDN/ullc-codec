@@ -857,7 +857,10 @@ kernel void k3_obmc_pred(
     device const int*                   mv_scratch [[buffer(6)]],
     device const int4*                  sb_meta    [[buffer(7)]],
     device int*                         out_res    [[buffer(8)]],
-    constant UllcMetalAnalysisParams&   u          [[buffer(9)]],
+    device uchar*                       scratch_y  [[buffer(9)]],
+    device uchar*                       scratch_cb [[buffer(10)]],
+    device uchar*                       scratch_cr [[buffer(11)]],
+    constant UllcMetalAnalysisParams&   u          [[buffer(12)]],
     uint                                sb_idx     [[threadgroup_position_in_grid]],
     uint                                tid        [[thread_index_in_threadgroup]])
 {
@@ -959,6 +962,7 @@ kernel void k3_obmc_pred(
         uint sub     = (bx >= 16) ? 1u : 0u;
 
         int r0 = 0, r1 = 0;
+        int pred_pair[2] = {128, 128};
         for (int p = 0; p < 2; ++p) {
             int x    = x0_sb + bx + p;
             int y    = y0_sb + by;
@@ -975,36 +979,43 @@ kernel void k3_obmc_pred(
                     pred = global_plane_px_msl(slot_y, ref_y_base, W, H, x, y);
                 } else {
                     int2 mc = s_mv5_q4[sub][0];
-                    int wl = (lx == 0)  ? 72 : ((lx == 1)  ? 46 : ((lx == 2)  ? 23 : ((lx == 3)  ? 8 : 0)));
-                    int wr = (lx == 15) ? 72 : ((lx == 14) ? 46 : ((lx == 13) ? 23 : ((lx == 12) ? 8 : 0)));
-                    int wt = (ly == 0)  ? 72 : ((ly == 1)  ? 46 : ((ly == 2)  ? 23 : ((ly == 3)  ? 8 : 0)));
-                    int wb = (ly == 15) ? 72 : ((ly == 14) ? 46 : ((ly == 13) ? 23 : ((ly == 12) ? 8 : 0)));
+                    int  wh = (lx < 4)  ? ((lx == 0) ? 72 : ((lx == 1) ? 46 : ((lx == 2) ? 23 : 8)))
+                            : ((lx > 11) ? ((lx == 15) ? 72 : ((lx == 14) ? 46 : ((lx == 13) ? 23 : 8))) : 0);
+                    int  wv = (ly < 4)  ? ((ly == 0) ? 72 : ((ly == 1) ? 46 : ((ly == 2) ? 23 : 8)))
+                            : ((ly > 11) ? ((ly == 15) ? 72 : ((ly == 14) ? 46 : ((ly == 13) ? 23 : 8))) : 0);
+                    int2 mh = (lx < 4) ? s_mv5_q4[sub][1] : s_mv5_q4[sub][2];
+                    int2 mv_v = (ly < 4) ? s_mv5_q4[sub][3] : s_mv5_q4[sub][4];
 
-                    if (wl != 0 && all(s_mv5_q4[sub][1] == mc)) wl = 0;
-                    if (wr != 0 && all(s_mv5_q4[sub][2] == mc)) wr = 0;
-                    if (wt != 0 && all(s_mv5_q4[sub][3] == mc)) wt = 0;
-                    if (wb != 0 && all(s_mv5_q4[sub][4] == mc)) wb = 0;
-                    int wc = 256 - (wl + wr + wt + wb);
+                    if (wh != 0 && all(mh == mc))   wh = 0;
+                    if (wv != 0 && all(mv_v == mc)) wv = 0;
+                    int wc = 256 - (wh + wv);
 
                     int gx_q4 = x << 4;
                     int gy_q4 = y << 4;
-                    int acc   = 0;
-                    for (int tap_i = 0; tap_i < 5; ++tap_i) {
-                        int w = (tap_i == 0) ? wc : ((tap_i == 1) ? wl : ((tap_i == 2) ? wr : ((tap_i == 3) ? wt : wb)));
-                        if (w != 0) {
-                            int2 mv = s_mv5_q4[sub][tap_i];
-                            acc += w * sample_luma_normative_q4_s6_msl(
-                                slot_y, ref_y_base, W, H, s_ref_y, s_taps,
-                                gx_q4 + mv.x, gy_q4 + mv.y, tile_x0, tile_y0, tile_ok);
-                        }
+                    int acc   = wc * sample_luma_normative_q4_s6_msl(
+                        slot_y, ref_y_base, W, H, s_ref_y, s_taps,
+                        gx_q4 + mc.x, gy_q4 + mc.y, tile_x0, tile_y0, tile_ok);
+                    if (wh != 0) {
+                        acc += wh * sample_luma_normative_q4_s6_msl(
+                            slot_y, ref_y_base, W, H, s_ref_y, s_taps,
+                            gx_q4 + mh.x, gy_q4 + mh.y, tile_x0, tile_y0, tile_ok);
+                    }
+                    if (wv != 0) {
+                        acc += wv * sample_luma_normative_q4_s6_msl(
+                            slot_y, ref_y_base, W, H, s_ref_y, s_taps,
+                            gx_q4 + mv_v.x, gy_q4 + mv_v.y, tile_x0, tile_y0, tile_ok);
                     }
                     pred = clamp_i32_msl((acc + 8192) >> 14, 0, 255);
                 }
             }
+            pred_pair[p] = pred;
             int cur = cur32x16_px(s_cur_y, bx + p, by);
             if (p == 0) r0 = cur - pred;
             else        r1 = cur - pred;
         }
+        uint y_off = uint((y0_sb + by) * W + x0_sb + bx);
+        scratch_y[y_off + 0u] = uchar(pred_pair[0]);
+        scratch_y[y_off + 1u] = uchar(pred_pair[1]);
         out_res[base_out + pair_id] = int(pack_i16_pair_msl(r0, r1));
     }
 
@@ -1030,7 +1041,10 @@ kernel void k3_obmc_pred(
                                       ((gx0 + 1) << 4) + dx_q4, (gy0 << 4) + dy_q4, uv_tx0, uv_ty0, uv_ok);
         }
         device const uchar* uv_cur = (pl == 0u) ? cur_cb : cur_cr;
+        device uchar*       uv_scr = (pl == 0u) ? scratch_cb : scratch_cr;
         uint c_off = uint(gy0 * CW + gx0);
+        uv_scr[c_off + 0u] = uchar(p0);
+        uv_scr[c_off + 1u] = uchar(p1);
         int  u0    = int(uv_cur[c_off + 0u]);
         int  u1    = int(uv_cur[c_off + 1u]);
         out_res[base_out + 256u + pair_id] = int(pack_i16_pair_msl(u0 - p0, u1 - p1));
@@ -1627,7 +1641,7 @@ kernel void k7a_recon_idct_obmc(
 
     uint g_y     = tid >> 2u;
     uint lay_y   = (g_y < 2u) ? 0u : ((g_y < 8u) ? 1u : 2u);
-    uint dy_q4   = (g.use_single_step != 0u)
+    uint dy_q4   = ((g.use_single_step & 1u) != 0u)
                  ? g.dy_l1_q4
                  : ((tid == 0u) ? g.dy_dc_q4 : ((lay_y == 0u) ? g.dy_l0_q4 : ((lay_y == 1u) ? g.dy_l1_q4 : g.dy_l2_q4)));
     uint y_pair_base = qbase + ((g_y * 32u + (tid & 3u) * 8u) >> 1u);
@@ -1643,7 +1657,7 @@ kernel void k7a_recon_idct_obmc(
 
     uint g_uv    = 16u + (tid >> 3u);
     uint lay_uv  = (g_uv == 16u) ? 0u : ((g_uv < 20u) ? 1u : 2u);
-    uint duv_q4  = (g.use_single_step != 0u)
+    uint duv_q4  = ((g.use_single_step & 1u) != 0u)
                  ? g.dy_l1_q4
                  : ((lay_uv == 0u) ? g.duv_l0_q4 : ((lay_uv == 1u) ? g.duv_l1_q4 : g.duv_l2_q4));
     uint uv_pair_base = qbase + ((g_uv * 32u + (tid & 7u) * 4u) >> 1u);
@@ -1718,14 +1732,37 @@ kernel void k7a_recon_idct_obmc(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint ref_y_base  = ref_slot * luma_plane_sz;
-    uint ref_uv_base = ref_slot * uv_plane_sz;
     int  W           = int(g.width);
     int  H           = int(g.height);
     int  CW          = int(uv_w);
     int  CH          = int(uv_h);
     int  x0_sb       = int(sbx * 32u);
     int  y0_sb       = int(sby * 16u);
+
+    // Fast 0-LSB path when `k3_obmc_pred` already wrote exact normative 8-bit `pred` into `scratch_y/cb/cr`!
+    if ((g.use_single_step & 2u) != 0u) {
+        for (uint p = tid; p < 512u; p += 64u) {
+            uint lx     = p & 31u;
+            uint ly     = p >> 5u;
+            uint blk_id = (ly >> 3u) * 4u + (lx >> 3u);
+            uint in_blk = (ly & 7u) * 8u + (lx & 7u);
+            uint y_idx  = uint((y0_sb + int(ly)) * W + x0_sb + int(lx));
+            scratch_y[y_idx] = clamp_u8_msl(int(scratch_y[y_idx]) + gs_ref_blk[blk_id][in_blk]);
+        }
+        for (uint p = tid; p < 128u; p += 64u) {
+            uint ux     = p & 15u;
+            uint uy     = p >> 4u;
+            uint sub    = ux >> 3u;
+            uint in_blk = uy * 8u + (ux & 7u);
+            uint uv_idx = uint((int(sby * 8u + uy) * CW) + int(sbx * 16u + ux));
+            scratch_cb[uv_idx] = clamp_u8_msl(int(scratch_cb[uv_idx]) + gs_ref_blk[8u + sub][in_blk]);
+            scratch_cr[uv_idx] = clamp_u8_msl(int(scratch_cr[uv_idx]) + gs_ref_blk[10u + sub][in_blk]);
+        }
+        return;
+    }
+
+    uint ref_y_base  = ref_slot * luma_plane_sz;
+    uint ref_uv_base = ref_slot * uv_plane_sz;
 
     int  mv0_vx = unpack_lo_i16_msl(meta.x), mv0_vy = unpack_hi_i16_msl(meta.x);
     int  mv1_vx = unpack_lo_i16_msl(meta.y), mv1_vy = unpack_hi_i16_msl(meta.y);

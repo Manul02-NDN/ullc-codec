@@ -814,6 +814,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             }
         };
 
+        bool     cached_lpm_on  = false;
         while (impl_->running.load(std::memory_order_acquire)) {
             poll_feedback_ct();
 
@@ -870,7 +871,18 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             const uint8_t  epoch_id  = impl_->active_epoch_id.load(std::memory_order_acquire);
             const uint8_t  tally_air = impl_->active_tally_on_air.load(std::memory_order_acquire);
             const uint8_t  therm     = impl_->thermal_state.load(std::memory_order_relaxed);
+#if TARGET_OS_IOS
+            if ((frame_id & 31u) == 1u) {
+                @autoreleasepool {
+                    cached_lpm_on = [[NSProcessInfo processInfo] isLowPowerModeEnabled];
+                    impl_->thermal_state.store(
+                        static_cast<uint8_t>([[NSProcessInfo processInfo] thermalState]),
+                        std::memory_order_relaxed);
+                }
+            }
+#endif
             const bool     therm_sev = (therm >= 2u); // NSProcessInfoThermalStateSerious / Critical
+            const bool     q8_probe  = therm_sev || cached_lpm_on;
 
             double omega_deg_s = 0.0;
             {
@@ -1062,7 +1074,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             min.temporal_dist_frames   = temp_dist;
             min.is_anchor_frame        = is_anchor;
             min.ref_excludes_l2        = ref_excl_l2;
-            min.force_thermal_q8_probe = therm_sev;
+            min.force_thermal_q8_probe = q8_probe;
             min.intra_row_begin        = intra_r0;
             min.intra_row_end          = intra_r1;
             min.eff_y_clean            = eff_y_clean;
