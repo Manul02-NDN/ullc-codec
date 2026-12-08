@@ -1,6 +1,6 @@
 # ULLC Video Codec & Cross-Layer Wireless Transport — Architecture Specification (`v12.2`)
 
-> **Status:** `v12.2` + Gates M1, M2, M3, M4 & Gate M5 Studio Windows x64 Verified (`Tensor G3`, `Apple A15`, `Apple M1 Pro`, `Samsung Galaxy S21 / Exynos 2100`, `Google Pixel 3 / Snapdragon 845`, `AMD Ryzen 7 7700 / Realtek 2.5GbE / MSVC 19.44`); Annotated Tag `v12.2-spec` Preserved at Gate M1 Baseline  
+> **Status:** `v12.2` + Gates M1, M2, M3, M4, Gate M5 Studio Windows x64 & Gate M6 Apple Metal iOS Live TX Verified (`Tensor G3`, `Apple A15`, `Apple M1 Pro`, `Samsung Galaxy S21 / Exynos 2100`, `Google Pixel 3 / Snapdragon 845`, `AMD Ryzen 7 7700 / Realtek 2.5GbE / MSVC 19.44`); Annotated Tag `v12.2-spec` Preserved at Gate M1 Baseline  
 > **Target Operating Point:** 1080p60 / 4K60 live multi-camera wireless production over Wi-Fi 5/6/6E (`20–75 Mbit/s`), sub-frame end-to-end codec + transport latency (`3.2–4.7 ms` transmitter critical path on `Exynos 2100`; `3.69 ms` P50 / `6.79 ms` P99 live over-the-air frame delivery under 2-camera contention), zero I-frame congestion spikes, bit-exact cross-ISA & cross-GPU slot reconstruction (`ARM64` $\leftrightarrow$ `x86_64`, `Mali-G78` $\leftrightarrow$ `Adreno 630`).
 
 ---
@@ -215,3 +215,57 @@ To prevent `±18%` `30 Hz` $\Delta^*$ pumping when a `1–2` row horizontal forc
      - **`OBS Studio PVW`:** `200.92 ms` $\to$ **`163.49 ms`** (**`ΔP50 = -37.43 ms`**, `P95 = 192.00 ms` **`-47.60 ms`**, `P99 = 195.78 ms` **`-56.03 ms`**, `Max = 196.13 ms` **`-59.63 ms`**).
      - **`OBS Studio PGM`:** `192.13 ms` $\to$ **`163.76 ms`** (**`ΔP50 = -28.37 ms`**, `P95 = 195.41 ms` **`-23.31 ms`**, `P99 = 196.48 ms` **`-26.20 ms`**, `Max = 196.64 ms` **`-28.05 ms`**).
      - **Exact Causal Hardware Decomposition:** Hardware clocks prove Camera-Photon $\to$ `SwapChain->Present(0, ALLOW_TEARING)` on `studio-pc` VRAM is **`70.15 ms` `P50`** (`3.33 ms` half-shutter + `42.86 ms` Camera2 `t_hal` + `0.04 ms` `t_queue` + **`23.92 ms` total ULLC TX GPU + `rANS4` + Wi-Fi/2.5GbE + RX 570 HLSL + Kernel Event wakeup**). The remaining `~90.2 ms` (`~69.6 ms` at `Min = 139.79 ms`) is the non-canceling hybrid cross-adapter scanout (`Radeon RX 570` `0x148CC` PCIe $\to$ motherboard `Ryzen iGPU` `0x15CC2` HDMI output without WDDM 3.0 CASO) plus the `3840×2160 @ 59.94 Hz` UHD display/TV's internal scaler input lag $L_{\text{DWM+TV}}$ ($\Delta t_{\text{G2G}} = T_{\text{ULLC}} + L_{\text{DWM+TV}}$).
+
+---
+
+## 8. Gate M6 Apple Metal MSL 2.4 iOS Live Transmitter (`Apple A15`), AWDL / Darwin WMM Radio Immunity, Heterogeneous iOS + Android Production, & 240 fps Glass-to-Glass
+
+1. **Seven-Stage Apple Metal MSL 2.4 Encoder on Apple Silicon Unified Memory (`ullc_encoder_v12_2.metal`, `ullc_metal_encoder.mm`):**
+   - **Zero-Copy Ingest:** `AVCaptureVideoDataOutput` `'420f'` (full-range NV12) `CVPixelBuffer`s are wrapped by `CVMetalTextureCache` (no CPU copy) and fed through 11 compute kernels grouped into the 7 normative-compatible stages `k0..k7`: `k0_unpack_420f_to_planar_1088` $\to$ `k1a_pyr4_build` + `k1b_pyr4_coarse_me` $\to$ `k2_me_fine` $\to$ `k3_obmc_pred` $\to$ `k4_edct_only` $\to$ `k5_probe_only` $\to$ `k6_quant_batch` $\to$ `k7a_recon_idct_obmc` + `k7b_deblock_pass_v` + `k7c_deblock_pass_h_commit`.
+   - **Three Command Buffers with CPU/GPU Overlap:** `cb0` (`k0..k5`) + `cb1a` (`k6` batch `0`, released to the CPU as soon as it completes) + `cb1b` (`k6` batches `1..7`, signalled through `on_rest_ready`) + `cb1c` (`k7a/k7b/k7c` reference-slot reconstruction). The 3-thread NEON `rANS4` + Wi-Fi UDP TX of batches `1..7` runs concurrently with `cb1c`, so reference reconstruction is removed from the frame critical path; P-frames carry no fixed inter-batch sleep.
+   - **Exact 8-Bit Prediction Reuse:** `k3_obmc_pred` caches the exact 8-bit OBMC prediction in `buf_scratch_{y,cb,cr}`, and `k7a_recon_idct_obmc` reuses it (folded 3-way OBMC taps) instead of re-interpolating. This cut `k7_recon_deblock` on `Apple A15` from `~9.4 ms` to **`1.44 ms`** at **`0 LSB`**.
+   - **Cluster Isolation in the 32-Wide Apple `simdgroup`:** Vulkan/Android kernels rely on 16-wide subgroups; on Apple GPUs (`simdWidth = 32`), every intra-cluster reduction uses `simd_shuffle_xor(v, mask)` with `mask` $\in \{1, 2, 4, 8\}$ only, so lanes `0..15` and `16..31` never exchange data (`0` cross-cluster leakage, verified bit-exact by `T30`).
+   - **No Private Apple SPI:** `LanVidCore.xcframework` (`ios-arm64` + `ios-arm64_x86_64-simulator`, `MTLGPUFamilyApple7` guarded on the simulator) links only public SDK symbols (`nm -u`: no `sendmsg_x` / `recvmsg_x` / IOKit / private frameworks); all `7/7` `ullc_normative` objects for `iphoneos` contain **`0` floating-point instructions**.
+
+2. **AWDL Radio-Excursion Immunity (`T31`, Clean Reference-Slot Pinning, `slot_bank.cpp`):** Apple Wireless Direct Link periodically parks the Wi-Fi radio on the AWDL social channel, producing multi-frame blackouts of the infrastructure link. `ReferenceSlotBank::pinned_clean_slot()` strictly protects the last receiver-confirmed (`last_confirmed_slot_`) and active reference slots from eviction, while the remaining slots act as a FIFO ring. `T31` holds the pin across a `1000 ms` (`60`-frame) two-way blackout and a `100`-frame bank-pressure run with **`0` IDR frames and `0` Dirty SBs** (first post-blackout frame `FNV-1a = 0xff71659b99cc0ead` on `Apple A15`). Physical camera switches on iOS (`1x Wide` $\to$ `0.5x Ultra-Wide` $\to$ `Front TrueDepth` $\to$ `1x Wide`) are signalled with `epoch_id` and likewise require **`0` IDR frames**.
+
+3. **Four-Socket Darwin WMM Stack with Public XNU API (`udp_transport.hpp`):** Each traffic class gets its own socket, classified with public `SO_NET_SERVICE_TYPE` paired with BSD `IP_TOS`: `NET_SERVICE_TYPE_BE` + DSCP `0` (`CS0`, non-reference `U2`), `NET_SERVICE_TYPE_BK` + DSCP `8` (`CS1`, background `U1` in `PreviewOffAir`), `NET_SERVICE_TYPE_VI` + DSCP `32` (`CS4`, main video `U0 + U1 + ProactiveFEC`), and `NET_SERVICE_TYPE_VO` + DSCP `48` (`CS6`, `C(t)` & NACK). Because the four sockets have four different source ports, the transmitter advertises its `VO` socket as `canonical_ctrl_port` inside `LVSP_ULLC_START_ACK`; the Windows receiver (`d3d11_receiver_win32.cpp`), `obs-lanvid`, and `LanVid Monitor` pin `C(t)` feedback to that port, keeping a dual `C(t)` receive path (`fd_cs6` / `fd_cs4`).
+
+4. **Hardware Verification (`T30` / `T31` on-device, `T01..T31` on all hosts):**
+
+| Platform / Silicon | Gate checks | Result |
+|---|---|---|
+| **`macOS ARM64`** (`Apple M1 Pro`) | CTest (`ullc_tests` `T01..T31`, `rans4_m3_smoke`, `metal_probe_smoke`, `burst_probe_loopback_smoke`, `test_metal_m6`) + `check_no_fp.sh` | **`5/5` PASS**, `7/7` objects **`0` FP instructions** |
+| **`iOS ARM64`** (`iPhone 13 mini`, `Apple A15 GPU`, `simdWidth = 32`, `Apple7`) | On-device `T30` (real A15 combo frame, `'420f'` / OBMC / E-DCT / Recon+Deblock) + `T17` `±48 px` shear + `T31` | **`0 LSB`** on all stages; `Metal FNV-1a = 0xfd07dccbda5d0854 == CPU`; shear `0x287e35ba36af885a == CPU`; `T31` PASS; `7/7` objects `0` FP; `0` private SPI |
+| **`Android ARM64`** (`Pixel 8 Pro`, `Pixel 3`) | Signed release build + `check_no_fp.sh` | `7/7` objects **`0` FP instructions** |
+| **`Windows x86_64`** (`Ryzen 7 7700` + discrete `Radeon RX 570`) | `ullc_tests.exe`, `lanvid_tests.exe`, `check_no_fp_win.ps1`, `ullc_test_d3d11_m5.exe` | `T01..T31` PASS; `2/2` PASS; `7/7` objects `0` FP; `T25-Silicon` `0 LSB` (`P50 = 1,868.8 µs`), kill-failover `16.46 ms`, `T27` epoch/resolution switch `0 LSB`, `T28` pool takeover `16.38 ms`, `T29` consumer refcount + urgent `C(t) = 0.107 ms` |
+
+   **`Apple A15` stage profile (on-device `T30`, `1080p`, after `k3 -> k7a` prediction reuse):**
+
+| `k0` unpack `'420f'` | `k1` pyr4 + coarse ME | `k2` fine ME | `k3` OBMC pred | `k4` E-DCT | `k5` probe `1/4` (`1/8`) | `k6` quant `b0` / rest | `k7` recon + deblock | `cb1b` |
+|---|---|---|---|---|---|---|---|---|
+| `251.2 µs` | `1,678.6 µs` | `1,706.8 µs` | `5,233.0 µs` | `380.4 µs` | `1,711.8 µs` (`842.1 µs`) | `64.0 / 480.6 µs` | **`1,437.3 µs`** | **`2,669.0 µs`** |
+
+   The live `1080p60` GPU pipeline on `Apple A15` measured **`Metal = 8.86–10.62 ms` (`b0 = 6.64–7.54 ms`)** in steady state.
+
+5. **Live Over-the-Air Topology A (`iPhone 13 mini` Wi-Fi 6 with Bluetooth + AirDrop enabled $\to$ Wi-Fi 6 router $\to$ Windows `Realtek 2.5GbE`, Primary `LanVid Monitor` on `Radeon RX 570` + Secondary SHM OBS consumer):**
+   - **Cross-Silicon Bit-Exactness Over the Air:** `25 / 25` (`100.0%`, `hash_err = 0`) audited reference slots reconstructed by Apple Metal on `Apple A15` matched the 3-pass integer HLSL CS 5.0 reconstruction on `Radeon RX 570` exactly (64-bit `FNV-1a`).
+   - **Duplex WMM Feedback:** `ctrl_rx = 854`, **`dscp48 = 854` (`100.0%`)** `C(t)` packets kept `CS6 / AC_VO` marking end-to-end (Windows `QoS2` $\to$ switch $\to$ Wi-Fi 6 AP $\to$ iOS canonical control port).
+   - **AWDL & Lens Switching:** `AWDL_surv = 24` survived radio excursions and **`idr = 0`** across live `ep = 1 (1x) -> 2 (0.5x) -> 3 (Front) -> 4 (1x)` switching and a live `PREVIEW -> ON_AIR` Tally promotion.
+   - **iOS Sensor & GPU Timing:** `HAL = 7.09–12.34 ms` (`hal_p95 = 8.71–13.44 ms`; the higher values occur on the front camera), `Metal = 10.62–13.12 ms` (`b0 = 7.54–10.26 ms`), `RTT = 30.9–38.3 ms`.
+   - **Simultaneous Zero-Copy Reception:** Primary `LanVidMonitor.exe` reconstructed `855` frames (`event_wake_presents = 852`); the simultaneous Secondary SHM OBS consumer read the same KMT textures (`kmt_opens = 3`, `acquired_frames = 776`, `last_seq = 855`).
+
+6. **Heterogeneous iOS (Apple Metal) + Android (Vulkan) Production in `OBS Studio 33.0.3` + Zero-Argument `LanVid Monitor`:**
+   - `iPhone 13 mini + Pixel 8 Pro`: `66.55 Mbps` OBS-only vs `60.28 Mbps` OBS + Monitor (`ratio = 0.91×`); `iPhone 13 mini + Pixel 3`: `62.82 Mbps` vs `62.70 Mbps` (**`ratio = 1.00×`**, no duplicated UDP traffic: Monitor attaches as Secondary SHM).
+   - `10` Studio Mode cuts between `Program (35 Mbps, 0 µs hold)` and `Preview (12 Mbps + Quasi-TDMA)` completed cleanly. Closing OBS while `LanVidMonitor.exe` stayed open triggered seamless `WAIT_ABANDONED` Primary takeover with **`0` `LVSP_ULLC_STOP`** sent to the cameras; reopening OBS re-attached both cameras as `SECONDARY SHM` (`60.00 / 60.00 FPS`).
+
+7. **4-Panel 240 fps Optical Glass-to-Glass Certification (`Google Pixel 3` @ `1280×720p240`, `4.167 ms` step, `0.844 ms` shutter, `4,202` frames, $\Delta y = 0.0\text{ px}$, $N = 38$ transitions per target):** `iPhone 13 mini` (`1080p60` Apple Metal, `ON_AIR`) $\to$ Wi-Fi 6 $\to$ `2.5GbE` $\to$ OBS Studio Primary + `LanVid Monitor` Secondary Zero-Copy SHM (`ullc_is_primary = 0`, `64,392` tearing presents, `Radeon RX 570`). All four ROIs (`Stimulus | LanVid Monitor | OBS PVW | OBS PGM`) are sampled on the identical horizontal CMOS row. Display chain: the same `3840×2160 @ 59.94 Hz` UHD TV on the motherboard iGPU HDMI output (cross-adapter scanout from `Radeon RX 570`, see §7.7) that was used for the documented Gate M5 / M5.1 measurements.
+
+| End-to-End Display Target (`3840×2160` UHD TV via iGPU, cross-adapter) | `Gate M5` `Galaxy S21` `30 fps` `P50` | `Gate M5.1` `Pixel 8 Pro` `60 fps` Vulkan `P50` | **`Gate M6` `iPhone 13 mini` `60 fps` Apple Metal** `P50 / P95 / P99 / Max / Min` | `Δ P50` vs `Gate M5.1` |
+|---|---|---|---|---|
+| **`LanVid Monitor`** (`ALLOW_TEARING`, Secondary SHM) | `182.64 ms` | `160.35 ms` | **`118.83 / 136.28 / 137.75 / 138.13 / 97.56 ms`** | **`-41.52 ms`** |
+| **`OBS Studio PVW`** (`obs-lanvid` sync GPU `video_render`) | `200.92 ms` | `163.49 ms` | **`130.14 / 160.23 / 174.89 / 181.96 / 96.36 ms`** | **`-33.35 ms`** |
+| **`OBS Studio PGM`** (`obs-lanvid` sync GPU `video_render`) | `192.13 ms` | `163.76 ms` | **`132.21 / 161.55 / 175.59 / 182.55 / 95.86 ms`** | **`-31.55 ms`** |
+
+   - **Causal Budget Decomposition:** On the same display chain, the `iPhone 13 mini` path is `31.6–41.5 ms` faster at `P50` than `Pixel 8 Pro` (`Gate M5.1`), which points mainly at the capture front-end (`HAL = 7.09–12.34 ms` reported by the iOS transmitter vs `t_hal = 42.86 ms` on `Camera2 TEMPLATE_PREVIEW`; the two HAL counters are measured differently, so this attribution is indicative). The remaining G2G time is dominated by the display-side term $L_{\text{DWM+TV}}$ of §7.7 (cross-adapter DWM copy + UHD TV scaler), which a single-monitor optical loop cannot cancel ($\Delta t_{\text{G2G}} = T_{\text{ULLC}} + L_{\text{DWM+TV}}$). `OBS PVW / PGM` add `+11.3 / +13.4 ms` at `P50` over tear-allowed `LanVid Monitor` (< one `60 Hz` compositor frame), and `PVW` and `PGM` track each other to within `2.1 ms`, confirming no extra frame queue in the `obs-lanvid` shared ring.
+   - **Display Chain Caveat:** An earlier `Pixel 8 Pro` reference of `61.40 ms` (`Monitor`) / `73.57 ms` (`OBS PGM`) was taken on a different `1920×1080` display configuration and is **not** directly comparable to the UHD-TV figures above; comparing against it requires re-measuring `Gate M6` on that same display.
