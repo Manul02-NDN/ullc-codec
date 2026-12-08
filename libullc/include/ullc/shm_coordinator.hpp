@@ -118,9 +118,9 @@ public:
         if (fd_ < 0) return OwnerElectionResult::SecondaryConsumer;
         if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) {
             uint8_t prev_dirty = 0u;
-            (void)::pread(fd_, &prev_dirty, 1u, 0);
+            if (::pread(fd_, &prev_dirty, 1u, 0) != 1) prev_dirty = 0u; // empty lock file = clean
             const uint8_t live_mark = 1u;
-            (void)::pwrite(fd_, &live_mark, 1u, 0);
+            if (::pwrite(fd_, &live_mark, 1u, 0) != 1) { /* best-effort crash marker */ }
             owns_primary_ = true;
             return (prev_dirty == 1u) ? OwnerElectionResult::PrimaryTakenOverAbandoned
                                       : OwnerElectionResult::PrimaryAcquired;
@@ -159,7 +159,7 @@ public:
         if (fd_ >= 0) {
             if (owns_primary_) {
                 const uint8_t clean_mark = 0u;
-                (void)::pwrite(fd_, &clean_mark, 1u, 0);
+                if (::pwrite(fd_, &clean_mark, 1u, 0) != 1) { /* best-effort crash marker */ }
                 (void)::flock(fd_, LOCK_UN);
             }
             ::close(fd_);
