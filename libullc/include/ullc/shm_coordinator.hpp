@@ -439,7 +439,7 @@ public:
         if (!map_.open_or_create(name, 4096u, created)) return false;
         hdr_ = static_cast<UllcShmRingLayout*>(map_.data());
         if (created || hdr_->magic != UllcShmRingLayout::kMagic || hdr_->version != UllcShmRingLayout::kVersion) {
-            std::memset(hdr_, 0, sizeof(UllcShmRingLayout));
+            std::memset(static_cast<void*>(hdr_), 0, sizeof(UllcShmRingLayout)); // fresh mapping: atomics are lock-free PODs
             hdr_->version   = UllcShmRingLayout::kVersion;
             hdr_->stream_id = stream_id;
             hdr_->ring_generation.store(1u, std::memory_order_relaxed);
@@ -648,7 +648,7 @@ public:
         tbl_ = static_cast<UllcTdmaTableLayout*>(map_.data());
         if (created || tbl_->magic.load(std::memory_order_acquire) != UllcTdmaTableLayout::kMagic ||
             tbl_->version != UllcTdmaTableLayout::kVersion) {
-            std::memset(tbl_, 0, sizeof(UllcTdmaTableLayout));
+            std::memset(static_cast<void*>(tbl_), 0, sizeof(UllcTdmaTableLayout)); // fresh mapping: atomics are lock-free PODs
             tbl_->version = UllcTdmaTableLayout::kVersion;
             tbl_->magic.store(UllcTdmaTableLayout::kMagic, std::memory_order_release);
         }
