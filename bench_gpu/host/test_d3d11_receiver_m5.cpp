@@ -521,6 +521,7 @@ int run_obs_live_consumer_mode(uint16_t port, uint16_t sid, int run_seconds) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    configure_realtime_pacer_thread();
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--child-primary") == 0 && i + 2 < argc) {
             const auto port = static_cast<uint16_t>(std::atoi(argv[i + 1]));
@@ -935,7 +936,6 @@ int main(int argc, char** argv) {
                     fec27.encode_batch(pkts, fid, kSidT27, b, (b == 7u), reps);
                     for (const auto& pkt : pkts) (void)tx27.send_one(pkt.bytes.data(), pkt.size, 32u);
                     for (const auto& rp : reps)  (void)tx27.send_one(rp.bytes.data(), rp.size, 32u);
-                    if (b < 7u) ::Sleep(1);
                 }
 
                 UllcSharedGpuSlot sec_slot{};
