@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -305,7 +306,18 @@ struct UllcD3d11ReceiverEngine::Impl {
     UllcD3d11ReceiverStats   stats_{};
 
     bool compile_cs(const char* entry, ComPtr<ID3D11ComputeShader>& out_cs) {
-        ComPtr<ID3DBlob> code, errs;
+        // Process-wide DXBC cache: `D3DCompile` (FXC, O3) of `cs_recon_idct_obmc` costs ~1.8..2.1 s of CPU per call,
+        // which every `start()` and every Dual-GPU Yield re-init paid again (2 OBS sources = 2 x 2 s; 2x GTX 1070 Ti
+        // finding). DXBC is device-independent, so each entry point is compiled once per process and only
+        // `CreateComputeShader` runs per device. The mutex also serialises concurrent first compiles.
+        static std::mutex cache_mu;
+        static std::map<std::string, ComPtr<ID3DBlob>> cache;
+        std::lock_guard<std::mutex> cache_lk(cache_mu);
+        ComPtr<ID3DBlob>& code = cache[entry];
+        if (code) {
+            return SUCCEEDED(dev_->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &out_cs));
+        }
+        ComPtr<ID3DBlob> errs;
         const HRESULT hr = ::D3DCompile(
             detail::kUllcReconCs50Hlsl,
             std::strlen(detail::kUllcReconCs50Hlsl),
@@ -323,6 +335,7 @@ struct UllcD3d11ReceiverEngine::Impl {
                 std::fprintf(stderr, "[ullc_d3d11] HLSL compile failed (%s): %s\n",
                              entry, static_cast<const char*>(errs->GetBufferPointer()));
             }
+            code.Reset();
             return false;
         }
         return SUCCEEDED(dev_->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &out_cs));
@@ -502,6 +515,25 @@ struct UllcD3d11ReceiverEngine::Impl {
                 if (SUCCEEDED(cand->GetDesc1(&desc)) && pack_luid(desc.AdapterLuid) == required_luid) {
                     chosen_adapter = cand;
                     break;
+                }
+            }
+        }
+
+        // Developer / test override: `ULLC_D3D11_ADAPTER=<DXGI EnumAdapters1 index>` pins the receiver to one hardware
+        // adapter when no LUID is required (two identical GPUs, e.g. 2x GTX 1070 Ti, are otherwise indistinguishable by
+        // VRAM and the first one always wins). An OBS-required LUID (Dual-GPU Yield Rule) still takes precedence.
+        // Environment-based, so child processes spawned by tests inherit it.
+        if (!chosen_adapter) {
+            char env_idx[16]{};
+            const DWORD n = ::GetEnvironmentVariableA("ULLC_D3D11_ADAPTER", env_idx, sizeof(env_idx));
+            if (n > 0u && n < sizeof(env_idx)) {
+                char* end = nullptr;
+                const unsigned long idx = std::strtoul(env_idx, &end, 10);
+                ComPtr<IDXGIAdapter1> cand;
+                DXGI_ADAPTER_DESC1 desc{};
+                if (end != env_idx && SUCCEEDED(fac1->EnumAdapters1(static_cast<UINT>(idx), &cand)) &&
+                    SUCCEEDED(cand->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                    chosen_adapter = cand;
                 }
             }
         }
