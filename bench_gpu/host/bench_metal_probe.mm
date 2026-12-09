@@ -48,8 +48,9 @@ int main(int argc, char** argv) {
         }
 
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        if (!device) {
-            std::printf("[SKIP] No Metal GPU device available on this host.\n");
+        if (!device || ![device supportsFamily:MTLGPUFamilyApple7]) {
+            // Intel macOS VMs expose an "Apple Paravirtual device" (simdWidth=16): its timing curve is meaningless.
+            std::printf("[SKIP] No Apple7+ Metal GPU on this host (%s).\n", device ? device.name.UTF8String : "none");
             return 0;
         }
 

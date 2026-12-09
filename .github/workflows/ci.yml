@@ -9,8 +9,17 @@ on:
 
 jobs:
   linux:
-    name: Linux x86_64 (Build + Tests + No-FP Disasm + Vulkan Shader)
-    runs-on: ubuntu-24.04
+    name: Linux ${{ matrix.arch }} (Build + Tests + No-FP Disasm + Vulkan Shader)
+    # `ubuntu-24.04-arm` runs the NEON paths (rANS4, T01..T33 CPU suite) and the arm64 FP disassembly on physical
+    # ARM64 silicon while hosted macOS arm64 runners cannot be acquired.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04,     arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -31,7 +40,7 @@ jobs:
         run: ./scripts/check_no_fp.sh build/CMakeFiles/ullc_normative.dir
 
       - name: Validate Vulkan GLSL 32x16 Probe Shader (SPIR-V Vulkan 1.1)
-        run: glslangValidator --target-env vulkan1.1 -V bench_gpu/shaders/obmc_fdct_probe.comp -o /tmp/probe.spv
+        run: glslangValidator --target-env vulkan1.1 -V bench_gpu/shaders/obmc_fdct_probe.comp -o "$RUNNER_TEMP/probe.spv"
 
   macos:
     name: macOS Intel x86_64 (Build + Tests) + ARM64 No-FP Disasm (cross)

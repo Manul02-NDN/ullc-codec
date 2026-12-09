@@ -26,11 +26,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Hosted Intel macOS runners (`macos-*-intel` VMs) expose no Metal device: report SKIP (ctest code 77) instead of
-    // failing; T30/T34 parity is enforced on every host that has a GPU (Apple silicon Macs, iPhone selftest).
+    // The v12.2 Metal encoder targets Apple GPUs >= Apple7 (M1 / A14+: 32-wide simdgroups, simd_shuffle_xor lanes).
+    // Hosted Intel macOS runners expose either no device or an "Apple Paravirtual device" (simdWidth=16, no Apple7):
+    // report SKIP (ctest code 77) there; T30/T34 parity is enforced on Apple silicon Macs and the iPhone selftest.
     @autoreleasepool {
-        if (MTLCreateSystemDefaultDevice() == nil) {
-            std::printf("[SKIP] T30/T34: no Metal GPU device on this host.\n");
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (dev == nil || ![dev supportsFamily:MTLGPUFamilyApple7]) {
+            std::printf("[SKIP] T30/T34: Metal device '%s' lacks MTLGPUFamilyApple7.\n",
+                        dev ? dev.name.UTF8String : "none");
             return 77;
         }
     }
