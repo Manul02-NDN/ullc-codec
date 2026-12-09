@@ -102,6 +102,29 @@ struct SbMetaGpu {
 };
 
 constexpr uint32_t kUllcHelloMagic = 0x49484C55u; // "ULHI" optional sender ctrl-port + applied_hold_us beacon
+// "ULWK": 8-byte loopback datagram a Secondary process (e.g. `obs64.exe` next to a `LanVidMonitor.exe` Primary) sends
+// to the Primary's bound UDP port after an OBS tally change. It only wakes the Primary's IOCP wait so the urgent
+// `C(t)` leaves within the 1 ms budget instead of after the next camera packet / IOCP timeout; its payload is ignored.
+constexpr uint32_t kUllcWakeMagic  = 0x4B574C55u;
+
+// Sends the "ULWK" wake datagram to 127.0.0.1:`port` (best effort, never blocks).
+void send_loopback_wake(uint16_t port, uint16_t stream_id) noexcept {
+    if (port == 0u) return;
+    ensure_winsock_initialized();
+    const SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return;
+    sockaddr_in dst{};
+    dst.sin_family      = AF_INET;
+    dst.sin_port        = htons(port);
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    uint8_t wire[8]{};
+    std::memcpy(wire, &kUllcWakeMagic, 4u);
+    wire[4] = static_cast<uint8_t>(stream_id & 0xFFu);
+    wire[5] = static_cast<uint8_t>(stream_id >> 8u);
+    (void)::sendto(s, reinterpret_cast<const char*>(wire), int(sizeof(wire)), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), int(sizeof(dst)));
+    (void)::closesocket(s);
+}
 
 } // namespace
 
@@ -846,6 +869,12 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 if (!epoch_initialized) {
                     cur_epoch_id      = new_epoch;
                     epoch_initialized = true;
+                    // Publish the camera's first epoch too, not only later switches (Secondary diagnostics).
+                    if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+                        rh->active_epoch_id.store(cur_epoch_id, std::memory_order_release);
+                    }
+                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                    impl_->stats_.epoch_id = cur_epoch_id;
                 }
                 return;
             }
@@ -1427,6 +1456,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         if (cport != 0u) ctrl_peer.sin_port = htons(cport);
                         apply_pinned_ctrl_port(ctrl_peer);
                         have_peer = true;
+                    } else if (magic == kUllcWakeMagic) {
+                        accum_wire_bytes -= len; // Cross-process tally wake: `check_and_send_urgent_tally_c` above did the work
                     } else if (magic == kAlfMagicVer && len <= kAlfMaxDatagramBytes) {
                         // Gate M6 §2.3: Never allow U2 (CS0) or U1 (CS1) source ports on 4-socket Darwin TX
                         // to hijack `ctrl_peer`! If LVSP supplied `camera_ctrl_port`, force `sin_port` to it;
@@ -1572,9 +1603,17 @@ void UllcD3d11ReceiverEngine::set_obs_tally_state(uint8_t obs_level) noexcept {
     }
     if (obs_level != prev_lvl) {
         impl_->shm_ring_.request_urgent_tally_push();
-        std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);
-        if (impl_->active_rx_pool_ != nullptr) {
-            impl_->active_rx_pool_->wake();
+        {
+            std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);
+            if (impl_->active_rx_pool_ != nullptr) {
+                impl_->active_rx_pool_->wake();
+            }
+        }
+        // A Secondary has no socket of its own: wake the Primary process through its bound UDP port.
+        if (!is_primary()) {
+            if (const UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
+                send_loopback_wake(rh->bound_udp_port.load(std::memory_order_acquire), impl_->cfg_.stream_id);
+            }
         }
     }
 }

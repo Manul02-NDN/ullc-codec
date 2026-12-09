@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <new>
 #include <utility>
 #include <chrono>
 #include <cstdio>
@@ -933,6 +934,60 @@ int run_t32_chaotic_churn(const char* exe_path, uint32_t seed, int cycles, doubl
 
 } // namespace
 
+// Gate M5.2 T36 parent <-> child (`--child-obs-tally`) handshake board in a named file mapping.
+struct T36Board {
+    std::atomic<uint32_t> child_ready{0u};    // child -> parent: joined the stream as Secondary consumer
+    std::atomic<uint32_t> cut_go{0u};         // parent -> child: issue the Preview -> Program cut now
+    std::atomic<uint64_t> t_cut_ns{0ull};     // child: steady_clock (QPC) time right before `set_obs_tally_state(2)`
+    std::atomic<uint32_t> pri_stopped{0u};    // parent -> child: the Primary consumer has closed
+    std::atomic<uint32_t> takeover_port{0u};  // child: UDP port it owns after becoming Primary
+    std::atomic<uint32_t> takeover_done{0u};  // child -> parent: child is Primary now
+    std::atomic<uint32_t> release_go{0u};     // parent -> child: close the last consumer
+};
+
+// `obs64.exe` stand-in: Secondary consumer that cuts its camera to Program, then inherits the stream.
+// Exit code 21 = it was the last consumer on close (LVSP_ULLC_STOP due), 20 = not last, other = failure step.
+int run_child_obs_tally_mode(const char* board_name, uint16_t sid, const char* sfx) {
+    HANDLE hmap = ::OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, board_name);
+    if (!hmap) return 2;
+    auto* b = static_cast<T36Board*>(::MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(T36Board)));
+    if (!b) return 3;
+    auto wait_flag = [](const std::atomic<uint32_t>& f, uint64_t to_ms) {
+        const uint64_t dl = mono_ns() + to_ms * 1'000'000ULL;
+        while (f.load(std::memory_order_acquire) == 0u) {
+            if (mono_ns() > dl) return false;
+            ::Sleep(1);
+        }
+        return true;
+    };
+    UllcD3d11ReceiverEngine eng{};
+    UllcD3d11ReceiverConfig cfg{};
+    cfg.listen_port    = 0u;
+    cfg.stream_id      = sid;
+    cfg.width          = 1920u;
+    cfg.visible_height = 1080u;
+    cfg.shm_tag_suffix = sfx;
+    cfg.is_obs_host    = true;
+    if (!eng.start(cfg)) return 4;
+    if (eng.is_primary()) return 5;  // must join the parent's live stream, not open a second one
+    eng.set_obs_tally_state(1u);      // PreviewOffAir
+    b->child_ready.store(1u, std::memory_order_release);
+    if (!wait_flag(b->cut_go, 60000)) return 6;
+    b->t_cut_ns.store(mono_ns(), std::memory_order_release);
+    eng.set_obs_tally_state(2u);      // Director cuts this camera to Program in the Secondary OBS
+    if (!wait_flag(b->pri_stopped, 60000)) return 7;
+    const uint64_t dl = mono_ns() + 60'000'000'000ULL;
+    while (!eng.is_primary() && mono_ns() < dl) ::Sleep(1);
+    if (!eng.is_primary()) return 8;
+    b->takeover_port.store(eng.bound_udp_port(), std::memory_order_release);
+    b->takeover_done.store(1u, std::memory_order_release);
+    if (!wait_flag(b->release_go, 60000)) return 9;
+    const bool last = eng.stop_and_check_last_consumer();
+    ::UnmapViewOfFile(b);
+    ::CloseHandle(hmap);
+    return last ? 21 : 20;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     configure_realtime_pacer_thread();
@@ -959,6 +1014,9 @@ int main(int argc, char** argv) {
             const char* sfx = argv[i + 2];
             const int hold_ms = std::atoi(argv[i + 3]);
             return run_child_consumer_wait_mode(sid, sfx, hold_ms);
+        }
+        if (std::strcmp(argv[i], "--child-obs-tally") == 0 && i + 3 < argc) {
+            return run_child_obs_tally_mode(argv[i + 1], static_cast<uint16_t>(std::atoi(argv[i + 2])), argv[i + 3]);
         }
         if (std::strcmp(argv[i], "--coexist-monitor") == 0 && i + 1 < argc) {
             return run_coexist_monitor_mode(argv[i + 1]);
@@ -1633,6 +1691,374 @@ int main(int argc, char** argv) {
         }
         std::printf("[PASS] T29 (Multi-Consumer Refcount & Tally Promotion): 2->1 consumer kept camera live, 1->0 triggered LVSP_STOP, urgent C(t)=%.3f ms (< 1.0 ms)!\n",
                     c_lat_ms);
+    }
+
+    // Sends one closed-loop test frame (ULHI hello + 8 rANS4 batches + EW-RLC) the way T27 does.
+    auto send_test_frame = [](ConnectedDscpTransport& tx, EwRlcEncoder& fec, uint16_t sid, uint32_t fid,
+                              bool is_anc, uint32_t dst_slot, std::vector<QuantizedSuperblock>& sbs,
+                              uint16_t stride, uint16_t tail, uint8_t ep, bool p720) {
+        uint8_t hello[20]{};
+        hello[0] = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u;
+        hello[4] = static_cast<uint8_t>(sid & 0xFFu); hello[5] = static_cast<uint8_t>((sid >> 8u) & 0xFFu);
+        const uint16_t cp = tx.canonical_ctrl_port();
+        hello[6] = uint8_t(cp); hello[7] = uint8_t(cp >> 8u);
+        hello[10] = static_cast<uint8_t>(0x80u | dst_slot);
+        hello[11] = static_cast<uint8_t>(fid & 0xFFu);
+        (void)tx.send_one(hello, sizeof(hello), 48u);
+        fec.reset_frame(fid);
+        std::array<std::vector<AlfPacket>, 8> pkts;
+        std::array<std::vector<EwRlcRepairPacket>, 8> reps;
+        const uint8_t flg = is_anc ? kAlfInFlagAnchor : 0u;
+        const int eff_y = is_anc ? -1 : 32;
+        for (uint8_t b = 0u; b < 8u; ++b) {
+            const uint16_t sb0 = static_cast<uint16_t>(b * stride);
+            const uint16_t cnt = (b == 7u) ? tail : stride;
+            encode_batch_rans4_alf({&sbs[sb0], cnt}, fid, b, sb0, 112u, int16_t(eff_y), flg, 8u, pkts[b]);
+            for (auto& pkt : pkts[b]) stamp_alf_epoch_and_res(pkt, ep, p720);
+            fec.encode_batch(pkts[b], fid, sid, b, (b == 7u), reps[b]);
+        }
+        for (uint8_t b = 0u; b < 8u; ++b) {
+            for (const auto& pkt : pkts[b]) (void)tx.send_one(pkt.bytes.data(), pkt.size, 32u);
+            for (const auto& rp : reps[b])  (void)tx.send_one(rp.bytes.data(), rp.size, 32u);
+        }
+    };
+
+    // ==========================================================================
+    // 6b) Gate M5.2 T35: Dynamic Epoch, Lens & Resolution Handover on the 8-slot KMT ring
+    //     1080p ep1 -> 720p ep2 -> 720p ep3 (lens switch only) -> 1080p ep4, Primary + Secondary.
+    //     10 frames per phase rewrite all 8 ring slots: every slot must carry the current ring_generation,
+    //     epoch and size, the Secondary must open all 8 KMT textures, a delayed acquire may never hand out
+    //     a texture of the previous generation, a lens-only switch must keep the ring, 0 LSB throughout.
+    // ==========================================================================
+    {
+        constexpr uint16_t kSidT35 = 3501u;
+        const char* kSfx35 = "m52_t35";
+        UllcD3d11ReceiverEngine pri35{}, sec35{};
+        UllcD3d11ReceiverConfig c35{};
+        c35.listen_port       = 0u;
+        c35.stream_id         = kSidT35;
+        c35.width             = 1920u;
+        c35.visible_height    = 1080u;
+        c35.shm_tag_suffix    = kSfx35;
+        c35.compute_slot_hash = true;
+        if (!pri35.start(c35)) {
+            std::fprintf(stderr, "[FAIL] T35 Primary start() failed!\n");
+            return 1;
+        }
+        const uint16_t port35 = pri35.bound_udp_port();
+        UllcD3d11ReceiverConfig s35 = c35;
+        s35.compute_slot_hash = false;
+        if (!sec35.start(s35) || sec35.stats().is_primary) {
+            std::fprintf(stderr, "[FAIL] T35 Secondary start() failed or wrongly claimed Primary!\n");
+            return 1;
+        }
+        UllcSharedFrameRing ring35{};
+        if (!ring35.open(kSidT35, kSfx35) || ring35.raw_header() == nullptr) {
+            std::fprintf(stderr, "[FAIL] T35 cannot map the shared KMT ring!\n");
+            return 1;
+        }
+        ::Sleep(15);
+        ConnectedDscpTransport tx35{};
+        (void)tx35.open_connected("127.0.0.1", port35);
+        EwRlcEncoder fec35{};
+
+        struct Phase35 { uint8_t ep; bool p720; int w; int vh; int ah; int bh; uint16_t stride; uint16_t tail; bool res_change; };
+        const Phase35 phs35[4] = {
+            {1u, false, 1920, 1080, 1088, kDefaultBatchHeightPx, 540u, 300u, false},
+            {2u, true,  1280,  720,  720, 96,                    240u, 120u, true},
+            {3u, true,  1280,  720,  720, 96,                    240u, 120u, false},
+            {4u, false, 1920, 1080, 1088, kDefaultBatchHeightPx, 540u, 300u, true},
+        };
+        constexpr int kFrames35 = 10;
+        static_assert(kFrames35 > int(UllcShmRingLayout::kSlotCount), "each phase must rewrite every ring slot");
+        uint64_t sec_seq35 = 0ull;
+        uint32_t prev_gen35 = 0u, kmt_opens35 = 0u, stale_rejects35 = 0u, frames35 = 0u;
+
+        for (int p = 0; p < 4; ++p) {
+            const auto& ph = phs35[p];
+            const int tot_sb = (ph.w / 32) * (ph.ah / 16);
+            std::vector<QuantizedSuperblock> ph_sbs(static_cast<size_t>(tot_sb));
+            ReferenceSlotBank cpu_bank(ph.w, ph.ah);
+            std::array<std::vector<uint8_t>, 5> cy, ccb, ccr;
+            for (size_t sl = 0; sl < 5u; ++sl) {
+                cy[sl].assign(size_t(ph.w * ph.ah), 128u);
+                ccb[sl].assign(size_t((ph.w / 2) * (ph.ah / 2)), 128u);
+                ccr[sl].assign(size_t((ph.w / 2) * (ph.ah / 2)), 128u);
+            }
+            for (int f = 0; f < kFrames35; ++f) {
+                const bool is_anc = (f == 0);
+                const uint32_t fid = uint32_t(3500 + p * 20 + f + 1);
+                const uint64_t exp_fnv = prepare_and_reconstruct_t27_cpu_frame(
+                    ph.w, ph.ah, ph.bh, p + 7, f, ph_sbs, cpu_bank, cy, ccb, ccr);
+                const uint64_t seq_before = pri35.stats().frames_reconstructed;
+                send_test_frame(tx35, fec35, kSidT35, fid, is_anc, is_anc ? 0u : 1u, ph_sbs, ph.stride, ph.tail, ph.ep, ph.p720);
+
+                UllcSharedGpuSlot got{};
+                const uint64_t dl = mono_ns() + 3'000'000'000ULL;
+                while (mono_ns() < dl) {
+                    if (pri35.stats().frames_reconstructed > seq_before &&
+                        sec35.acquire_latest_shared_frame(sec_seq35, got) && got.protocol_frame_id == fid) {
+                        sec_seq35 = got.frame_seq;
+                        break;
+                    }
+                    ::Sleep(1);
+                }
+                if (got.protocol_frame_id != fid || int(got.width) != ph.w || int(got.height) != ph.vh) {
+                    std::fprintf(stderr, "[FAIL] T35 phase %d f=%d: Secondary did not receive the %dx%d frame!\n", p, f, ph.w, ph.vh);
+                    return 1;
+                }
+                const uint64_t gpu_fnv = pri35.stats().last_slot_fnv1a64;
+                if (gpu_fnv != exp_fnv) {
+                    std::fprintf(stderr, "[FAIL] T35 phase %d f=%d 0-LSB mismatch: GPU=0x%016llX CPU=0x%016llX\n", p, f,
+                                 static_cast<unsigned long long>(gpu_fnv), static_cast<unsigned long long>(exp_fnv));
+                    return 1;
+                }
+                ++frames35;
+                if (f == 0) {
+                    const uint32_t gen = ring35.ring_generation();
+                    if (p > 0 && ph.res_change && gen <= prev_gen35) {
+                        std::fprintf(stderr, "[FAIL] T35 phase %d: ring_generation did not advance (%u -> %u)!\n", p, prev_gen35, gen);
+                        return 1;
+                    }
+                    if (p > 0 && !ph.res_change && gen != prev_gen35) {
+                        std::fprintf(stderr, "[FAIL] T35 phase %d: lens-only epoch switch recreated the KMT ring (%u -> %u)!\n", p, prev_gen35, gen);
+                        return 1;
+                    }
+                    if (p > 0 && ph.res_change) {
+                        UllcSharedGpuSlot stale{};
+                        if (sec35.acquire_shared_frame_delayed(0ull, 2u, stale)) {
+                            std::fprintf(stderr, "[FAIL] T35 phase %d: delayed acquire returned a %ux%u texture of the old ring generation!\n",
+                                         p, stale.width, stale.height);
+                            return 1;
+                        }
+                        ++stale_rejects35;
+                    }
+                    prev_gen35 = gen;
+                }
+            }
+
+            // All 8 ring slots now belong to this phase: same generation, epoch and size, 8 distinct textures.
+            const UllcShmRingLayout* hdr = ring35.raw_header();
+            if (hdr->active_epoch_id.load(std::memory_order_acquire) != ph.ep) {
+                std::fprintf(stderr, "[FAIL] T35 phase %d: active_epoch_id=%u != %u!\n", p,
+                             unsigned(hdr->active_epoch_id.load()), unsigned(ph.ep));
+                return 1;
+            }
+            std::vector<uint64_t> handles;
+            for (size_t k = 0; k < UllcShmRingLayout::kSlotCount; ++k) {
+                const UllcSharedGpuSlot sl = hdr->slots[k];
+                const uint32_t sgen = (sl.flags >> 16u) & 0xFFFFu;
+                const uint32_t sep  = (sl.flags >> 8u) & 0xFFu;
+                if (sgen != (prev_gen35 & 0xFFFFu) || sep != ph.ep || int(sl.width) != ph.w || int(sl.height) != ph.vh) {
+                    std::fprintf(stderr, "[FAIL] T35 phase %d slot %zu: gen=%u ep=%u %ux%u (want gen=%u ep=%u %dx%d)!\n",
+                                 p, k, sgen, sep, sl.width, sl.height, prev_gen35 & 0xFFFFu, unsigned(ph.ep), ph.w, ph.vh);
+                    return 1;
+                }
+                ComPtr<ID3D11Texture2D> tex;
+                if (FAILED(consumer_dev->OpenSharedResource(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(sl.dxgi_shared_handle)),
+                                                            __uuidof(ID3D11Texture2D),
+                                                            reinterpret_cast<void**>(tex.GetAddressOf()))) || !tex) {
+                    std::fprintf(stderr, "[FAIL] T35 phase %d: Secondary cannot open KMT texture of slot %zu!\n", p, k);
+                    return 1;
+                }
+                D3D11_TEXTURE2D_DESC td{};
+                tex->GetDesc(&td);
+                if (int(td.Width) != ph.w || int(td.Height) != ph.vh) {
+                    std::fprintf(stderr, "[FAIL] T35 phase %d slot %zu: KMT texture %ux%u != %dx%d!\n", p, k, td.Width, td.Height, ph.w, ph.vh);
+                    return 1;
+                }
+                handles.push_back(sl.dxgi_shared_handle);
+                ++kmt_opens35;
+            }
+            std::sort(handles.begin(), handles.end());
+            if (std::unique(handles.begin(), handles.end()) != handles.end()) {
+                std::fprintf(stderr, "[FAIL] T35 phase %d: ring slots share a KMT texture!\n", p);
+                return 1;
+            }
+            UllcSharedGpuSlot dly{};
+            if (!sec35.acquire_shared_frame_delayed(0ull, UllcShmRingLayout::kMaxSyncDelayFrames, dly) ||
+                int(dly.width) != ph.w || int(dly.height) != ph.vh) {
+                std::fprintf(stderr, "[FAIL] T35 phase %d: %u-frame delayed acquire failed on a full ring!\n", p,
+                             UllcShmRingLayout::kMaxSyncDelayFrames);
+                return 1;
+            }
+        }
+        sec35.stop();
+        pri35.stop();
+        std::printf("[PASS] T35 (8-Slot Ring Epoch/Lens/Resolution Handover): 1080p(ep1)->720p(ep2)->720p lens(ep3)->1080p(ep4) on :%u, "
+                    "%u frames 0 LSB, %u KMT opens (8/8 per phase), ring_gen=%u, %u stale-generation acquires refused\n",
+                    unsigned(port35), frames35, kmt_opens35, prev_gen35, stale_rejects35);
+    }
+
+    // ==========================================================================
+    // 6c) Gate M5.2 T36: Multi-Consumer Refcount, Cross-Process Tally Promotion & Primary Handover
+    //     Primary = this process (LanVid Monitor role), Secondary = child process (OBS role) that cuts the
+    //     camera Preview -> Program: the Primary must send the urgent C(t) in < 1 ms. Closing the Primary is
+    //     not the last consumer; the child inherits the same UDP port, keeps reconstructing the camera with the
+    //     Program tally, and reports itself as the last consumer (-> LVSP_ULLC_STOP) when it closes.
+    // ==========================================================================
+    {
+        constexpr uint16_t kSidT36 = 3602u;
+        const char* kSfx36 = "m52_t36";
+        char board36[96]{};
+        std::snprintf(board36, sizeof(board36), "Local\\LanVidT36Board_%lu", static_cast<unsigned long>(::GetCurrentProcessId()));
+        HANDLE hb36 = ::CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(T36Board), board36);
+        auto* bd = hb36 ? static_cast<T36Board*>(::MapViewOfFile(hb36, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(T36Board))) : nullptr;
+        if (!bd) {
+            std::fprintf(stderr, "[FAIL] T36 board mapping failed\n");
+            return 1;
+        }
+        new (bd) T36Board{};
+        auto wait36 = [](const std::atomic<uint32_t>& f, uint64_t to_ms) {
+            const uint64_t dl = mono_ns() + to_ms * 1'000'000ULL;
+            while (f.load(std::memory_order_acquire) == 0u) {
+                if (mono_ns() > dl) return false;
+                ::Sleep(1);
+            }
+            return true;
+        };
+
+        UllcD3d11ReceiverEngine pri36{};
+        UllcD3d11ReceiverConfig c36{};
+        c36.listen_port    = 0u;
+        c36.stream_id      = kSidT36;
+        c36.width          = 1920u;
+        c36.visible_height = 1080u;
+        c36.shm_tag_suffix = kSfx36;
+        c36.is_obs_host    = false;  // LanVid Monitor: tally comes from the OBS consumer only
+        if (!pri36.start(c36)) {
+            std::fprintf(stderr, "[FAIL] T36 Primary start() failed!\n");
+            return 1;
+        }
+        const uint16_t port36 = pri36.bound_udp_port();
+
+        char cmd36[512]{};
+        std::snprintf(cmd36, sizeof(cmd36), "\"%s\" --child-obs-tally %s %u %s", exe_path, board36, unsigned(kSidT36), kSfx36);
+        STARTUPINFOA si36{};
+        si36.cb = sizeof(si36);
+        PROCESS_INFORMATION pi36{};
+        if (!::CreateProcessA(nullptr, cmd36, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si36, &pi36)) {
+            std::fprintf(stderr, "[FAIL] T36 spawn OBS-role child failed!\n");
+            return 1;
+        }
+        auto child_exit_code = [&]() -> DWORD {
+            DWORD ec = 0;
+            ::GetExitCodeProcess(pi36.hProcess, &ec);
+            return ec;
+        };
+        if (!wait36(bd->child_ready, 60000)) {
+            std::fprintf(stderr, "[FAIL] T36 OBS-role child never joined as Secondary (exit=%lu)!\n",
+                         static_cast<unsigned long>(child_exit_code()));
+            return 1;
+        }
+        UllcSharedFrameRing ring36{};
+        uint32_t live_consumers = 0u;
+        if (ring36.open(kSidT36, kSfx36) && ring36.raw_header()) {
+            for (const auto& pid : ring36.raw_header()->consumer_pids) live_consumers += (pid.load() != 0u) ? 1u : 0u;
+        }
+        if (live_consumers != 2u) {
+            std::fprintf(stderr, "[FAIL] T36 expected 2 registered consumers, found %u!\n", live_consumers);
+            return 1;
+        }
+
+        // Simulated camera: announce the control port, then let the Secondary OBS cut to Program.
+        ConnectedDscpTransport cam36{};
+        (void)cam36.open_connected("127.0.0.1", port36);
+        uint8_t ulhi36[20]{};
+        ulhi36[0] = 0x55u; ulhi36[1] = 0x4Cu; ulhi36[2] = 0x48u; ulhi36[3] = 0x49u;
+        ulhi36[4] = static_cast<uint8_t>(kSidT36 & 0xFFu); ulhi36[5] = static_cast<uint8_t>((kSidT36 >> 8u) & 0xFFu);
+        const uint16_t cport36 = cam36.canonical_ctrl_port();
+        ulhi36[6] = uint8_t(cport36); ulhi36[7] = uint8_t(cport36 >> 8u);
+        (void)cam36.send_one(ulhi36, sizeof(ulhi36), 48u);
+        ::Sleep(20);
+        uint8_t rx36[128]{}, dscp36 = 0u;
+        while (cam36.try_recv_ctrl(rx36, sizeof(rx36), dscp36) > 0u) {}
+
+        configure_realtime_pacer_thread();
+        bd->cut_go.store(1u, std::memory_order_release);
+        double cut_lat_ms = -1.0;
+        UllcCtrlFeedbackWire fb36{};
+        const uint64_t cut_dl = mono_ns() + 2'000'000'000ULL;
+        while (mono_ns() < cut_dl) {
+            const size_t n = cam36.try_recv_ctrl(rx36, sizeof(rx36), dscp36);
+            if (n > 0u && parse_ctrl_feedback(rx36, n, fb36) && fb36.tally_on_air == 1u) {
+                const uint64_t t_rx = mono_ns();
+                const uint64_t t_cut = bd->t_cut_ns.load(std::memory_order_acquire);
+                cut_lat_ms = (t_cut != 0ull && t_rx >= t_cut) ? double(t_rx - t_cut) * 1e-6 : -1.0;
+                break;
+            }
+        }
+        if (cut_lat_ms < 0.0 || cut_lat_ms >= 1.0 || fb36.tx_hold_delay_us != 0u) {
+            std::fprintf(stderr, "[FAIL] T36 cross-process Preview->Program C(t)=%.3f ms (must be < 1.0 ms), hold=%u us\n",
+                         cut_lat_ms, unsigned(fb36.tx_hold_delay_us));
+            return 1;
+        }
+
+        // Close the Primary: not the last consumer, so no LVSP_ULLC_STOP; the OBS child must inherit the port.
+        if (pri36.stop_and_check_last_consumer()) {
+            std::fprintf(stderr, "[FAIL] T36 closing the Primary wrongly reported the last consumer!\n");
+            return 1;
+        }
+        const uint64_t t_pri_stop = mono_ns();
+        bd->pri_stopped.store(1u, std::memory_order_release);
+        if (!wait36(bd->takeover_done, 60000)) {
+            std::fprintf(stderr, "[FAIL] T36 OBS child did not take over the stream (exit=%lu)!\n",
+                         static_cast<unsigned long>(child_exit_code()));
+            return 1;
+        }
+        const double takeover_ms = double(mono_ns() - t_pri_stop) * 1e-6;
+        if (bd->takeover_port.load() != port36) {
+            std::fprintf(stderr, "[FAIL] T36 new Primary bound :%u instead of inherited :%u!\n",
+                         unsigned(bd->takeover_port.load()), unsigned(port36));
+            return 1;
+        }
+
+        // The camera keeps streaming to the same port: the new Primary reconstructs it and acks with Program tally.
+        constexpr uint32_t kFid36 = 3601u;
+        std::vector<QuantizedSuperblock> sbs36(static_cast<size_t>(TOTAL_SB));
+        ReferenceSlotBank bank36(W, H);
+        std::array<std::vector<uint8_t>, 5> y36, cb36, cr36;
+        for (size_t sl = 0; sl < 5u; ++sl) {
+            y36[sl].assign(size_t(W * H), 128u);
+            cb36[sl].assign(size_t((W / 2) * (H / 2)), 128u);
+            cr36[sl].assign(size_t((W / 2) * (H / 2)), 128u);
+        }
+        (void)prepare_and_reconstruct_t27_cpu_frame(W, H, kDefaultBatchHeightPx, 36, 0, sbs36, bank36, y36, cb36, cr36);
+        EwRlcEncoder fec36{};
+        while (cam36.try_recv_ctrl(rx36, sizeof(rx36), dscp36) > 0u) {}
+        send_test_frame(cam36, fec36, kSidT36, kFid36, true, 0u, sbs36, 540u, 300u, 1u, false);
+        bool acked36 = false;
+        const uint64_t ack_dl = mono_ns() + 30'000'000'000ULL;
+        while (mono_ns() < ack_dl && !acked36) {
+            const size_t n = cam36.try_recv_ctrl(rx36, sizeof(rx36), dscp36);
+            if (n > 0u && parse_ctrl_feedback(rx36, n, fb36) && fb36.acked_frame_id == kFid36) {
+                acked36 = (fb36.tally_on_air == 1u);
+                if (!acked36) break;
+            } else if (n == 0u) {
+                ::Sleep(1);
+            }
+        }
+        if (!acked36) {
+            std::fprintf(stderr, "[FAIL] T36 new Primary did not ack frame %u with Program tally (on_air=%u)!\n",
+                         kFid36, unsigned(fb36.tally_on_air));
+            return 1;
+        }
+
+        bd->release_go.store(1u, std::memory_order_release);
+        (void)::WaitForSingleObject(pi36.hProcess, 60000);
+        const DWORD ec36 = child_exit_code();
+        ::CloseHandle(pi36.hThread);
+        ::CloseHandle(pi36.hProcess);
+        ::UnmapViewOfFile(bd);
+        ::CloseHandle(hb36);
+        if (ec36 != 21u) {
+            std::fprintf(stderr, "[FAIL] T36 last consumer did not report LVSP_ULLC_STOP duty (exit=%lu)!\n",
+                         static_cast<unsigned long>(ec36));
+            return 1;
+        }
+        std::printf("[PASS] T36 (Multi-Consumer Refcount & Cross-Process Tally Promotion): 2 consumers, OBS-Secondary cut -> urgent C(t)=%.3f ms "
+                    "(< 1.0 ms, hold 0), Primary close not last, OBS inherited :%u in %.2f ms and acked frame %u ON AIR, last close -> LVSP_STOP\n",
+                    cut_lat_ms, unsigned(port36), takeover_ms, kFid36);
     }
 
     // 7) Gate M6.1 T32: Chaotic Primary/Secondary Process Churn (20 cycles, random 0..200 ms, 60 fps input)
