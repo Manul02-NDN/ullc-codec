@@ -1578,7 +1578,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[FAIL] T29 spawn child consumer failed!\n");
             return 1;
         }
-        (void)::WaitForSingleObject(pi29.hProcess, 2000);
+        // Exit-code check, not a latency check: a WARP child (CI runners) spends seconds in D3D11 init + CS JIT.
+        (void)::WaitForSingleObject(pi29.hProcess, 30000);
         DWORD child_exit = 0;
         ::GetExitCodeProcess(pi29.hProcess, &child_exit);
         ::CloseHandle(pi29.hThread);
