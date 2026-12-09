@@ -34,24 +34,37 @@ jobs:
         run: glslangValidator --target-env vulkan1.1 -V bench_gpu/shaders/obmc_fdct_probe.comp -o /tmp/probe.spv
 
   macos:
-    name: macOS ARM64 (Build + Tests + No-FP Disasm + Metal Shader)
-    # `macos-26` arm64 pool (Apple Paravirtual Metal device, ninja preinstalled): since 2026-12-07 GitHub could not
-    # acquire `macos-15` arm64 runners ("not acquired by Runner of type hosted" -> cancelled after 15 min).
-    runs-on: macos-26
+    name: macOS Intel x86_64 (Build + Tests) + ARM64 No-FP Disasm (cross)
+    # Hosted macOS arm64 pools (`macos-15`, `macos-26`) have failed runner acquisition since 2026-12-07
+    # ("not acquired by Runner of type hosted", capacity constraints) -> Intel runner. arm64 normative objects are
+    # cross-compiled and disassembled; Metal T30/T34 report SKIP here (no GPU in Intel VMs) and run on Apple silicon.
+    runs-on: macos-26-intel
     timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure & Build
+      - name: Install Ninja (if missing)
+        run: command -v ninja >/dev/null 2>&1 || brew install ninja
+
+      - name: Configure & Build (x86_64)
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel "$(sysctl -n hw.ncpu)"
 
-      - name: Run Deterministic Unit & Metal Probe Smoke Tests
+      - name: Run Deterministic Unit & Metal Smoke Tests
         run: ctest --test-dir build --output-on-failure -V
 
-      - name: Verify Zero Floating-Point Instructions in Normative Objects
+      - name: Verify Zero Floating-Point Instructions (x86_64 normative objects)
         run: ./scripts/check_no_fp.sh build/CMakeFiles/ullc_normative.dir
+
+      - name: Cross-build & Verify Zero Floating-Point Instructions (arm64 normative objects)
+        run: |
+          cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build build-arm64 --target ullc_normative --parallel "$(sysctl -n hw.ncpu)"
+          ./scripts/check_no_fp.sh build-arm64/CMakeFiles/ullc_normative.dir
 
   windows:
     name: Windows x64 MSVC (Build + Tests)

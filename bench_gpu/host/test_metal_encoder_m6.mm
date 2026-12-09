@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #include "ullc/ios_live_tx.hpp"
 #include "ullc/metal_encoder.hpp"
@@ -22,6 +23,15 @@ int main(int argc, char** argv) {
             require_real_combo = true;
         } else if (std::strcmp(argv[i], "--full-selftest") == 0) {
             full_selftest = true;
+        }
+    }
+
+    // Hosted Intel macOS runners (`macos-*-intel` VMs) expose no Metal device: report SKIP (ctest code 77) instead of
+    // failing; T30/T34 parity is enforced on every host that has a GPU (Apple silicon Macs, iPhone selftest).
+    @autoreleasepool {
+        if (MTLCreateSystemDefaultDevice() == nil) {
+            std::printf("[SKIP] T30/T34: no Metal GPU device on this host.\n");
+            return 77;
         }
     }
 

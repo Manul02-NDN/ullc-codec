@@ -363,5 +363,6 @@ if(APPLE)
       NAME ullc_test_metal_m6
       COMMAND ullc_test_metal_m6 --shader "${_ULLC_METAL_SHADER_SRC}" --full-selftest
     )
+    set_tests_properties(ullc_test_metal_m6 PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
