@@ -681,53 +681,45 @@ public:
 #endif
     }
 
-    CapacityPacedTxQueue::SendResult send_one(const uint8_t* buf, size_t len, uint8_t dscp) noexcept {
-        ++syscalls_;
-#if defined(__linux__)
-        if (dscp == kLinuxDefaultDscp) {
-            const ssize_t rc = ::send(fds_[3], buf, len, 0);
-            if (rc == static_cast<ssize_t>(len)) return CapacityPacedTxQueue::SendResult::SentOk;
-        } else {
-            iovec iov{const_cast<uint8_t*>(buf), len};
-            alignas(cmsghdr) uint8_t cbuf[CMSG_SPACE(sizeof(int))]{};
-            msghdr msg{};
-            msg.msg_iov        = &iov;
-            msg.msg_iovlen     = 1;
-            msg.msg_control    = cbuf;
-            msg.msg_controllen = sizeof(cbuf);
-            cmsghdr* cm        = CMSG_FIRSTHDR(&msg);
-            cm->cmsg_level     = IPPROTO_IP;
-            cm->cmsg_type      = IP_TOS;
-            cm->cmsg_len       = CMSG_LEN(sizeof(int));
-            const int tos      = static_cast<int>(dscp) << 2;
-            std::memcpy(CMSG_DATA(cm), &tos, sizeof(int));
+    // `ECONNREFUSED` (POSIX) / `WSAECONNRESET` (Winsock) on a connected UDP socket is a pending ICMP Port Unreachable
+    // from the receiver host, e.g. during the 3..30 ms window in which a Windows receiver hands the UDP port from the
+    // old Primary to the new one. It is transient, never fatal: the failing call consumes the pending socket error,
+    // so the datagram is retried once at once; if the port is still unbound the datagram is dropped
+    // (`TransientDrop`) and the stream goes on with the next one.
+    static bool last_error_is_icmp_refused() noexcept {
+#if defined(_WIN32)
+        return ::WSAGetLastError() == WSAECONNRESET;
+#else
+        return errno == ECONNREFUSED;
+#endif
+    }
 
-            const ssize_t rc = ::sendmsg(fds_[3], &msg, 0);
-            if (rc == static_cast<ssize_t>(len)) return CapacityPacedTxQueue::SendResult::SentOk;
+    CapacityPacedTxQueue::SendResult send_one(const uint8_t* buf, size_t len, uint8_t dscp) noexcept {
+        if (send_one_raw(buf, len, dscp)) return CapacityPacedTxQueue::SendResult::SentOk;
+        if (last_error_is_icmp_refused()) {
+            ++icmp_refused_;
+            if (send_one_raw(buf, len, dscp)) return CapacityPacedTxQueue::SendResult::SentOk;
+            if (last_error_is_icmp_refused()) {
+                ++icmp_dropped_;
+                return CapacityPacedTxQueue::SendResult::TransientDrop;
+            }
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
-            return CapacityPacedTxQueue::SendResult::WouldBlock;
-        }
-        return CapacityPacedTxQueue::SendResult::FatalError;
-#elif defined(_WIN32)
-        const NativeSocket fd = fd_for_dscp(dscp);
-        const int rc = ::send(fd, reinterpret_cast<const char*>(buf), static_cast<int>(len), 0);
-        if (rc == static_cast<int>(len)) return CapacityPacedTxQueue::SendResult::SentOk;
+#if defined(_WIN32)
         const int err = ::WSAGetLastError();
         if (err == WSAEWOULDBLOCK || err == WSAENOBUFS) {
             return CapacityPacedTxQueue::SendResult::WouldBlock;
         }
-        return CapacityPacedTxQueue::SendResult::FatalError;
 #else
-        const NativeSocket fd = fd_for_dscp(dscp);
-        const ssize_t rc = ::send(fd, buf, len, 0);
-        if (rc == static_cast<ssize_t>(len)) return CapacityPacedTxQueue::SendResult::SentOk;
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
             return CapacityPacedTxQueue::SendResult::WouldBlock;
         }
-        return CapacityPacedTxQueue::SendResult::FatalError;
 #endif
+        return CapacityPacedTxQueue::SendResult::FatalError;
     }
+
+    // ICMP Port Unreachable events seen by `send_one` / `send_mixed_batch`, and datagrams dropped by them.
+    size_t icmp_refused_events() const noexcept { return icmp_refused_; }
+    size_t icmp_dropped_datagrams() const noexcept { return icmp_dropped_; }
 
     // Non-blocking poll for incoming `C(t) / NACK` feedback datagram:
     //   - Polls `fds_[3]` (`canonical_ctrl_fd()`, `CS6 / VO`) first.
@@ -806,7 +798,18 @@ public:
             }
         }
         ++syscalls_;
-        const int rc = ::sendmmsg(fds_[3], msgs, static_cast<unsigned int>(cnt), 0);
+        int rc = ::sendmmsg(fds_[3], msgs, static_cast<unsigned int>(cnt), 0);
+        if (rc < 0 && errno == ECONNREFUSED) {
+            // Pending ICMP Port Unreachable (receiver port changing hands), consumed by the failed call: retry once.
+            ++icmp_refused_;
+            ++syscalls_;
+            rc = ::sendmmsg(fds_[3], msgs, static_cast<unsigned int>(cnt), 0);
+            if (rc < 0 && errno == ECONNREFUSED) {
+                // Still unbound: drop this run (reported as sent so the pacer moves on) instead of stalling the queue.
+                icmp_dropped_ += cnt;
+                return cnt;
+            }
+        }
         if (rc > 0) return static_cast<size_t>(rc);
         if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) {
             out_would_block = true;
@@ -819,7 +822,8 @@ public:
             const size_t n = batch[i]->pkt.size;
             stamp_fn(ptr, n);
             const auto sr = send_one(ptr, n, batch[i]->dscp);
-            if (sr == CapacityPacedTxQueue::SendResult::SentOk) {
+            if (sr == CapacityPacedTxQueue::SendResult::SentOk ||
+                sr == CapacityPacedTxQueue::SendResult::TransientDrop) {
                 ++ok;
             } else {
                 if (sr == CapacityPacedTxQueue::SendResult::WouldBlock) out_would_block = true;
@@ -832,6 +836,35 @@ public:
 
 private:
     static constexpr uint8_t kLinuxDefaultDscp = 32u;
+
+    bool send_one_raw(const uint8_t* buf, size_t len, uint8_t dscp) noexcept {
+        ++syscalls_;
+#if defined(__linux__)
+        if (dscp == kLinuxDefaultDscp) {
+            return ::send(fds_[3], buf, len, 0) == static_cast<ssize_t>(len);
+        }
+        iovec iov{const_cast<uint8_t*>(buf), len};
+        alignas(cmsghdr) uint8_t cbuf[CMSG_SPACE(sizeof(int))]{};
+        msghdr msg{};
+        msg.msg_iov        = &iov;
+        msg.msg_iovlen     = 1;
+        msg.msg_control    = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        cmsghdr* cm        = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level     = IPPROTO_IP;
+        cm->cmsg_type      = IP_TOS;
+        cm->cmsg_len       = CMSG_LEN(sizeof(int));
+        const int tos      = static_cast<int>(dscp) << 2;
+        std::memcpy(CMSG_DATA(cm), &tos, sizeof(int));
+        return ::sendmsg(fds_[3], &msg, 0) == static_cast<ssize_t>(len);
+#elif defined(_WIN32)
+        const NativeSocket fd = fd_for_dscp(dscp);
+        return ::send(fd, reinterpret_cast<const char*>(buf), static_cast<int>(len), 0) == static_cast<int>(len);
+#else
+        const NativeSocket fd = fd_for_dscp(dscp);
+        return ::send(fd, buf, len, 0) == static_cast<ssize_t>(len);
+#endif
+    }
 
     static void enable_recvtos_on_ctrl(NativeSocket fd) noexcept {
 #if defined(IP_RECVTOS)
@@ -886,6 +919,8 @@ private:
     uint16_t                    ctrl_port_     = 0u;
     int                         actual_sndbuf_ = 0;
     size_t                      syscalls_      = 0u;
+    size_t                      icmp_refused_  = 0u;
+    size_t                      icmp_dropped_  = 0u;
 #if defined(_WIN32)
     HANDLE                      qos_handle_    = nullptr;
     std::array<QOS_FLOWID, 4>   qos_flows_{0, 0, 0, 0};

@@ -32,7 +32,8 @@ public:
     enum class SendResult : uint8_t {
         SentOk      = 0,
         WouldBlock  = 1, // EAGAIN / ENOBUFS backpressure from kernel socket buffer
-        FatalError  = 2
+        FatalError  = 2,
+        TransientDrop = 3  // ICMP Port Unreachable (receiver port changing hands): datagram dropped, stream goes on
     };
 
     explicit CapacityPacedTxQueue(uint64_t initial_capacity_bps = 220'000'000ULL,
@@ -151,6 +152,13 @@ public:
                         recommend_ref_excl_l2_ = true;
                     }
                     return sent_cnt;
+                }
+                if (res == SendResult::TransientDrop) {
+                    // Receiver port changing hands (ICMP Port Unreachable): drop this datagram, keep pacing the rest.
+                    credit_bytes_ -= front.pkt.size;
+                    ++icmp_dropped_pkts_;
+                    dq.pop_front();
+                    continue;
                 }
                 if (res != SendResult::SentOk) {
                     return sent_cnt;
@@ -325,6 +333,7 @@ public:
     size_t shed_l2_packets() const noexcept { return shed_l2_pkts_; }
     size_t sent_packets() const noexcept { return sent_pkts_; }
     size_t would_block_events() const noexcept { return would_block_events_; }
+    size_t icmp_dropped_packets() const noexcept { return icmp_dropped_pkts_; }
     bool   recommend_ref_excludes_l2() const noexcept { return recommend_ref_excl_l2_; }
     void   clear_ref_excludes_l2_hint() noexcept { recommend_ref_excl_l2_ = false; }
 
@@ -339,6 +348,7 @@ private:
     size_t   sent_pkts_             = 0u;
     uint64_t sent_bytes_            = 0u;
     size_t   shed_l2_pkts_          = 0u;
+    size_t   icmp_dropped_pkts_     = 0u;
     size_t   would_block_events_    = 0u;
     bool     recommend_ref_excl_l2_ = false;
     std::deque<QueuedDatagram> q_[3];

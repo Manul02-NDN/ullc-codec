@@ -1575,6 +1575,89 @@ void test_t22_connected_dscp_transport_and_ctrl_port() {
 }
 
 // =============================================================================
+// T22b: ICMP Port Unreachable during a receiver port hand-over is transient, never fatal
+// =============================================================================
+// While a Windows receiver hands its UDP port from the old Primary to the new one (3..30 ms), the host answers the
+// camera's datagrams with ICMP Port Unreachable; on a connected socket the next send()/sendmmsg() fails with
+// ECONNREFUSED (XNU / Linux) or WSAECONNRESET (Winsock). The transmitter must drop or retry and keep streaming.
+void test_t22b_icmp_port_unreachable_is_transient() {
+    ensure_winsock_initialized();
+    auto bind_loopback = [](uint16_t port) {
+        const NativeSocket fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        sockaddr_in a{};
+        a.sin_family      = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port        = htons(port);
+        if (fd == kInvalidNativeSocket || ::bind(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0) {
+            if (fd != kInvalidNativeSocket) close_native_socket(fd);
+            return kInvalidNativeSocket;
+        }
+        return fd;
+    };
+    NativeSocket rx_fd = bind_loopback(0u);
+    ULLC_CHECK(rx_fd != kInvalidNativeSocket);
+    sockaddr_in ba{};
+#if defined(_WIN32)
+    int alen = sizeof(ba);
+#else
+    socklen_t alen = sizeof(ba);
+#endif
+    ULLC_CHECK(::getsockname(rx_fd, reinterpret_cast<sockaddr*>(&ba), &alen) == 0);
+    const uint16_t rx_port = ntohs(ba.sin_port);
+
+    ConnectedDscpTransport tx{};
+    ULLC_CHECK(tx.open_connected("127.0.0.1", rx_port));
+
+    // 1) Old Primary gone: the port is unbound, loopback answers every datagram with ICMP Port Unreachable.
+    close_native_socket(rx_fd);
+    uint8_t msg[64]{};
+    size_t fatal = 0u;
+    for (int i = 0; i < 40; ++i) {
+        msg[0] = static_cast<uint8_t>(i);
+        const auto r1 = tx.send_one(msg, sizeof(msg), 32u);
+        const auto r2 = tx.send_one(msg, sizeof(msg), 48u);
+        if (r1 == CapacityPacedTxQueue::SendResult::FatalError) ++fatal;
+        if (r2 == CapacityPacedTxQueue::SendResult::FatalError) ++fatal;
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+    ULLC_CHECK(fatal == 0u);
+
+    // 2) New Primary binds the same port: the very next datagram is delivered.
+    rx_fd = bind_loopback(rx_port);
+    ULLC_CHECK(rx_fd != kInvalidNativeSocket);
+    msg[0] = 0xA5u;
+    bool delivered = false;
+    for (int i = 0; i < 4 && !delivered; ++i) {
+        const auto r = tx.send_one(msg, sizeof(msg), 32u);
+        ULLC_CHECK(r != CapacityPacedTxQueue::SendResult::FatalError);
+        uint8_t rbuf[64]{};
+        const int n = static_cast<int>(::recv(rx_fd, reinterpret_cast<char*>(rbuf), static_cast<int>(sizeof(rbuf)), 0));
+        delivered = (n == 64 && rbuf[0] == 0xA5u);
+    }
+    ULLC_CHECK(delivered);
+    close_native_socket(rx_fd);
+
+    // 3) Pacer: a TransientDrop is popped and pacing goes on with the next datagram (no head-of-line stall).
+    CapacityPacedTxQueue pacer(220'000'000ULL);
+    AlfPacket p{};
+    p.bytes[19] = pack_alf_flags(false, SubbandLayer::L0_Base, 7u, false, true);
+    p.size = 1150u;
+    const int64_t t0 = 1'000'000'000LL;
+    for (int i = 0; i < 8; ++i) pacer.enqueue(p, t0);
+    int calls = 0;
+    size_t sent = 0u;
+    for (int q = 0; q < 8 && !pacer.empty(); ++q) {
+        sent += pacer.pump_quantum(t0 + int64_t(q) * 500'000LL, [&](const uint8_t*, size_t, uint8_t) {
+            return (calls++ < 3) ? CapacityPacedTxQueue::SendResult::TransientDrop
+                                 : CapacityPacedTxQueue::SendResult::SentOk;
+        });
+    }
+    ULLC_CHECK(pacer.empty() && sent == 5u && pacer.icmp_dropped_packets() == 3u);
+    std::printf("[PASS] T22b: test_t22b_icmp_port_unreachable_is_transient (refused=%zu, dropped=%zu, 0 fatal)\n",
+                tx.icmp_refused_events(), tx.icmp_dropped_datagrams());
+}
+
+// =============================================================================
 // T23: >192-Packet Cauchy Generation Rollover (`y_i < 192` Partition Invariant) & Causal Per-Batch Recovery (`Audit §1.1`)
 // =============================================================================
 void test_t23_ew_rlc_over_192_rollover_and_causal_batch_heal() {
@@ -2624,6 +2707,7 @@ int main() {
     test_t20_gf256_cauchy_nonsingularity_and_simd_bit_exact();
     test_t21_ew_rlc_four_invariants_end_to_end();
     test_t22_connected_dscp_transport_and_ctrl_port();
+    test_t22b_icmp_port_unreachable_is_transient();
     test_t23_ew_rlc_over_192_rollover_and_causal_batch_heal();
     test_t24_one_way_delay_envelope_vs_compressed_burst_trap();
     test_t25_owner_mutex_failover_and_dxgi_shared_ring();
