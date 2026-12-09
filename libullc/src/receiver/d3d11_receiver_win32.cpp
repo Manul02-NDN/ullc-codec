@@ -15,7 +15,9 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -124,6 +126,93 @@ void send_loopback_wake(uint16_t port, uint16_t stream_id) noexcept {
     (void)::sendto(s, reinterpret_cast<const char*>(wire), int(sizeof(wire)), 0,
                    reinterpret_cast<const sockaddr*>(&dst), int(sizeof(dst)));
     (void)::closesocket(s);
+}
+
+// Process-wide book of the engines bound to each stream in THIS process. Several OBS sources may show the same
+// camera (a second "LanVid" source created for a camera that already has one). They share one PID, so:
+//  - their OBS tally is combined (the highest level wins: one source on Program keeps the camera ON AIR) and
+//    published as one value. Before, every engine rewrote its own level into the shared TDMA entry on each loop
+//    pass, the effective tally flapped thousands of times per second and the Primary sent a C(t) storm (field
+//    exam 2026-12-09: 746 logged flips, ~1000 urgent C(t)/s, camera bitrate thrashing 35M <-> 12M);
+//  - `consumer_pids[]` counts processes, so only the last local engine may unregister the PID, clear the bound
+//    port and report "last consumer" (LVSP_ULLC_STOP); the others hand over inside the process.
+class LocalStreamBook {
+public:
+    struct Change {
+        bool     attached = false;
+        uint8_t  before   = 0u;  // combined level of the stream before the call
+        uint8_t  after    = 0u;  // combined level after the call
+        size_t   left     = 0u;  // engines of this process still bound to the stream
+    };
+
+    void attach(const void* who, uint16_t sid, const std::string& sfx, uint8_t lvl) {
+        std::lock_guard<std::mutex> lk(mu_);
+        m_[who] = Entry{sid, sfx, lvl};
+    }
+
+    Change detach(const void* who) {
+        std::lock_guard<std::mutex> lk(mu_);
+        Change c{};
+        auto it = m_.find(who);
+        if (it == m_.end()) return c;
+        const Entry e = it->second;
+        c.attached = true;
+        c.before   = combined_locked(e.sid, e.sfx);
+        m_.erase(it);
+        c.after = combined_locked(e.sid, e.sfx);
+        c.left  = count_locked(e.sid, e.sfx);
+        return c;
+    }
+
+    Change set_level(const void* who, uint8_t lvl) {
+        std::lock_guard<std::mutex> lk(mu_);
+        Change c{};
+        auto it = m_.find(who);
+        if (it == m_.end()) return c;
+        c.attached        = true;
+        c.before          = combined_locked(it->second.sid, it->second.sfx);
+        it->second.level  = lvl;
+        c.after           = combined_locked(it->second.sid, it->second.sfx);
+        c.left            = count_locked(it->second.sid, it->second.sfx);
+        return c;
+    }
+
+    uint8_t combined_for(const void* who, uint8_t fallback) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = m_.find(who);
+        return (it == m_.end()) ? fallback : combined_locked(it->second.sid, it->second.sfx);
+    }
+
+private:
+    struct Entry {
+        uint16_t    sid   = 0u;
+        std::string sfx;
+        uint8_t     level = 0u;
+    };
+
+    uint8_t combined_locked(uint16_t sid, const std::string& sfx) const {
+        uint8_t mx = 0u;
+        for (const auto& kv : m_) {
+            if (kv.second.sid == sid && kv.second.sfx == sfx) mx = std::max(mx, kv.second.level);
+        }
+        return mx;
+    }
+
+    size_t count_locked(uint16_t sid, const std::string& sfx) const {
+        size_t n = 0u;
+        for (const auto& kv : m_) {
+            if (kv.second.sid == sid && kv.second.sfx == sfx) ++n;
+        }
+        return n;
+    }
+
+    mutable std::mutex                  mu_;
+    std::map<const void*, Entry>        m_;
+};
+
+LocalStreamBook& local_stream_book() {
+    static LocalStreamBook book;
+    return book;
 }
 
 } // namespace
@@ -764,6 +853,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 
     const uint32_t init_consumers = impl_->shm_ring_.register_consumer();
     impl_->consumer_registered_.store(true, std::memory_order_release);
+    local_stream_book().attach(impl_.get(), cfg.stream_id, cfg.shm_tag_suffix,
+                               impl_->local_obs_tally_.load(std::memory_order_acquire));
     if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
         uint64_t expected_t0 = 0ull;
         (void)rh->lvsp_session_start_ns.compare_exchange_strong(expected_t0, now0, std::memory_order_acq_rel);
@@ -1158,6 +1249,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 {
                     std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                     ++impl_->stats_.frames_reconstructed;
+                    if (clean_cnt < total_sb) ++impl_->stats_.frames_partial;
+                    if (cur_is_anchor) ++impl_->stats_.anchors_received;
                     if (impl_->frame_event_ != nullptr) ++impl_->stats_.frame_event_signals;
                     if (sent_c) ++impl_->stats_.ctrl_cs6_sent;
                     impl_->stats_.qos2_cs6_active     = rx_pool.qos2_active();
@@ -1293,7 +1386,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 }
             }
 
-            const uint8_t obs_lvl = impl_->local_obs_tally_.load(std::memory_order_relaxed);
+            const uint8_t obs_lvl = local_stream_book().combined_for(
+                impl_.get(), impl_->local_obs_tally_.load(std::memory_order_relaxed));
             if (impl_->cfg_.is_obs_host) {
                 impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, obs_lvl, now_ns);
             }
@@ -1576,8 +1670,22 @@ bool UllcD3d11ReceiverEngine::stop_and_check_last_consumer() {
         impl_->frame_event_ = nullptr;
     }
     bool was_last = true;
+    const LocalStreamBook::Change local = local_stream_book().detach(impl_.get());
     if (impl_->consumer_registered_.exchange(false, std::memory_order_acq_rel)) {
-        was_last = impl_->shm_ring_.unregister_consumer_and_check_last();
+        if (local.left > 0u) {
+            // Another source of this process still shows the camera: keep the PID, the port and the session; its
+            // engine takes the Primary role over in-process on the same port.
+            was_last = false;
+            if (local.after != local.before) {
+                if (impl_->cfg_.is_obs_host) {
+                    impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, local.after, mono_qpc_ns());
+                }
+                impl_->shm_ring_.request_urgent_tally_push();
+                send_loopback_wake(impl_->shm_ring_.bound_udp_port(), impl_->cfg_.stream_id);
+            }
+        } else {
+            was_last = impl_->shm_ring_.unregister_consumer_and_check_last();
+        }
         if (was_last) {
             impl_->shm_ring_.set_bound_udp_port(0u);
             if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
@@ -1598,10 +1706,14 @@ void UllcD3d11ReceiverEngine::stop() {
 
 void UllcD3d11ReceiverEngine::set_obs_tally_state(uint8_t obs_level) noexcept {
     const uint8_t prev_lvl = impl_->local_obs_tally_.exchange(obs_level, std::memory_order_acq_rel);
+    // Combined over every engine of this process bound to the same stream (see `LocalStreamBook`).
+    const LocalStreamBook::Change c = local_stream_book().set_level(impl_.get(), obs_level);
+    const uint8_t before = c.attached ? c.before : prev_lvl;
+    const uint8_t after  = c.attached ? c.after  : obs_level;
     if (impl_->cfg_.is_obs_host) {
-        impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, obs_level, mono_qpc_ns());
+        impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, after, mono_qpc_ns());
     }
-    if (obs_level != prev_lvl) {
+    if (after != before) {
         impl_->shm_ring_.request_urgent_tally_push();
         {
             std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);

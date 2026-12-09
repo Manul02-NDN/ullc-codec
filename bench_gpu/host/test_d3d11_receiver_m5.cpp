@@ -2061,6 +2061,120 @@ int main(int argc, char** argv) {
                     cut_lat_ms, unsigned(port36), takeover_ms, kFid36);
     }
 
+    // ==========================================================================
+    // 6e) Gate M5.2 T38: two OBS sources on ONE camera inside ONE process (field exam 2026-12-09).
+    //     Source A on Program, source B (same camera) in Preview: the camera must see ONE steady ON AIR tally
+    //     (no last-writer-wins flapping, no C(t) storm). Removing A (the Primary) is not the last consumer,
+    //     keeps the UDP port, drops the tally to Preview and B takes the Primary role over in-process; only
+    //     removing B reports the last consumer (LVSP_ULLC_STOP).
+    // ==========================================================================
+    {
+        constexpr uint16_t kSidT38 = 3801u;
+        UllcD3d11ReceiverConfig c38{};
+        c38.listen_port    = 0u;
+        c38.stream_id      = kSidT38;
+        c38.width          = W;
+        c38.visible_height = VH;
+        c38.shm_tag_suffix = "m52_t38";
+        c38.is_obs_host    = true;
+        auto wait_for = [](auto&& pred, uint64_t timeout_ns) {
+            const uint64_t t0 = mono_ns();
+            while (!pred()) {
+                if (mono_ns() - t0 > timeout_ns) return false;
+                ::Sleep(1);
+            }
+            return true;
+        };
+        UllcD3d11ReceiverEngine a38{};
+        UllcD3d11ReceiverEngine b38{};
+        if (!a38.start(c38) || !wait_for([&] { return a38.is_primary(); }, 5'000'000'000ULL)) {
+            std::fprintf(stderr, "[FAIL] T38 source A did not become Primary!\n");
+            return 1;
+        }
+        if (!b38.start(c38)) {
+            std::fprintf(stderr, "[FAIL] T38 source B start() failed!\n");
+            return 1;
+        }
+        ::Sleep(50);
+        const uint16_t port38 = a38.bound_udp_port();
+        if (b38.is_primary() || port38 == 0u) {
+            std::fprintf(stderr, "[FAIL] T38 roles: B primary=%d, port=%u\n", int(b38.is_primary()), unsigned(port38));
+            return 1;
+        }
+        ConnectedDscpTransport cam38{};
+        (void)cam38.open_connected("127.0.0.1", port38);
+        uint8_t hello38[20]{};
+        hello38[0] = 0x55u; hello38[1] = 0x4Cu; hello38[2] = 0x48u; hello38[3] = 0x49u;
+        hello38[4] = static_cast<uint8_t>(kSidT38 & 0xFFu); hello38[5] = static_cast<uint8_t>(kSidT38 >> 8u);
+        const uint16_t cp38 = cam38.canonical_ctrl_port();
+        hello38[6] = uint8_t(cp38); hello38[7] = uint8_t(cp38 >> 8u);
+        (void)cam38.send_one(hello38, sizeof(hello38), 48u);
+        ::Sleep(15);
+        {
+            uint8_t drain38[128]{};
+            uint8_t d38 = 0u;
+            while (cam38.try_recv_ctrl(drain38, sizeof(drain38), d38) > 0u) {}
+        }
+        a38.set_obs_tally_state(2u); // A on Program
+        b38.set_obs_tally_state(1u); // B (same camera) in Preview
+
+        UllcSharedTdmaRegistry reg38{};
+        if (!reg38.open()) {
+            std::fprintf(stderr, "[FAIL] T38 cannot open the TDMA registry!\n");
+            return 1;
+        }
+        auto reg_on_air = [&] {
+            return reg38.compute_assignment(kSidT38, mono_ns()).effective_tally == TallyState::ProgramOnAir;
+        };
+        // 300 ms observation window: the tally must stay ON AIR and the camera may get only a couple of C(t).
+        uint8_t fb38[128]{};
+        uint8_t dscp38 = 0u;
+        uint32_t fb_total = 0u, fb_off_air = 0u, reg_off_samples = 0u, reg_samples = 0u;
+        const uint64_t w0 = mono_ns();
+        while (mono_ns() - w0 < 300'000'000ULL) {
+            size_t n = 0u;
+            while ((n = cam38.try_recv_ctrl(fb38, sizeof(fb38), dscp38)) > 0u) {
+                UllcCtrlFeedbackWire fb{};
+                if (parse_ctrl_feedback(fb38, n, fb)) {
+                    ++fb_total;
+                    if (fb.tally_on_air == 0u) ++fb_off_air;
+                }
+            }
+            ++reg_samples;
+            if (!reg_on_air()) ++reg_off_samples;
+            ::Sleep(1);
+        }
+        if (fb_off_air != 0u || reg_off_samples != 0u || fb_total == 0u || fb_total > 30u) {
+            std::fprintf(stderr, "[FAIL] T38 tally flapping: %u/%u registry samples off air, %u C(t) (%u off air) in 300 ms\n",
+                         reg_off_samples, reg_samples, fb_total, fb_off_air);
+            return 1;
+        }
+
+        // Remove source A (Primary, the ON AIR one): not the last consumer, port kept, tally drops to Preview.
+        const bool a_last = a38.stop_and_check_last_consumer();
+        const bool dropped = wait_for([&] { return !reg_on_air(); }, 20'000'000ULL);
+        const bool b_took_over = wait_for([&] { return b38.is_primary(); }, 5'000'000'000ULL);
+        const uint16_t port_b = b38.bound_udp_port();
+        if (a_last || !dropped || !b_took_over || port_b != port38) {
+            std::fprintf(stderr, "[FAIL] T38 removing source A: last=%d tally_dropped=%d B_primary=%d port %u -> %u\n",
+                         int(a_last), int(dropped), int(b_took_over), unsigned(port38), unsigned(port_b));
+            return 1;
+        }
+        b38.set_obs_tally_state(2u);
+        if (!wait_for(reg_on_air, 20'000'000ULL)) {
+            std::fprintf(stderr, "[FAIL] T38 source B cut to Program did not reach the registry!\n");
+            return 1;
+        }
+        const bool b_last = b38.stop_and_check_last_consumer();
+        if (!b_last) {
+            std::fprintf(stderr, "[FAIL] T38 removing the last source did not report LVSP_ULLC_STOP duty!\n");
+            return 1;
+        }
+        std::printf("[PASS] T38 (Two OBS Sources, One Camera, One Process): steady ON AIR for 300 ms (%u C(t), 0 off air, "
+                    "%u registry samples), removing the Primary source kept :%u and handed over in-process, last source -> LVSP_STOP\n",
+                    fb_total, reg_samples, unsigned(port38));
+    }
+
     // 7) Gate M6.1 T32: Chaotic Primary/Secondary Process Churn (20 cycles, random 0..200 ms, 60 fps input)
     if (run_t32_chaotic_churn(exe_path, static_cast<uint32_t>(::GetTickCount64() | 1ull), 20, warp_adapter ? 8.0 : 1.0) != 0) return 1;
 

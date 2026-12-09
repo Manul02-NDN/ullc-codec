@@ -125,6 +125,8 @@ struct UllcD3d11ReceiverStats {
     uint64_t rx_packets                    = 0ull;
     uint64_t fec_recovered_pkts            = 0ull;
     uint64_t frames_reconstructed          = 0ull;
+    uint64_t frames_partial                = 0ull; // published with dirty SBs (clean_sbs < total_sbs): loss beyond FEC
+    uint64_t anchors_received              = 0ull;
     uint64_t ctrl_cs6_sent                 = 0ull;
     uint64_t urgent_tally_c_sent           = 0ull;
     bool     qos2_cs6_active               = false;
