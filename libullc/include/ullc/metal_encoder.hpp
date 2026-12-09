@@ -46,6 +46,17 @@ struct UllcMetalStageProfile {
     double fused_total_wall_us  = 0.0;
 };
 
+// Optional real-content frame for `profile_stages_us` (planar 1920x1088 Y + 960x544 Cb/Cr, top 1080 rows visible).
+// The caller must have seeded reference slot 0 with the previous real frame (`upload_seed_slot_yuv`).
+struct UllcMetalProfileFrame {
+    const uint8_t* y                  = nullptr;
+    const uint8_t* cb                 = nullptr;
+    const uint8_t* cr                 = nullptr;
+    uint32_t       y_stride           = 1920u;
+    uint32_t       uv_stride          = 960u;
+    uint32_t       target_frame_bytes = 72000u; // 72,917 B @ 35 Mbps / 135,417 B @ 65 Mbps (60 fps)
+};
+
 struct UllcMetalFrameInput {
     // Either `cv_pixel_buffer_420f` (zero-copy `CVPixelBufferRef` `'420f'`) OR `planar_y/cb/cr`
     void*          cv_pixel_buffer_420f = nullptr;
@@ -115,7 +126,12 @@ struct UllcT30Report {
     uint64_t             cpu_fnv1a_combo       = 0ull;
     uint64_t             metal_fnv1a_shear48   = 0ull;
     uint64_t             cpu_fnv1a_shear48     = 0ull;
-    UllcMetalStageProfile profile{};
+    UllcMetalStageProfile profile{};             // synthetic aliased pattern vs. slot 0 (chaotic-MV stress)
+    UllcMetalStageProfile profile_real35{};      // real `combo_a15` pair @ 35 Mbps (72,916 B/frame @ 60 fps)
+    UllcMetalStageProfile profile_real65{};      // real `combo_a15` pair @ 65 Mbps (135,416 B/frame @ 60 fps)
+    int                  k3_adv_cases          = 0;  // T34: adversarial MV fields checked (k3 GPU vs CPU normative)
+    int                  k3_adv_mismatching    = -1;
+    int                  k3_adv_max_err        = -1;
     std::string          summary_text{};
 };
 
@@ -177,12 +193,25 @@ public:
     uint32_t active_aligned_height() const noexcept;
 
     // Hardware `GPUEndTime - GPUStartTime` microsecond profiler across all individual kernels + dual-CB pipeline
-    UllcMetalStageProfile profile_stages_us(int warmup_iters = 12, int measure_iters = 40);
+    // Test `T34`: runs `k3_obmc_pred` alone on `cases` seeded adversarial MV fields (integer / quarter-pel /
+    // far / frame-clamped / equal-MV folding mixes, 1920x1088 .. 64x48, random intra flags & anchor) and
+    // compares residuals + cached 8-bit predictions against `ullc_normative` CPU OBMC. Returns the number
+    // of mismatching fields (0 == bit-exact); `out_max_err_lsb` receives the largest absolute error.
+    // Overwrites the current-frame planes, every reference slot and the analysis scratch buffers.
+    int verify_k3_adversarial_parity(uint32_t seed, int cases, int& out_max_err_lsb);
+
+    // `real_frame == nullptr` => synthetic aliased pattern against slot 0 (chaotic-MV stress, worst case for `k3`).
+    UllcMetalStageProfile profile_stages_us(int warmup_iters = 12, int measure_iters = 40,
+                                            const UllcMetalProfileFrame* real_frame = nullptr);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Loads the real `combo_a15` 1080p pair (2 x planar 1920x1088 Y + 960x544 Cb/Cr) from an explicit path, the
+// app bundle, Documents or the temporary directory. Returns false if not found.
+bool load_combo_a15_pair(const char* explicit_bin_path, std::vector<uint8_t>& f0_yuv_1088, std::vector<uint8_t>& f1_yuv_1088);
 
 // Executes Gate M6 Silicon Test `T30` (CVMetalTextureCache `'420f'` zero-copy unpack + `combo_a15` real camera pair
 // + `T17` +-48 px counter-shear -> verifies `max_abs_diff == 0 LSB` for ExactOBMC, E-DCT, and Deblock8x8 slot FNV-1a

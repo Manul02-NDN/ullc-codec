@@ -35,12 +35,12 @@ jobs:
 
   macos:
     name: macOS ARM64 (Build + Tests + No-FP Disasm + Metal Shader)
-    runs-on: macos-15
+    # `macos-26` arm64 pool (Apple Paravirtual Metal device, ninja preinstalled): since 2026-12-07 GitHub could not
+    # acquire `macos-15` arm64 runners ("not acquired by Runner of type hosted" -> cancelled after 15 min).
+    runs-on: macos-26
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Ninja
-        run: brew install ninja
 
       - name: Configure & Build
         run: |

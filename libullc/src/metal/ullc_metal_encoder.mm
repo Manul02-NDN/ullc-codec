@@ -721,10 +721,11 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         std::memset([impl_->buf_probe_stripes contents], 0, Impl::kProbeWords * sizeof(uint32_t));
 
         // ======================================================================
-        // Command Buffer `cb0`: `k0` -> `k1a/k1b` -> `k2` -> `k3` -> `k4` -> `k5`
+        // Command Buffer `cb0`: ONE compute encoder `k0` -> `k1a/k1b` -> `k2` -> `k3` -> `k4` -> `k5`
+        //   (concurrent dispatch type + explicit `MTLBarrierScopeBuffers` barrier between dependent passes)
         // ======================================================================
         id<MTLCommandBuffer> cb0 = [impl_->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         if (mtl_tex_y != nil && mtl_tex_uv != nil) {
             [enc0 setComputePipelineState:impl_->pso_k0_unpack];
@@ -741,6 +742,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
 
         if (!in.is_anchor_frame) {
             const uint32_t pyr_words = ((W >> 2u) * (H >> 2u)) >> 2u;
+            [enc0 memoryBarrierWithScope:MTLBarrierScopeBuffers];
             [enc0 setComputePipelineState:impl_->pso_k1a_pyr];
             [enc0 setBuffer:impl_->buf_cur_y       offset:0 atIndex:0];
             [enc0 setBuffer:impl_->buf_slot_y      offset:0 atIndex:1];
@@ -749,6 +751,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
             [enc0 dispatchThreadgroups:MTLSizeMake((pyr_words + 63u) / 64u, 1u, 1u)
                  threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
+            [enc0 memoryBarrierWithScope:MTLBarrierScopeBuffers];
             [enc0 setComputePipelineState:impl_->pso_k1b_coarse];
             [enc0 setBuffer:impl_->buf_pyr_scratch offset:0 atIndex:0];
             [enc0 setBuffer:impl_->buf_mv_scratch  offset:0 atIndex:1];
@@ -757,6 +760,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
                  threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
         }
 
+        [enc0 memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc0 setComputePipelineState:impl_->pso_k2_fine];
         [enc0 setBuffer:impl_->buf_cur_y      offset:0 atIndex:0];
         [enc0 setBuffer:impl_->buf_slot_y     offset:0 atIndex:1];
@@ -766,6 +770,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         [enc0 dispatchThreadgroups:MTLSizeMake(total_sb, 1u, 1u)
              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
+        [enc0 memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc0 setComputePipelineState:impl_->pso_k3_obmc];
         [enc0 setBuffer:impl_->buf_cur_y      offset:0 atIndex:0];
         [enc0 setBuffer:impl_->buf_cur_cb     offset:0 atIndex:1];
@@ -783,6 +788,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         [enc0 dispatchThreadgroups:MTLSizeMake(total_sb, 1u, 1u)
              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
+        [enc0 memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc0 setComputePipelineState:impl_->pso_k4_edct];
         [enc0 setBuffer:impl_->buf_res_packed   offset:0 atIndex:0];
         [enc0 setBuffer:impl_->buf_coeff_packed offset:0 atIndex:1];
@@ -790,6 +796,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         [enc0 dispatchThreadgroups:MTLSizeMake(total_sb, 1u, 1u)
              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
+        [enc0 memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc0 setComputePipelineState:impl_->pso_k5_probe];
         [enc0 setBuffer:impl_->buf_coeff_packed  offset:0 atIndex:0];
         [enc0 setBuffer:impl_->buf_probe_stripes offset:0 atIndex:1];
@@ -880,15 +887,18 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         const auto* quant_ptr = static_cast<const int32_t*>([impl_->buf_quant_packed contents]);
 
         // ======================================================================
-        // Back-to-Back Dual-Command-Buffer Subframe Execution (`cb1a` + `cb1b`):
-        //   - `cb1a` quantizes Batch 0 (`540` WGs) -> signals `MTLSharedEvent` /
-        //     `QOS_CLASS_USER_INTERACTIVE` handler to wake NEON `rans4` immediately!
-        //   - `cb1b` is committed back-to-back with ZERO GPU bubble to quantize
-        //     Batches 1..7 + run 3-pass optimistic integer slot reconstruction!
+        // Gate M6.2 subframe execution: 2 command buffers committed back-to-back
+        //   - `cb1a`: `k6` Batch 0 (540 WGs) -> `MTLSharedEvent` value `2n - 1` ->
+        //     `QOS_CLASS_USER_INTERACTIVE` listener wakes NEON `rans4` for Batch 0 immediately.
+        //   - `cb1b`: ONE command buffer `k6` Batches 1..7 -> `k7a` -> `k7b` -> `k7c` (concurrent dispatch type,
+        //     explicit `MTLBarrierScopeBuffers` barriers between `k7a`, `k7b`, `k7c`). The encoder is split exactly
+        //     once after `k6` to signal event value `2n` (events cannot be signalled inside an encoder), so the
+        //     unpack + 3-thread NEON `rans4` of Batches 1..7 overlap `k7a..k7c` on the GPU instead of waiting for
+        //     the reference-slot reconstruction. (Without a shared event: one encoder + barrier, wait for `cb1b`.)
         // ======================================================================
         id<MTLCommandBuffer> cb1a = [impl_->queue commandBuffer];
         id<MTLCommandBuffer> cb1b = [impl_->queue commandBuffer];
-        id<MTLCommandBuffer> cb1c = [impl_->queue commandBuffer];
+        const bool has_event = (impl_->b0_shared_event != nil) && (impl_->event_listener != nil);
 
         {
             id<MTLComputeCommandEncoder> enc1a = [cb1a computeCommandEncoder];
@@ -901,8 +911,10 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
             [enc1a endEncoding];
         }
 
-        const uint64_t b0_sig_val = ++impl_->b0_event_counter;
-        if (impl_->b0_shared_event) {
+        const uint64_t b0_sig_val   = impl_->b0_event_counter + 1u;
+        const uint64_t rest_sig_val = impl_->b0_event_counter + 2u;
+        impl_->b0_event_counter += 2u;
+        if (has_event) {
             [cb1a encodeSignalEvent:impl_->b0_shared_event value:b0_sig_val];
         }
 
@@ -923,7 +935,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
                 (*p_user_cb)(std::span<const QuantizedSuperblock>(sbs_base, batch0_sbs), solved_delta_q4);
                 dispatch_semaphore_signal(b0_cb_sem);
             };
-            if (impl_->b0_shared_event && impl_->event_listener) {
+            if (has_event) {
                 [impl_->b0_shared_event notifyListener:impl_->event_listener
                                                atValue:b0_sig_val
                                                  block:^(id<MTLSharedEvent>, uint64_t) {
@@ -940,8 +952,12 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
             }];
         }
 
+        // Always split when the event exists: even without a consumer, the CPU unpack of Batches 1..7 (~130 us on
+        // M1 Pro) then overlaps `k7` instead of trailing it (single-encoder `cb1b` measured +140 us wall).
+        const bool           split_rest = has_event;
+        dispatch_semaphore_t rest_sem   = split_rest ? dispatch_semaphore_create(0) : nullptr;
         {
-            id<MTLComputeCommandEncoder> enc1b = [cb1b computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc1b = [cb1b computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             if (rest_sbs > 0u) {
                 [enc1b setComputePipelineState:impl_->pso_k6_quant];
                 [enc1b setBuffer:impl_->buf_coeff_packed offset:0 atIndex:0];
@@ -950,53 +966,63 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
                 [enc1b dispatchThreadgroups:MTLSizeMake(rest_sbs, 1u, 1u)
                       threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
             }
-            [enc1b endEncoding];
-        }
+            if (split_rest) {
+                [enc1b endEncoding];
+                [cb1b encodeSignalEvent:impl_->b0_shared_event value:rest_sig_val];
+                dispatch_semaphore_t sem = rest_sem;
+                [impl_->b0_shared_event notifyListener:impl_->event_listener
+                                               atValue:rest_sig_val
+                                                 block:^(id<MTLSharedEvent>, uint64_t) {
+                                                     dispatch_semaphore_signal(sem);
+                                                 }];
+                enc1b = [cb1b computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            } else {
+                [enc1b memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
 
-        {
-            id<MTLComputeCommandEncoder> enc1c = [cb1c computeCommandEncoder];
             // Pass 1: Dequant + Col->Row IDCT + cached 8-bit ExactOBMC -> `scratch_y/cb/cr`
-            [enc1c setComputePipelineState:impl_->pso_k7a_recon];
-            [enc1c setBuffer:impl_->buf_quant_packed offset:0 atIndex:0];
-            [enc1c setBuffer:impl_->buf_sb_meta      offset:0 atIndex:1];
-            [enc1c setBuffer:impl_->buf_slot_y       offset:0 atIndex:2];
-            [enc1c setBuffer:impl_->buf_slot_cb      offset:0 atIndex:3];
-            [enc1c setBuffer:impl_->buf_slot_cr      offset:0 atIndex:4];
-            [enc1c setBuffer:impl_->buf_scratch_y    offset:0 atIndex:5];
-            [enc1c setBuffer:impl_->buf_scratch_cb   offset:0 atIndex:6];
-            [enc1c setBuffer:impl_->buf_scratch_cr   offset:0 atIndex:7];
-            [enc1c setBuffer:impl_->buf_recon_params offset:0 atIndex:8];
-            [enc1c dispatchThreadgroups:MTLSizeMake(sb_cols, sb_rows, 1u)
+            [enc1b setComputePipelineState:impl_->pso_k7a_recon];
+            [enc1b setBuffer:impl_->buf_quant_packed offset:0 atIndex:0];
+            [enc1b setBuffer:impl_->buf_sb_meta      offset:0 atIndex:1];
+            [enc1b setBuffer:impl_->buf_slot_y       offset:0 atIndex:2];
+            [enc1b setBuffer:impl_->buf_slot_cb      offset:0 atIndex:3];
+            [enc1b setBuffer:impl_->buf_slot_cr      offset:0 atIndex:4];
+            [enc1b setBuffer:impl_->buf_scratch_y    offset:0 atIndex:5];
+            [enc1b setBuffer:impl_->buf_scratch_cb   offset:0 atIndex:6];
+            [enc1b setBuffer:impl_->buf_scratch_cr   offset:0 atIndex:7];
+            [enc1b setBuffer:impl_->buf_recon_params offset:0 atIndex:8];
+            [enc1b dispatchThreadgroups:MTLSizeMake(sb_cols, sb_rows, 1u)
                   threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
             // Pass 2 (strictly FIRST deblock): Vertical 8x8 edges `x = 8, 16, ..., W - 8`
-            [enc1c setComputePipelineState:impl_->pso_k7b_deb_v];
-            [enc1c setBuffer:impl_->buf_sb_meta      offset:0 atIndex:0];
-            [enc1c setBuffer:impl_->buf_scratch_y    offset:0 atIndex:1];
-            [enc1c setBuffer:impl_->buf_recon_params offset:0 atIndex:2];
-            [enc1c dispatchThreadgroups:MTLSizeMake((H + 63u) / 64u, (W / 8u) - 1u, 1u)
+            [enc1b memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc1b setComputePipelineState:impl_->pso_k7b_deb_v];
+            [enc1b setBuffer:impl_->buf_sb_meta      offset:0 atIndex:0];
+            [enc1b setBuffer:impl_->buf_scratch_y    offset:0 atIndex:1];
+            [enc1b setBuffer:impl_->buf_recon_params offset:0 atIndex:2];
+            [enc1b dispatchThreadgroups:MTLSizeMake((H + 63u) / 64u, (W / 8u) - 1u, 1u)
                   threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
             // Pass 3 (strictly SECOND deblock + commit): Horizontal 8x8 edges `y = 8, 16, ..., H - 8` -> `SlotBank[dst_slot]`
-            [enc1c setComputePipelineState:impl_->pso_k7c_deb_h];
-            [enc1c setBuffer:impl_->buf_sb_meta      offset:0 atIndex:0];
-            [enc1c setBuffer:impl_->buf_scratch_y    offset:0 atIndex:1];
-            [enc1c setBuffer:impl_->buf_scratch_cb   offset:0 atIndex:2];
-            [enc1c setBuffer:impl_->buf_scratch_cr   offset:0 atIndex:3];
-            [enc1c setBuffer:impl_->buf_slot_y       offset:0 atIndex:4];
-            [enc1c setBuffer:impl_->buf_slot_cb      offset:0 atIndex:5];
-            [enc1c setBuffer:impl_->buf_slot_cr      offset:0 atIndex:6];
-            [enc1c setBuffer:impl_->buf_recon_params offset:0 atIndex:7];
-            [enc1c dispatchThreadgroups:MTLSizeMake((W + 63u) / 64u, (H / 8u) - 1u, 1u)
+            [enc1b memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc1b setComputePipelineState:impl_->pso_k7c_deb_h];
+            [enc1b setBuffer:impl_->buf_sb_meta      offset:0 atIndex:0];
+            [enc1b setBuffer:impl_->buf_scratch_y    offset:0 atIndex:1];
+            [enc1b setBuffer:impl_->buf_scratch_cb   offset:0 atIndex:2];
+            [enc1b setBuffer:impl_->buf_scratch_cr   offset:0 atIndex:3];
+            [enc1b setBuffer:impl_->buf_slot_y       offset:0 atIndex:4];
+            [enc1b setBuffer:impl_->buf_slot_cb      offset:0 atIndex:5];
+            [enc1b setBuffer:impl_->buf_slot_cr      offset:0 atIndex:6];
+            [enc1b setBuffer:impl_->buf_recon_params offset:0 atIndex:7];
+            [enc1b dispatchThreadgroups:MTLSizeMake((W + 63u) / 64u, (H / 8u) - 1u, 1u)
                   threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
-            [enc1c endEncoding];
+            [enc1b endEncoding];
         }
 
-        // Commit `cb1a`, `cb1b`, and `cb1c` back-to-back into the single hardware queue (0 us GPU idle gap!)
+        // Commit `cb1a` and `cb1b` back-to-back into the single hardware queue (0 us GPU idle gap!)
         [cb1a commit];
         [cb1b commit];
-        [cb1c commit];
 
         [cb1a waitUntilCompleted];
         if (!in.on_batch0_ready) {
@@ -1005,16 +1031,20 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
             dispatch_semaphore_wait(b0_cb_sem, DISPATCH_TIME_FOREVER);
         }
 
-        [cb1b waitUntilCompleted];
+        if (split_rest) {
+            dispatch_semaphore_wait(rest_sem, DISPATCH_TIME_FOREVER);   // `k6` Batches 1..7 done, `k7` still running
+        } else {
+            [cb1b waitUntilCompleted];
+        }
         if (rest_sbs > 0u) {
             unpack_sbs_range(meta_ptr, quant_ptr, batch0_sbs, rest_sbs, out_frame_sbs.data() + batch0_sbs);
         }
-        // Run 3-thread NEON `rans4` + UDP dispatch of Batches 1..7 on CPU in parallel while `cb1c` (`k7`) finishes on GPU!
+        // Run 3-thread NEON `rans4` + UDP dispatch of Batches 1..7 on CPU in parallel while `k7a..k7c` finish on GPU!
         if (in.on_rest_ready) {
             in.on_rest_ready(std::span<const QuantizedSuperblock>(out_frame_sbs.data(), total_sb), solved_delta_q4);
         }
 
-        [cb1c waitUntilCompleted];
+        [cb1b waitUntilCompleted];
 
         const uint64_t t_wall1 = metal_mono_ns();
         const uint64_t b0_ns   = b0_ready_ns.load(std::memory_order_acquire);
@@ -1022,8 +1052,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         // Public Apple GPU hardware tachometer (`GPUEndTime - GPUStartTime`, zero root/private SPI!)
         const double cb0_us  = (cb0.GPUEndTime  > cb0.GPUStartTime)  ? ((cb0.GPUEndTime  - cb0.GPUStartTime)  * 1e6) : 0.0;
         const double cb1a_us = (cb1a.GPUEndTime > cb1a.GPUStartTime) ? ((cb1a.GPUEndTime - cb1a.GPUStartTime) * 1e6) : 0.0;
-        const double cb1b_us = ((cb1b.GPUEndTime > cb1b.GPUStartTime) ? ((cb1b.GPUEndTime - cb1b.GPUStartTime) * 1e6) : 0.0)
-                             + ((cb1c.GPUEndTime > cb1c.GPUStartTime) ? ((cb1c.GPUEndTime - cb1c.GPUStartTime) * 1e6) : 0.0);
+        const double cb1b_us = (cb1b.GPUEndTime > cb1b.GPUStartTime) ? ((cb1b.GPUEndTime - cb1b.GPUStartTime) * 1e6) : 0.0;
         const double tot_gpu = cb0_us + cb1a_us + cb1b_us;
         if (tot_gpu > 10.0) {
             impl_->ema_gpu_us = 0.85 * impl_->ema_gpu_us + 0.15 * tot_gpu;
@@ -1031,8 +1060,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
 
         out_stats.ok                     = (cb0.status  == MTLCommandBufferStatusCompleted &&
                                             cb1a.status == MTLCommandBufferStatusCompleted &&
-                                            cb1b.status == MTLCommandBufferStatusCompleted &&
-                                            cb1c.status == MTLCommandBufferStatusCompleted);
+                                            cb1b.status == MTLCommandBufferStatusCompleted);
         out_stats.solved_delta_q4        = solved_delta_q4;
         out_stats.probe_sub_shift        = sub_shift;
         out_stats.auto_thermal_throttled = impl_->auto_q8_hysteresis;
@@ -1089,7 +1117,171 @@ std::span<const int32_t> UllcMetalEncoder::last_mv_scratch() const noexcept {
     return {static_cast<const int32_t*>([impl_->buf_mv_scratch contents]), size_t(impl_->cur_total_sb) * 3u};
 }
 
-UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int measure_iters) {
+int UllcMetalEncoder::verify_k3_adversarial_parity(uint32_t seed, int cases, int& out_max_err_lsb) {
+    out_max_err_lsb = -1;
+    if (!is_ready() || cases <= 0) return -1;
+
+    struct Dims { uint32_t w, h; };
+    static constexpr Dims kDims[4] = {{1920u, 1088u}, {1280u, 720u}, {256u, 128u}, {64u, 48u}};
+    uint32_t rng = seed ? seed : 0x9E3779B9u;
+    auto next = [&rng]() noexcept -> uint32_t {        // xorshift32
+        rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u;
+        return rng;
+    };
+    auto rnd_range = [&](int lo, int hi) noexcept -> int {  // inclusive
+        return lo + int(next() % uint32_t(hi - lo + 1));
+    };
+
+    int mismatching = 0;
+    int max_err     = 0;
+    @autoreleasepool {
+        for (int c = 0; c < cases; ++c) {
+            const Dims     d        = kDims[size_t(c) % 4u];
+            const uint32_t W        = d.w, H = d.h, CW = W / 2u, CH = H / 2u;
+            const uint32_t sb_cols  = W / 32u, sb_rows = H / 16u, total_sb = sb_cols * sb_rows;
+            const uint32_t mv_cols  = sb_cols * 2u;
+            const int      dist     = (c / 4) % 6;
+            const uint32_t ref_slot = next() % kReferenceSlotCount;
+            const bool     anchor   = (c % 23) == 22;
+            if (W > impl_->max_width || H > impl_->max_aligned_height) continue;
+
+            auto* cur_y  = static_cast<uint8_t*>([impl_->buf_cur_y contents]);
+            auto* cur_cb = static_cast<uint8_t*>([impl_->buf_cur_cb contents]);
+            auto* cur_cr = static_cast<uint8_t*>([impl_->buf_cur_cr contents]);
+            auto* ref_y  = static_cast<uint8_t*>([impl_->buf_slot_y contents])  + size_t(ref_slot) * W * H;
+            auto* ref_cb = static_cast<uint8_t*>([impl_->buf_slot_cb contents]) + size_t(ref_slot) * CW * CH;
+            auto* ref_cr = static_cast<uint8_t*>([impl_->buf_slot_cr contents]) + size_t(ref_slot) * CW * CH;
+            const bool smooth = (c & 1) != 0;
+            for (uint32_t i = 0; i < W * H; ++i) {
+                cur_y[i] = static_cast<uint8_t>(next());
+                ref_y[i] = smooth ? static_cast<uint8_t>((i * 7u + (i / W) * 13u + (next() % 9u)) & 255u)
+                                  : static_cast<uint8_t>(next());
+            }
+            for (uint32_t i = 0; i < CW * CH; ++i) {
+                cur_cb[i] = static_cast<uint8_t>(next());
+                cur_cr[i] = static_cast<uint8_t>(next());
+                ref_cb[i] = static_cast<uint8_t>(next());
+                ref_cr[i] = static_cast<uint8_t>(next());
+            }
+
+            // 16x16-block quarter-pel MV field (`mv_scratch[total_sb + by16 * mv_cols + bx16]`)
+            std::vector<int16_t> mvx(size_t(mv_cols) * sb_rows), mvy(size_t(mv_cols) * sb_rows);
+            for (size_t i = 0; i < mvx.size(); ++i) {
+                int vx = 0, vy = 0;
+                switch (dist) {
+                    case 0: vx = rnd_range(-4, 4) * 4; vy = rnd_range(-4, 4) * 4;              // integer-pel, coherent
+                            if (i > 0 && (next() % 3u) == 0u) { vx = mvx[i - 1]; vy = mvy[i - 1]; }
+                            break;
+                    case 1: vx = rnd_range(-64, 64); vy = rnd_range(-64, 64); break;             // quarter-pel +-16 px
+                    case 2: vx = rnd_range(-600, 600); vy = rnd_range(-600, 600); break;         // far: frame clamps
+                    case 3: { static constexpr int16_t kSet[4][2] = {{0, 0}, {5, -3}, {-17, 11}, {64, -48}};
+                              const uint32_t k = next() % 4u; vx = kSet[k][0]; vy = kSet[k][1]; break; }  // folding mix
+                    case 4: vx = rnd_range(-1000, 1000); vy = rnd_range(-100, 100);              // edge-heavy
+                            if (next() & 1u) vx = (vx / 4) * 4;
+                            break;
+                    default: vx = rnd_range(-16, 16); vy = rnd_range(-16, 16); break;            // small quarter-pel
+                }
+                mvx[i] = static_cast<int16_t>(vx);
+                mvy[i] = static_cast<int16_t>(vy);
+            }
+            auto* mv   = static_cast<int32_t*>([impl_->buf_mv_scratch contents]);
+            auto* meta = static_cast<SbMetaCpu*>([impl_->buf_sb_meta contents]);
+            auto pack  = [](int lo, int hi) noexcept { return int32_t((uint32_t(lo) & 0xFFFFu) | (uint32_t(hi) << 16u)); };
+            for (size_t i = 0; i < mvx.size(); ++i) mv[total_sb + i] = pack(mvx[i], mvy[i]);
+            std::vector<uint8_t> intra(total_sb, 0u);
+            for (uint32_t sb = 0; sb < total_sb; ++sb) {
+                const size_t a = size_t(sb / sb_cols) * mv_cols + size_t(sb % sb_cols) * 2u;
+                mv[sb] = pack((mvx[a] + mvx[a + 1]) >> 3, (mvy[a] + mvy[a + 1]) >> 3);
+                intra[sb] = ((next() % 11u) == 0u) ? 1u : 0u;
+                meta[sb] = SbMetaCpu{mv[total_sb + a], mv[total_sb + a + 1], int32_t(intra[sb]), 0};
+            }
+
+            auto* prm = static_cast<MetalAnalysisParamsCpu*>([impl_->buf_params_cb0 contents]);
+            std::memset(prm, 0, sizeof(MetalAnalysisParamsCpu));
+            prm->width = W; prm->height = H; prm->visible_height = H; prm->src_width = W; prm->src_height = H;
+            prm->sb_cols = sb_cols; prm->sb_rows = sb_rows; prm->total_sb = total_sb;
+            prm->ref_slot = ref_slot; prm->dst_slot = (ref_slot + 1u) % kReferenceSlotCount;
+            prm->is_anchor_frame = anchor ? 1u : 0u; prm->gmc_identity = 1u;
+
+            id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:impl_->pso_k3_obmc];
+            id<MTLBuffer> binds[13] = {impl_->buf_cur_y, impl_->buf_cur_cb, impl_->buf_cur_cr,
+                                       impl_->buf_slot_y, impl_->buf_slot_cb, impl_->buf_slot_cr,
+                                       impl_->buf_mv_scratch, impl_->buf_sb_meta, impl_->buf_res_packed,
+                                       impl_->buf_scratch_y, impl_->buf_scratch_cb, impl_->buf_scratch_cr,
+                                       impl_->buf_params_cb0};
+            for (NSUInteger k = 0; k < 13u; ++k) [enc setBuffer:binds[k] offset:0 atIndex:k];
+            [enc dispatchThreadgroups:MTLSizeMake(total_sb, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) { ++mismatching; max_err = 255; continue; }
+
+            const auto* g_res = static_cast<const int16_t*>([impl_->buf_res_packed contents]);
+            const auto* g_py  = static_cast<const uint8_t*>([impl_->buf_scratch_y contents]);
+            const auto* g_pcb = static_cast<const uint8_t*>([impl_->buf_scratch_cb contents]);
+            const auto* g_pcr = static_cast<const uint8_t*>([impl_->buf_scratch_cr contents]);
+            auto mv16 = [&](int bx16, int by16, int16_t out[2]) {
+                const size_t i = size_t(std::clamp(by16, 0, int(sb_rows) - 1)) * mv_cols + size_t(std::clamp(bx16, 0, int(mv_cols) - 1));
+                out[0] = mvx[i]; out[1] = mvy[i];
+            };
+            int case_err = 0;
+            for (uint32_t sb = 0; sb < total_sb; ++sb) {
+                const int  sbx = int(sb % sb_cols), sby = int(sb / sb_cols);
+                const bool is_intra = (intra[sb] != 0u) || anchor;
+                uint8_t pred_y[16 * 32];
+                std::memset(pred_y, 128, sizeof(pred_y));
+                if (!is_intra) {
+                    for (int sub = 0; sub < 2; ++sub) {
+                        int16_t mc[2], ml[2], mr[2], mt[2], mb[2];
+                        mv16(sbx * 2 + sub, sby, mc);     mv16(sbx * 2 + sub - 1, sby, ml);
+                        mv16(sbx * 2 + sub + 1, sby, mr); mv16(sbx * 2 + sub, sby - 1, mt);
+                        mv16(sbx * 2 + sub, sby + 1, mb);
+                        obmc_luma_block_16x16_14b(ref_y, int(W), int(H), int(W), sbx * 32 + sub * 16, sby * 16,
+                                                  0, 0, nullptr, nullptr, mc, ml, mr, mt, mb, true, pred_y + sub * 16, 32);
+                    }
+                }
+                const int16_t* gr = g_res + size_t(sb) * 768u;
+                for (int ly = 0; ly < 16; ++ly) {
+                    for (int lx = 0; lx < 32; ++lx) {
+                        const size_t gi  = size_t(sby * 16 + ly) * W + size_t(sbx * 32 + lx);
+                        const int    pr  = int(pred_y[ly * 32 + lx]);
+                        const int    blk = (ly >> 3) * 4 + (lx >> 3);
+                        case_err = std::max(case_err, std::abs(pr - int(g_py[gi])));
+                        case_err = std::max(case_err, std::abs((int(cur_y[gi]) - pr) - int(gr[blk * 64 + (ly & 7) * 8 + (lx & 7)])));
+                    }
+                }
+                for (int buv = 0; buv < 4; ++buv) {
+                    const int  sub   = buv & 1;
+                    const bool is_cr = buv >= 2;
+                    int16_t m[2] = {0, 0};
+                    if (!is_intra) mv16(sbx * 2 + sub, sby, m);
+                    const uint8_t* rp = is_cr ? ref_cr : ref_cb;
+                    const uint8_t* cp = is_cr ? cur_cr : cur_cb;
+                    const uint8_t* gp = is_cr ? g_pcr : g_pcb;
+                    for (int r = 0; r < 8; ++r) {
+                        for (int q = 0; q < 8; ++q) {
+                            const int cx = sbx * 16 + sub * 8 + q, cy = sby * 8 + r;
+                            const int pr = is_intra ? 128 : std::clamp<int>(
+                                (sample_4tap_catmull_q4_s6(rp, int(CW), int(CH), int(CW), (cx << 4) + m[0] * 2, (cy << 4) + m[1] * 2) + 32) >> 6, 0, 255);
+                            const size_t gi = size_t(cy) * CW + size_t(cx);
+                            case_err = std::max(case_err, std::abs(pr - int(gp[gi])));
+                            case_err = std::max(case_err, std::abs((int(cp[gi]) - pr) - int(gr[(8 + buv) * 64 + r * 8 + q])));
+                        }
+                    }
+                }
+            }
+            if (case_err != 0) ++mismatching;
+            max_err = std::max(max_err, case_err);
+        }
+    }
+    out_max_err_lsb = max_err;
+    return mismatching;
+}
+
+UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int measure_iters,
+                                                          const UllcMetalProfileFrame* real_frame) {
     UllcMetalStageProfile prof{};
     if (!is_ready()) return prof;
 
@@ -1112,15 +1304,30 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
         auto* puv = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pix, 1));
         const size_t sy  = CVPixelBufferGetBytesPerRowOfPlane(pix, 0);
         const size_t suv = CVPixelBufferGetBytesPerRowOfPlane(pix, 1);
-        for (uint32_t y = 0; y < vis_H; ++y) {
-            for (uint32_t x = 0; x < W; ++x) {
-                py[y * sy + x] = static_cast<uint8_t>(40 + ((x * 13 + y * 9 + (x ^ y)) % 175));
+        const bool use_real = real_frame && real_frame->y && real_frame->cb && real_frame->cr;
+        if (use_real) {
+            for (uint32_t y = 0; y < vis_H; ++y) {
+                std::memcpy(py + y * sy, real_frame->y + size_t(y) * real_frame->y_stride, W);
             }
-        }
-        for (uint32_t y = 0; y < vis_H / 2u; ++y) {
-            for (uint32_t x = 0; x < W / 2u; ++x) {
-                puv[y * suv + x * 2 + 0] = static_cast<uint8_t>(112 + ((x + y) & 31));
-                puv[y * suv + x * 2 + 1] = static_cast<uint8_t>(140 - ((x ^ y) & 31));
+            for (uint32_t y = 0; y < vis_H / 2u; ++y) {
+                const uint8_t* scb = real_frame->cb + size_t(y) * real_frame->uv_stride;
+                const uint8_t* scr = real_frame->cr + size_t(y) * real_frame->uv_stride;
+                for (uint32_t x = 0; x < W / 2u; ++x) {
+                    puv[y * suv + x * 2 + 0] = scb[x];
+                    puv[y * suv + x * 2 + 1] = scr[x];
+                }
+            }
+        } else {
+            for (uint32_t y = 0; y < vis_H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    py[y * sy + x] = static_cast<uint8_t>(40 + ((x * 13 + y * 9 + (x ^ y)) % 175));
+                }
+            }
+            for (uint32_t y = 0; y < vis_H / 2u; ++y) {
+                for (uint32_t x = 0; x < W / 2u; ++x) {
+                    puv[y * suv + x * 2 + 0] = static_cast<uint8_t>(112 + ((x + y) & 31));
+                    puv[y * suv + x * 2 + 1] = static_cast<uint8_t>(140 - ((x ^ y) & 31));
+                }
             }
         }
         CVPixelBufferUnlockBaseAddress(pix, 0);
@@ -1134,7 +1341,7 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
         fin.ref_slot              = 0u;
         fin.is_anchor_frame       = false;
         fin.ref_excludes_l2       = true;
-        fin.target_frame_bytes    = 72000u;
+        fin.target_frame_bytes    = use_real ? real_frame->target_frame_bytes : 72000u;
 
         std::vector<QuantizedSuperblock> sbs;
         UllcMetalFrameOutput fout{};
@@ -1608,6 +1815,10 @@ bool try_load_combo_a15_pair(const char* explicit_bin_path,
 
 } // namespace
 
+bool load_combo_a15_pair(const char* explicit_bin_path, std::vector<uint8_t>& f0_yuv_1088, std::vector<uint8_t>& f1_yuv_1088) {
+    return try_load_combo_a15_pair(explicit_bin_path, f0_yuv_1088, f1_yuv_1088);
+}
+
 UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
                                    const char* metal_shader_path)
 {
@@ -1865,6 +2076,21 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
         // 3) Measure full 1920x1080 hardware microsecond per-stage GPU profile
         // ----------------------------------------------------------------------
         rep.profile = enc.profile_stages_us(10, 30);
+        {
+            // Real-content profiles: slot 0 still holds `f0`, `f1` is the current frame (combo_a15 pair).
+            UllcMetalProfileFrame rf{};
+            rf.y = f1_y; rf.cb = f1_cb; rf.cr = f1_cr; rf.y_stride = W; rf.uv_stride = CW;
+            rf.target_frame_bytes = 35'000'000u / (60u * 8u);   // 72,916 B
+            rep.profile_real35 = enc.profile_stages_us(10, 30, &rf);
+            rf.target_frame_bytes = 65'000'000u / (60u * 8u);   // 135,416 B
+            rep.profile_real65 = enc.profile_stages_us(10, 30, &rf);
+        }
+
+        // ----------------------------------------------------------------------
+        // 4) `T34`: adversarial `k3_obmc_pred` MV fields vs. CPU normative OBMC (overwrites all slots!)
+        // ----------------------------------------------------------------------
+        rep.k3_adv_cases       = 48;
+        rep.k3_adv_mismatching = enc.verify_k3_adversarial_parity(0xC0FFEE11u, rep.k3_adv_cases, rep.k3_adv_max_err);
 
         rep.passed = (rep.max_err_unpack_420f   == 0) &&
                      (rep.max_err_obmc_combo    == 0) &&
@@ -1874,9 +2100,11 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
                      (rep.max_err_obmc_shear48  == 0) &&
                      (rep.max_err_recon_shear48 == 0) &&
                      (rep.metal_fnv1a_shear48   == rep.cpu_fnv1a_shear48) &&
-                     shear_mv_lock_ok;
+                     shear_mv_lock_ok &&
+                     (rep.k3_adv_mismatching    == 0) &&
+                     (rep.k3_adv_max_err        == 0);
 
-        char buf[1536]{};
+        char buf[3072]{};
         std::snprintf(
             buf, sizeof(buf),
             "[%s] T30 Silicon Parity & Profile on '%s' (simdWidth=%u, Apple7=%d, real_combo_a15=%d)\n"
@@ -1888,7 +2116,10 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
             "    k0_unpack_420f   = %7.1f us | k1_pyr4_coarse_me = %7.1f us | k2_me_fine      = %7.1f us\n"
             "    k3_obmc_pred     = %7.1f us | k4_edct_only      = %7.1f us | k5_probe_1/4    = %7.1f us (1/8: %.1f us)\n"
             "    k6_quant_b0(540) = %7.1f us | k6_quant_rest     = %7.1f us | k7_recon_deblock= %7.1f us\n"
-            "    Fused Dual-CB    : cb0=%.1f us + cb1a=%.1f us + cb1b=%.1f us => total_gpu=%.1f us (b0_wall=%.1f us, total_wall=%.1f us)",
+            "    Fused Dual-CB    : cb0=%.1f us + cb1a=%.1f us + cb1b=%.1f us => total_gpu=%.1f us (b0_wall=%.1f us, total_wall=%.1f us)\n"
+            "  1080p real combo_a15 @ 35 Mbps (72,916 B): k3=%.1f us | k4=%.1f us | k6_rest=%.1f us | k7=%.1f us => total_gpu=%.1f us (total_wall=%.1f us)\n"
+            "  1080p real combo_a15 @ 65 Mbps (135,416 B): k3=%.1f us | k4=%.1f us | k6_rest=%.1f us | k7=%.1f us => total_gpu=%.1f us (total_wall=%.1f us)\n"
+            "  T34 k3 adversarial MV fields: %d cases, %d mismatching, max_err=%d LSB",
             rep.passed ? "PASS" : "FAIL",
             rep.device_name.c_str(),
             rep.simd_width,
@@ -1920,7 +2151,14 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
             rep.profile.fused_cb1b_gpu_us,
             rep.profile.fused_total_gpu_us,
             rep.profile.fused_b0_wall_us,
-            rep.profile.fused_total_wall_us);
+            rep.profile.fused_total_wall_us,
+            rep.profile_real35.k3_obmc_pred_us, rep.profile_real35.k4_edct_only_us,
+            rep.profile_real35.k6_quant_rest_us, rep.profile_real35.k7_recon_deblock_us,
+            rep.profile_real35.fused_total_gpu_us, rep.profile_real35.fused_total_wall_us,
+            rep.profile_real65.k3_obmc_pred_us, rep.profile_real65.k4_edct_only_us,
+            rep.profile_real65.k6_quant_rest_us, rep.profile_real65.k7_recon_deblock_us,
+            rep.profile_real65.fused_total_gpu_us, rep.profile_real65.fused_total_wall_us,
+            rep.k3_adv_cases, rep.k3_adv_mismatching, rep.k3_adv_max_err);
         rep.summary_text = buf;
     }
     return rep;

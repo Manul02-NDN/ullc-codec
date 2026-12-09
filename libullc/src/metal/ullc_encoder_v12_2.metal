@@ -692,9 +692,8 @@ kernel void k2_me_fine(
 }
 
 // ==============================================================================
-// Stage k3: `k3_obmc_pred`
-//   Barrier-decoupled bit-exact 14-bit Wiener OBMC (`kCatmull4TapQ6`, `kWlLumaQ8`)
-//   with out-of-tile global fallback (`T17` 0 LSB!) & distributive equal-MV folding.
+// Stage k3: `k3_obmc_pred` (Gate M6.2 lane-local separable kernel below) + shared tile/global
+//   samplers (still used by the `k7a` non-cached OBMC recompute path).
 // ==============================================================================
 inline int global_plane_px_msl(device const uchar* plane, uint base_off, int w, int h, int x, int y) {
     int cx = clamp_i32_msl(x, 0, w - 1);
@@ -847,6 +846,134 @@ inline int2 load_mv_scratch_q4_msl(device const int* mv_scratch, int mv16_base, 
     return int2(unpack_lo_i16_msl(pk) << 2, unpack_hi_i16_msl(pk) << 2);
 }
 
+// ------------------------------------------------------------------------------
+// Gate M6.2 `k3_obmc_pred` — lane-local separable bit-exact OBMC (0 barriers, 0 threadgroup memory).
+//   Each lane owns a run of N = 8 consecutive luma pixels of a 16x16 sub-block (or N = 4 chroma pixels)
+//   and evaluates every OBMC sample set touching them (center, its left/right band, its top/bottom
+//   band) as one separable run: the `(fx, fy)` phase is uniform along a run, so the normative 4x4
+//   `kCatmull4TapQ6` filter becomes 4 tap rows of N + 3 bytes (`packed_uchar4` word loads, all issued
+//   back-to-back) + one H pass + one V pass. The four phase cases (integer / H-only / V-only / 2D) are
+//   separate straight-line blocks, so no lane pays for taps it does not use. Runs whose positions hit
+//   the frame clamp use the exact per-pixel normative clamp path. `wc = 256 - (wh + wv)` keeps the
+//   distributive equal-MV folding exact => bit-identical to `ullc_normative` (T30 + T34: 0 LSB).
+//   (Gate M6.1 per-pixel version: 3x divergent 4x4 samplers + out-of-tile byte gathers, 12x slower than `k4`.)
+// ------------------------------------------------------------------------------
+inline int4 k3_catmull_taps4(uint ph) {
+    uint pw = packed_catmull_row_msl(ph);
+    return int4(int(pw << 24u) >> 24, int(pw << 16u) >> 24, int(pw << 8u) >> 24, int(pw) >> 24);
+}
+
+inline int k3_obmc_edge_w(int d) {
+    return int((0x08172E48u >> (uint(d) * 8u)) & 0xFFu);  // {72, 46, 23, 8} for edge distance d = 0..3
+}
+
+// Byte `j` of a little-endian word span (static `j` after unrolling => one bitfield extract).
+#define K3_B(wd, j) (int(((wd)[(j) >> 2] >> (uint((j) & 3) * 8u)) & 0xFFu))
+
+// `NW` words of row `y` starting at column `x` (fast: span inside the plane; else edge-clamped bytes).
+template <int NW>
+inline void k3_load_words(thread uint (&wd)[NW], device const uchar* plane, uint base, int w, int h, int x, int y, bool fast) {
+    if (fast) {
+        device const uchar* p = plane + base + uint(y * w + x);
+        #pragma unroll
+        for (int q = 0; q < NW; ++q) {
+            wd[q] = as_type<uint>(uchar4(*reinterpret_cast<device const packed_uchar4*>(p + 4 * q)));
+        }
+    } else {
+        const int cy = clamp_i32_msl(y, 0, h - 1);
+        #pragma unroll
+        for (int q = 0; q < NW; ++q) {
+            uint v = 0u;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                v |= uint(plane[base + uint(cy * w + clamp_i32_msl(x + 4 * q + e, 0, w - 1))]) << (uint(e) * 8u);
+            }
+            wd[q] = v;
+        }
+    }
+}
+
+// Exact normative s6 samples for N consecutive pixels (gx .. gx + N - 1, gy) displaced by MV `m` (q4).
+// The four `(fx, fy)` cases are separate straight-line blocks (no per-pixel selects of unused taps).
+template <int N>
+inline void k3_run_s6(thread int (&o)[N], device const uchar* plane, uint base, int w, int h, int gx, int gy, int2 m) {
+    constexpr int NW = (N + 4) / 4;   // words covering the N + 3 tap bytes
+    constexpr int NI = N / 4;         // words covering N integer-pel bytes
+    const bool x_uni = ((gx << 4) + m.x >= 0) && (((gx + N - 1) << 4) + m.x <= ((w - 1) << 4));
+    const int  yq    = clamp_i32_msl((gy << 4) + m.y, 0, (h - 1) << 4);   // the whole run shares one row
+    const int  iy    = yq >> 4;
+    const uint fy    = uint(yq & 15);
+    if (x_uni) {
+        const int  ix = gx + (m.x >> 4);
+        const uint fx = uint(m.x & 15);
+        if (fx == 0u && fy == 0u) {
+            uint wd[NI];
+            k3_load_words<NI>(wd, plane, base, w, h, ix, iy, ix + 4 * NI <= w);
+            #pragma unroll
+            for (int i = 0; i < N; ++i) o[i] = K3_B(wd, i) << 6;
+        } else if (fy == 0u) {
+            const int4 wx = k3_catmull_taps4(fx);
+            uint wd[NW];
+            k3_load_words<NW>(wd, plane, base, w, h, ix - 1, iy, (ix >= 1) && (ix - 1 + 4 * NW <= w));
+            #pragma unroll
+            for (int i = 0; i < N; ++i) {
+                o[i] = wx.x * K3_B(wd, i) + wx.y * K3_B(wd, i + 1) + wx.z * K3_B(wd, i + 2) + wx.w * K3_B(wd, i + 3);
+            }
+        } else if (fx == 0u) {
+            const int4 wy   = k3_catmull_taps4(fy);
+            const bool fast = (ix + 4 * NI <= w) && (iy >= 1) && (iy + 2 < h);
+            uint w0[NI], w1[NI], w2[NI], w3[NI];
+            k3_load_words<NI>(w0, plane, base, w, h, ix, iy - 1, fast);
+            k3_load_words<NI>(w1, plane, base, w, h, ix, iy,     fast);
+            k3_load_words<NI>(w2, plane, base, w, h, ix, iy + 1, fast);
+            k3_load_words<NI>(w3, plane, base, w, h, ix, iy + 2, fast);
+            #pragma unroll
+            for (int i = 0; i < N; ++i) {
+                o[i] = (32 + 64 * (wy.x * K3_B(w0, i) + wy.y * K3_B(w1, i) + wy.z * K3_B(w2, i) + wy.w * K3_B(w3, i))) >> 6;
+            }
+        } else {
+            const int4 wx   = k3_catmull_taps4(fx);
+            const int4 wy   = k3_catmull_taps4(fy);
+            const bool fast = (ix >= 1) && (ix - 1 + 4 * NW <= w) && (iy >= 1) && (iy + 2 < h);
+            uint w0[NW], w1[NW], w2[NW], w3[NW];
+            k3_load_words<NW>(w0, plane, base, w, h, ix - 1, iy - 1, fast);
+            k3_load_words<NW>(w1, plane, base, w, h, ix - 1, iy,     fast);
+            k3_load_words<NW>(w2, plane, base, w, h, ix - 1, iy + 1, fast);
+            k3_load_words<NW>(w3, plane, base, w, h, ix - 1, iy + 2, fast);
+            #pragma unroll
+            for (int i = 0; i < N; ++i) {
+                const int h0 = wx.x * K3_B(w0, i) + wx.y * K3_B(w0, i + 1) + wx.z * K3_B(w0, i + 2) + wx.w * K3_B(w0, i + 3);
+                const int h1 = wx.x * K3_B(w1, i) + wx.y * K3_B(w1, i + 1) + wx.z * K3_B(w1, i + 2) + wx.w * K3_B(w1, i + 3);
+                const int h2 = wx.x * K3_B(w2, i) + wx.y * K3_B(w2, i + 1) + wx.z * K3_B(w2, i + 2) + wx.w * K3_B(w2, i + 3);
+                const int h3 = wx.x * K3_B(w3, i) + wx.y * K3_B(w3, i + 1) + wx.z * K3_B(w3, i + 2) + wx.w * K3_B(w3, i + 3);
+                o[i] = (32 + wy.x * h0 + wy.y * h1 + wy.z * h2 + wy.w * h3) >> 6;
+            }
+        }
+        return;
+    }
+    // Frame-clamped run (rare): per-pixel normative position clamp, per-tap edge clamp.
+    const int4 wy = k3_catmull_taps4(fy);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const int  xq = clamp_i32_msl(((gx + i) << 4) + m.x, 0, (w - 1) << 4);
+        const int  ix = xq >> 4;
+        const uint fx = uint(xq & 15);
+        const int4 wx = k3_catmull_taps4(fx);
+        int rv[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int ry = iy - 1 + r;
+            rv[r] = (fx == 0u)
+                  ? (global_plane_px_msl(plane, base, w, h, ix, ry) << 6)
+                  : (wx.x * global_plane_px_msl(plane, base, w, h, ix - 1, ry)
+                   + wx.y * global_plane_px_msl(plane, base, w, h, ix,     ry)
+                   + wx.z * global_plane_px_msl(plane, base, w, h, ix + 1, ry)
+                   + wx.w * global_plane_px_msl(plane, base, w, h, ix + 2, ry));
+        }
+        o[i] = (fy == 0u) ? rv[1] : ((32 + wy.x * rv[0] + wy.y * rv[1] + wy.z * rv[2] + wy.w * rv[3]) >> 6);
+    }
+}
+
 kernel void k3_obmc_pred(
     device const uchar*                 cur_y      [[buffer(0)]],
     device const uchar*                 cur_cb     [[buffer(1)]],
@@ -866,190 +993,108 @@ kernel void k3_obmc_pred(
 {
     if (sb_idx >= u.total_sb) return;
 
-    threadgroup uint s_ref_y[24 * 11];
-    threadgroup uint s_cur_y[16 * 9];
-    threadgroup uint s_ref_uv[2 * 14 * 6];
-    threadgroup int  s_taps[16][4];
-    threadgroup int2 s_mv5_q4[2][5];
-    threadgroup uint s_all_zero[2];
+    const uint sub = tid >> 5u;        // 16x16 luma sub-block (and its two 8x8 chroma blocks) of this lane
+    const uint ln  = tid & 31u;
 
-    int  W          = int(u.width);
-    int  H          = int(u.height);
-    int  CW         = W >> 1;
-    int  CH         = H >> 1;
-    int  sbx        = int(sb_idx % u.sb_cols);
-    int  sby        = int(sb_idx / u.sb_cols);
-    int  x0_sb      = sbx * 32;
-    int  y0_sb      = sby * 16;
-    uint ref_y_base = u.ref_slot * u.width * u.height;
-    uint ref_uv_base= u.ref_slot * uint(CW * CH);
+    const int  W           = int(u.width);
+    const int  H           = int(u.height);
+    const int  CW          = W >> 1;
+    const int  CH          = H >> 1;
+    const int  sbx         = int(sb_idx % u.sb_cols);
+    const int  sby         = int(sb_idx / u.sb_cols);
+    const uint ref_y_base  = u.ref_slot * u.width * u.height;
+    const uint ref_uv_base = u.ref_slot * uint(CW * CH);
+    const uint base_out    = sb_idx * 384u;
 
-    uint meta_flags = uint(sb_meta[sb_idx].z);
-    bool is_intra   = ((meta_flags & 1u) != 0u) || (u.is_anchor_frame != 0u);
+    const uint meta_flags  = uint(sb_meta[sb_idx].z);
+    const bool is_intra    = ((meta_flags & 1u) != 0u) || (u.is_anchor_frame != 0u);
 
-    int  cmv        = mv_scratch[sb_idx];
-    int  cvx        = is_intra ? 0 : unpack_lo_i16_msl(cmv);
-    int  cvy        = is_intra ? 0 : unpack_hi_i16_msl(cmv);
+    const int  mv16_cols = int(u.sb_cols * 2u);
+    const int  mv16_rows = int(u.sb_rows);
+    const int  mv16_base = int(u.total_sb);
+    const int  bx16      = sbx * 2 + int(sub);
+    const int2 mc = load_mv_scratch_q4_msl(mv_scratch, mv16_base, mv16_cols, mv16_rows, bx16, sby);
 
-    int  tile_x0    = x0_sb + cvx - 4;
-    int  tile_y0    = y0_sb + cvy - 4;
-    bool tile_ok    = (tile_x0 >= 0) && (tile_x0 + 44 <= W)
-                   && (tile_y0 >= 0) && (tile_y0 + 24 <= H);
+    // ------------------------------------------------------------------ luma
+    const int lr     = int(ln >> 1u);                    // owned row inside the 16x16 sub-block
+    const int c0     = int(ln & 1u) * 8;                 // owned columns c0 .. c0 + 7
+    const int gx_sub = sbx * 32 + int(sub) * 16;
+    const int gy     = sby * 16 + lr;
 
-    int  uv_tx0     = sbx * 16 + (cvx >> 1) - 2;
-    int  uv_ty0     = sby * 8  + (cvy >> 1) - 3;
-    bool uv_ok      = (uv_tx0 >= 0) && (uv_tx0 + 24 <= CW)
-                   && (uv_ty0 >= 0) && (uv_ty0 + 14 <= CH);
+    int pred8[8] = {128, 128, 128, 128, 128, 128, 128, 128};
+    if (!is_intra) {
+        const bool left  = (c0 == 0);
+        const int2 mh    = load_mv_scratch_q4_msl(mv_scratch, mv16_base, mv16_cols, mv16_rows, bx16 + (left ? -1 : 1), sby);
+        const int  vdir  = (lr < 4) ? -1 : ((lr > 11) ? 1 : 0);
+        const int2 mvv   = (vdir != 0) ? load_mv_scratch_q4_msl(mv_scratch, mv16_base, mv16_cols, mv16_rows, bx16, sby + vdir) : mc;
+        const bool on_h  = any(mh != mc);
+        const bool on_v  = any(mvv != mc);
 
-    {
-        uint ph  = tid >> 2u;
-        uint tap = tid & 3u;
-        uint pw  = packed_catmull_row_msl(ph);
-        int  sv  = (int(pw >> (tap * 8u)) << 24) >> 24;
-        s_taps[ph][tap] = sv;
-    }
+        int pc[8];
+        k3_run_s6<8>(pc, slot_y, ref_y_base, W, H, gx_sub + c0, gy, mc);
+        int pq[4] = {0, 0, 0, 0};
+        if (on_h) k3_run_s6<4>(pq, slot_y, ref_y_base, W, H, gx_sub + c0 + (left ? 0 : 4), gy, mh);
+        int pv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (on_v) k3_run_s6<8>(pv, slot_y, ref_y_base, W, H, gx_sub + c0, gy, mvv);
 
-    int  mv16_cols = int(u.sb_cols * 2u);
-    int  mv16_rows = int(u.sb_rows);
-    int  mv16_base = int(u.total_sb);
-
-    if (tid < 2u) {
-        int  bx16 = sbx * 2 + int(tid);
-        int2 mc   = load_mv_scratch_q4_msl(mv_scratch, mv16_base, mv16_cols, mv16_rows, bx16,     sby);
-        int2 ml   = load_mv_scratch_q4_msl(mv_scratch, mv16_base, mv16_cols, mv16_rows, bx16 - 1, sby);
-        int2 mr   = load_mv_scratch_q4_msl(mv_scratch, mv16_base, mv16_cols, mv16_rows, bx16 + 1, sby);
-        int2 mt   = load_mv_scratch_q4_msl(mv_scratch, mv16_base, mv16_cols, mv16_rows, bx16,     sby - 1);
-        int2 mb   = load_mv_scratch_q4_msl(mv_scratch, mv16_base, mv16_cols, mv16_rows, bx16,     sby + 1);
-        s_mv5_q4[tid][0] = mc;
-        s_mv5_q4[tid][1] = ml;
-        s_mv5_q4[tid][2] = mr;
-        s_mv5_q4[tid][3] = mt;
-        s_mv5_q4[tid][4] = mb;
-        bool all_same   = all(ml == mc) && all(mr == mc) && all(mt == mc) && all(mb == mc);
-        bool int_pel    = (((mc.x | mc.y) & 15) == 0);
-        int  ix0        = x0_sb + int(tid) * 16 + (mc.x >> 4);
-        int  iy0        = y0_sb + (mc.y >> 4);
-        bool in_tile    = tile_ok && (ix0 >= tile_x0) && (ix0 + 15 <= tile_x0 + 43)
-                       && (iy0 >= tile_y0) && (iy0 + 15 <= tile_y0 + 23);
-        bool gmc_id     = (u.gmc_identity != 0u);
-        s_all_zero[tid] = (all_same && int_pel && in_tile) ? 1u
-                        : ((gmc_id && all_same && mc.x == 0 && mc.y == 0) ? 2u : 0u);
-    }
-
-    for (uint idx = tid; idx < 264u; idx += 64u) {
-        int ry = int(idx / 11u), rx4 = int(idx % 11u) * 4;
-        s_ref_y[idx] = is_intra ? 0x80808080u : load_u8x4_from_plane(slot_y, ref_y_base, tile_x0 + rx4, tile_y0 + ry, W, H);
-    }
-    for (uint idx = tid; idx < 128u; idx += 64u) {
-        int ry = int(idx >> 3u), rx4 = int(idx & 7u) * 4;
-        s_cur_y[uint(ry) * 9u + (idx & 7u)] = load_u8x4_from_plane(cur_y, 0u, x0_sb + rx4, y0_sb + ry, W, H);
-    }
-    for (uint idx = tid; idx < 168u; idx += 64u) {
-        uint pl  = idx / 84u, rem = idx % 84u;
-        int  ry  = int(rem / 6u), rx4 = int(rem % 6u) * 4;
-        device const uchar* uv_src = (pl == 0u) ? slot_cb : slot_cr;
-        s_ref_uv[idx] = is_intra ? 0x80808080u : load_u8x4_from_plane(uv_src, ref_uv_base, uv_tx0 + rx4, uv_ty0 + ry, CW, CH);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint base_out = sb_idx * 384u;
-    for (uint it = 0u; it < 4u; ++it) {
-        uint pair_id = it * 64u + tid;
-        uint blk     = pair_id >> 5u;
-        uint in_blk  = pair_id & 31u;
-        int  bx      = int(blk & 3u) * 8 + int((in_blk & 3u) * 2u);
-        int  by      = int(blk >> 2u) * 8 + int(in_blk >> 2u);
-        uint sub     = (bx >= 16) ? 1u : 0u;
-
-        int r0 = 0, r1 = 0;
-        int pred_pair[2] = {128, 128};
-        for (int p = 0; p < 2; ++p) {
-            int x    = x0_sb + bx + p;
-            int y    = y0_sb + by;
-            int lx   = (bx + p) & 15;
-            int ly   = by;
-            int pred = 128;
-
-            if (!is_intra) {
-                uint u_mode = s_all_zero[sub];
-                if (u_mode == 1u) {
-                    int2 mc = s_mv5_q4[sub][0];
-                    pred = tile44x24_px(s_ref_y, x + (mc.x >> 4) - tile_x0, y + (mc.y >> 4) - tile_y0);
-                } else if (u_mode == 2u) {
-                    pred = global_plane_px_msl(slot_y, ref_y_base, W, H, x, y);
-                } else {
-                    int2 mc = s_mv5_q4[sub][0];
-                    int  wh = (lx < 4)  ? ((lx == 0) ? 72 : ((lx == 1) ? 46 : ((lx == 2) ? 23 : 8)))
-                            : ((lx > 11) ? ((lx == 15) ? 72 : ((lx == 14) ? 46 : ((lx == 13) ? 23 : 8))) : 0);
-                    int  wv = (ly < 4)  ? ((ly == 0) ? 72 : ((ly == 1) ? 46 : ((ly == 2) ? 23 : 8)))
-                            : ((ly > 11) ? ((ly == 15) ? 72 : ((ly == 14) ? 46 : ((ly == 13) ? 23 : 8))) : 0);
-                    int2 mh = (lx < 4) ? s_mv5_q4[sub][1] : s_mv5_q4[sub][2];
-                    int2 mv_v = (ly < 4) ? s_mv5_q4[sub][3] : s_mv5_q4[sub][4];
-
-                    if (wh != 0 && all(mh == mc))   wh = 0;
-                    if (wv != 0 && all(mv_v == mc)) wv = 0;
-                    int wc = 256 - (wh + wv);
-
-                    int gx_q4 = x << 4;
-                    int gy_q4 = y << 4;
-                    int acc   = wc * sample_luma_normative_q4_s6_msl(
-                        slot_y, ref_y_base, W, H, s_ref_y, s_taps,
-                        gx_q4 + mc.x, gy_q4 + mc.y, tile_x0, tile_y0, tile_ok);
-                    if (wh != 0) {
-                        acc += wh * sample_luma_normative_q4_s6_msl(
-                            slot_y, ref_y_base, W, H, s_ref_y, s_taps,
-                            gx_q4 + mh.x, gy_q4 + mh.y, tile_x0, tile_y0, tile_ok);
-                    }
-                    if (wv != 0) {
-                        acc += wv * sample_luma_normative_q4_s6_msl(
-                            slot_y, ref_y_base, W, H, s_ref_y, s_taps,
-                            gx_q4 + mv_v.x, gy_q4 + mv_v.y, tile_x0, tile_y0, tile_ok);
-                    }
-                    pred = clamp_i32_msl((acc + 8192) >> 14, 0, 255);
-                }
-            }
-            pred_pair[p] = pred;
-            int cur = cur32x16_px(s_cur_y, bx + p, by);
-            if (p == 0) r0 = cur - pred;
-            else        r1 = cur - pred;
+        const int wv = on_v ? k3_obmc_edge_w((lr < 4) ? lr : (15 - lr)) : 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int  lx   = c0 + i;
+            const bool in_h = left ? (i < 4) : (i >= 4);
+            const int  wh   = (on_h && in_h) ? k3_obmc_edge_w(left ? lx : (15 - lx)) : 0;
+            const int  acc  = (256 - (wh + wv)) * pc[i] + wh * pq[i & 3] + wv * pv[i];
+            pred8[i] = clamp_i32_msl((acc + 8192) >> 14, 0, 255);
         }
-        uint y_off = uint((y0_sb + by) * W + x0_sb + bx);
-        scratch_y[y_off + 0u] = uchar(pred_pair[0]);
-        scratch_y[y_off + 1u] = uchar(pred_pair[1]);
-        out_res[base_out + pair_id] = int(pack_i16_pair_msl(r0, r1));
+    }
+    {
+        const uint  y_off = uint(gy * W + gx_sub + c0);
+        const uint2 cw    = *reinterpret_cast<device const uint2*>(cur_y + y_off);
+        int res[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint cwd = (q < 2) ? cw.x : cw.y;
+            const uint sh  = uint(q & 1) * 16u;
+            res[q] = int(pack_i16_pair_msl(int((cwd >> sh) & 0xFFu) - pred8[2 * q],
+                                           int((cwd >> (sh + 8u)) & 0xFFu) - pred8[2 * q + 1]));
+        }
+        const uint pw0 = uint(pred8[0]) | (uint(pred8[1]) << 8u) | (uint(pred8[2]) << 16u) | (uint(pred8[3]) << 24u);
+        const uint pw1 = uint(pred8[4]) | (uint(pred8[5]) << 8u) | (uint(pred8[6]) << 16u) | (uint(pred8[7]) << 24u);
+        *reinterpret_cast<device uint2*>(scratch_y + y_off) = uint2(pw0, pw1);
+        const uint xin = sub * 16u + uint(c0);
+        const uint blk = uint(lr >> 3) * 4u + (xin >> 3u);
+        *reinterpret_cast<device int4*>(out_res + base_out + blk * 32u + uint(lr & 7) * 4u) = int4(res[0], res[1], res[2], res[3]);
     }
 
-    for (uint it = 0u; it < 2u; ++it) {
-        uint pair_id = it * 64u + tid;
-        uint cblk    = pair_id >> 5u;
-        uint in_blk  = pair_id & 31u;
-        uint pl      = (cblk >= 2u) ? 1u : 0u;
-        uint sub     = cblk & 1u;
-        int  lx      = int(sub) * 8 + int((in_blk & 3u) * 2u);
-        int  ly      = int(in_blk >> 2u);
+    // ---------------------------------------------------------------- chroma
+    {
+        const uint pl  = ln >> 4u;                       // 0 = Cb, 1 = Cr
+        const int  cr  = int((ln >> 1u) & 7u);           // owned chroma row inside the 8x8 block
+        const int  cx  = int(ln & 1u) * 4;               // owned chroma columns cx .. cx + 3
+        const int  gxc = sbx * 16 + int(sub) * 8 + cx;
+        const int  gyc = sby * 8 + cr;
+        device const uchar* ref = (pl == 0u) ? slot_cb : slot_cr;
 
-        int  gx0     = sbx * 16 + lx;
-        int  gy0     = sby * 8  + ly;
-        int  p0      = 128, p1 = 128;
+        int p4[4] = {128, 128, 128, 128};
         if (!is_intra) {
-            int dx_q4 = s_mv5_q4[sub][0].x >> 1;
-            int dy_q4 = s_mv5_q4[sub][0].y >> 1;
-            device const uchar* uv_ref = (pl == 0u) ? slot_cb : slot_cr;
-            p0 = sample_chroma_u8_msl(uv_ref, ref_uv_base, CW, CH, pl, s_ref_uv, s_taps,
-                                      (gx0 << 4) + dx_q4, (gy0 << 4) + dy_q4, uv_tx0, uv_ty0, uv_ok);
-            p1 = sample_chroma_u8_msl(uv_ref, ref_uv_base, CW, CH, pl, s_ref_uv, s_taps,
-                                      ((gx0 + 1) << 4) + dx_q4, (gy0 << 4) + dy_q4, uv_tx0, uv_ty0, uv_ok);
+            int s6[4];
+            k3_run_s6<4>(s6, ref, ref_uv_base, CW, CH, gxc, gyc, int2(mc.x >> 1, mc.y >> 1));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) p4[i] = clamp_i32_msl((s6[i] + 32) >> 6, 0, 255);
         }
         device const uchar* uv_cur = (pl == 0u) ? cur_cb : cur_cr;
         device uchar*       uv_scr = (pl == 0u) ? scratch_cb : scratch_cr;
-        uint c_off = uint(gy0 * CW + gx0);
-        uv_scr[c_off + 0u] = uchar(p0);
-        uv_scr[c_off + 1u] = uchar(p1);
-        int  u0    = int(uv_cur[c_off + 0u]);
-        int  u1    = int(uv_cur[c_off + 1u]);
-        out_res[base_out + 256u + pair_id] = int(pack_i16_pair_msl(u0 - p0, u1 - p1));
+        const uint c_off = uint(gyc * CW + gxc);
+        const uint cw    = *reinterpret_cast<device const uint*>(uv_cur + c_off);
+        *reinterpret_cast<device uint*>(uv_scr + c_off) =
+            uint(p4[0]) | (uint(p4[1]) << 8u) | (uint(p4[2]) << 16u) | (uint(p4[3]) << 24u);
+        const int r0 = int(pack_i16_pair_msl(int(cw & 0xFFu) - p4[0],         int((cw >> 8u) & 0xFFu) - p4[1]));
+        const int r1 = int(pack_i16_pair_msl(int((cw >> 16u) & 0xFFu) - p4[2], int(cw >> 24u) - p4[3]));
+        *reinterpret_cast<device int2*>(out_res + base_out + 256u + (pl * 2u + sub) * 32u + uint(cr) * 4u + uint(cx >> 1)) = int2(r0, r1);
     }
 }
+
+#undef K3_B
 
 // ==============================================================================
 // Stage k4: `k4_edct_only`

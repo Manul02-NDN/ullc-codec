@@ -112,6 +112,7 @@ struct UllcD3d11ReceiverEngine::Impl {
     uint32_t    sb_cols_        = 0u;
     uint32_t    sb_rows_        = 0u;
     uint64_t    adapter_luid_   = 0ull;
+    bool        software_adapter_ = false; // WARP / Microsoft Basic Render Driver (VendorId 0x1414, e.g. CI runners)
     std::string adapter_desc_{};
 
     ComPtr<ID3D11Device>              dev_;
@@ -421,6 +422,7 @@ struct UllcD3d11ReceiverEngine::Impl {
         DXGI_ADAPTER_DESC1 adesc{};
         (void)chosen_adapter->GetDesc1(&adesc);
         adapter_luid_ = pack_luid(adesc.AdapterLuid);
+        software_adapter_ = (adesc.VendorId == 0x1414u) || ((adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u);
         char utf8_name[256]{};
         ::WideCharToMultiByte(CP_UTF8, 0, adesc.Description, -1, utf8_name, sizeof(utf8_name), nullptr, nullptr);
         adapter_desc_ = utf8_name;
@@ -716,6 +718,24 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
     if (!impl_->init_d3d11_resources(cfg.width, cfg.visible_height, target_luid)) {
         return false;
     }
+    // Hot-standby GPU warm-up: one throw-away pass of the whole recon chain (q/meta upload -> recon CS -> deblock V/H
+    // -> BGRA ring) so the driver JIT-compiles the compute ISA and commits every buffer BEFORE this engine can be elected
+    // Primary. Cold, the first post-takeover reconstruct_frame_gpu took 13..20 ms on RX 570 (4 ms steady) - half of the
+    // T28 40 ms first-frame budget. Reference slots are then reset to mid-grey (the same state an epoch change leaves)
+    // and the ring cursor is rewound, so nothing observable changes. Runs on this thread, before rx_thread_ owns ctx_.
+    // Skipped on software rasterizers (WARP 0x1414): a 1080p CPU-emulated pass would cost 100s of ms of start() there.
+    auto warm_up_gpu = [this]() {
+        if (impl_->software_adapter_) return;
+        std::vector<QuantizedSuperblock> zero_sbs(size_t(impl_->sb_cols_) * impl_->sb_rows_);
+        double warm_us = 0.0;
+        uint64_t warm_h = 0ull;
+        (void)reconstruct_frame_gpu(zero_sbs, nullptr, 0u, 0u, 160u,
+                                    (impl_->visible_height_ <= 720u) ? 96 : kDefaultBatchHeightPx,
+                                    -1, false, true, false, warm_us, warm_h);
+        impl_->clear_gpu_reference_slots();
+        impl_->ring_cursor_ = 0u;
+    };
+    warm_up_gpu();
     if (!impl_->owner_mutex_.open(cfg.stream_id, cfg.shm_tag_suffix.c_str())) return false;
     if (!impl_->shm_ring_.open(cfg.stream_id, cfg.shm_tag_suffix.c_str())) return false;
 
@@ -749,7 +769,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 
     impl_->initial_election_done_.store(false, std::memory_order_relaxed);
     impl_->running_.store(true, std::memory_order_release);
-    impl_->rx_thread_ = std::thread([this]() {
+    impl_->rx_thread_ = std::thread([this, warm_up_gpu]() {
         configure_realtime_pacer_thread();
         HighResSubMsSleeper sleeper{};
 
@@ -789,6 +809,9 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         bool     cur_is_anchor         = false;
         bool     cur_ref_excl_l2       = false;
         uint8_t  cur_active_layers     = 7u;
+        uint8_t  cur_b7_expect_mask    = 0u; // active layers of the final batch (7) of the current frame
+        uint8_t  cur_b7_done_mask      = 0u; // layers whose LAST batch-7 source packet arrived
+        uint64_t sockless_since_ns     = 0ull;
         uint64_t cur_b0_rx_ns          = 0ull;
         uint64_t cur_first_rx_ns       = 0ull;
         uint64_t cur_echo_tx_ns        = 0ull;
@@ -1125,6 +1148,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             cur_b0_rx_ns    = 0ull;
             cur_first_rx_ns = rx_ns;
             cur_l2_rx_cnt   = 0u;
+            cur_b7_expect_mask = 0u;
+            cur_b7_done_mask   = 0u;
             std::fill(cur_sbs.begin(), cur_sbs.end(), QuantizedSuperblock{});
             rx_trk.reset();
             fec_dec.reset_frame(fid);
@@ -1174,6 +1199,13 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             if (unpack_alf_layer(flg) == SubbandLayer::L2_Detail) {
                 ++cur_l2_rx_cnt;
             }
+            if ((dgram[16] & 0x0Fu) == 7u) {
+                // Final-batch bookkeeping for the quiet-gap partial finalize (see the `got == 0` branch below).
+                cur_b7_expect_mask = unpack_alf_active_layers(flg);
+                if (dgram[18] != 0u && static_cast<uint8_t>(dgram[17] + 1u) == dgram[18]) {
+                    cur_b7_done_mask = static_cast<uint8_t>(cur_b7_done_mask | (1u << static_cast<uint32_t>(unpack_alf_layer(flg))));
+                }
+            }
 
             const uint16_t sb_start_hdr  = read_u16_le(dgram.data() + 8u);
             const uint16_t sb_count_hdr  = read_u16_le(dgram.data() + 10u);
@@ -1217,7 +1249,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     if (sock_open) { rx_pool.close(); sock_open = false; }
                     impl_->owner_mutex_.release();
                     (void)impl_->owner_mutex_.open(impl_->cfg_.stream_id, impl_->cfg_.shm_tag_suffix.c_str());
-                    (void)impl_->init_d3d11_resources(impl_->width_, impl_->visible_height_, req_luid);
+                    if (impl_->init_d3d11_resources(impl_->width_, impl_->visible_height_, req_luid)) warm_up_gpu();
                     total_sb  = impl_->sb_cols_ * impl_->sb_rows_;
                     slot_bank = ReferenceSlotBank(int(impl_->width_), int(impl_->aligned_height_));
                     cur_sbs.assign(total_sb, QuantizedSuperblock{});
@@ -1327,6 +1359,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 const uint16_t want = impl_->shm_ring_.bound_udp_port() != 0u ? impl_->shm_ring_.bound_udp_port()
                                                                                : impl_->cfg_.listen_port;
                 if (want != 0u && rx_pool.open(want, 4 * 1024 * 1024, false)) {
+                    sockless_since_ns = 0ull;
                     sock_open  = true;
                     bound_port = want;
                     impl_->shm_ring_.set_bound_udp_port(bound_port);
@@ -1336,7 +1369,11 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     impl_->stats_.bound_udp_port = bound_port;
                 } else {
                     impl_->initial_election_done_.store(true, std::memory_order_release);
-                    sleeper.sleep_ns(2'000'000ULL);
+                    // The old socket usually vanishes within ~5..20 ms of the crash: poll at 0.5 ms for the first
+                    // 50 ms of a socket-less Primary (bind attempts fail in microseconds), then back off to 2 ms.
+                    const uint64_t sl_now = mono_qpc_ns();
+                    if (sockless_since_ns == 0ull) sockless_since_ns = sl_now;
+                    sleeper.sleep_ns((sl_now - sockless_since_ns) < 50'000'000ULL ? 500'000ULL : 2'000'000ULL);
                     continue;
                 }
             }
@@ -1348,6 +1385,16 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             const uint64_t rx_ns = mono_qpc_ns();
             check_and_send_urgent_tally_c(rx_ns);
             if (got == 0u) {
+                // Quiet-gap partial finalize: every active layer of the final batch (7) delivered its LAST source
+                // packet and a full reap period passed without any datagram. Every sender emits a batch's EW-RLC
+                // repairs right behind its source packets, so nothing can complete this frame any more -> publish it
+                // now instead of waiting for the next frame's first packet / the 6.5 ms deadline. Complete frames
+                // never get here (they finalize on their last packet): this only cuts the latency of lossy or
+                // mid-frame-joined frames, e.g. the first frame after a WAIT_ABANDONED takeover (T28).
+                if (has_cur_frame && cur_b7_expect_mask != 0u &&
+                    (cur_b7_done_mask & cur_b7_expect_mask) == cur_b7_expect_mask) {
+                    finalize_current_frame(rx_ns);
+                }
                 // Partial-frame deadline: if a frame's tail packet was lost, finalize after 6.5 ms so video never freezes!
                 if (has_cur_frame && (rx_ns - cur_first_rx_ns) >= 6'500'000ULL) {
                     finalize_current_frame(rx_ns);

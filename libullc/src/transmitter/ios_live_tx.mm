@@ -197,6 +197,106 @@ void integrate_imu_interval_hermitian(const std::deque<ImuSampleEntry>& ring,
     }
 }
 
+// Gate M6.2: NEON `rans4` timing on REAL quantized `combo_a15` 1080p frames at the live 35 / 65 Mbps targets.
+// Runs on the calling thread (caller elevates it to `QOS_CLASS_USER_INTERACTIVE`) + the live 3-way pool layout:
+// Batch 0 on 1 thread (as `on_batch0_ready`), Batches 1..7 on the 3-thread pool (as `on_rest_ready`).
+bool bench_rans4_real_combo_frames(const char* pair_combo_bin_path, std::string& out_report) {
+    std::vector<uint8_t> f0, f1;
+    if (!load_combo_a15_pair(pair_combo_bin_path, f0, f1)) {
+        out_report = "[SKIP] NEON rANS4 real-frame bench: pair_combo_a15.bin not found\n";
+        return true;
+    }
+    constexpr int    W = 1920, vis_H = 1080, H = 1088, CW = 960, CH = 544;
+    constexpr size_t kY = size_t(W) * H, kUV = size_t(CW) * CH;
+    UllcMetalEncoder enc;
+    if (!enc.init(1920u, 1080u, nullptr) ||
+        !enc.upload_seed_slot_yuv(0u, W, H, f0.data(), f0.data() + kY, f0.data() + kY + kUV, W, CW)) {
+        out_report = "[FAIL] NEON rANS4 real-frame bench: Metal encoder init/seed failed\n";
+        return false;
+    }
+
+    RansWorkerPool3Way pool{};
+    std::ostringstream oss;
+    bool ok = true;
+    char line[512]{};
+    for (const uint32_t mbps : {35u, 65u}) {
+        UllcMetalFrameInput in{};
+        in.planar_y              = f1.data();
+        in.planar_cb             = f1.data() + kY;
+        in.planar_cr             = f1.data() + kY + kUV;
+        in.src_width             = W;
+        in.src_visible_height    = vis_H;
+        in.src_y_stride          = W;
+        in.src_uv_stride         = CW;
+        in.encode_width          = W;
+        in.encode_visible_height = vis_H;
+        in.frame_id              = 2u;
+        in.dst_slot              = 1u;
+        in.ref_slot              = 0u;
+        in.ref_excludes_l2       = true;
+        in.batch_height_px       = 144;
+        in.eff_y_clean           = -1;
+        in.target_frame_bytes    = (mbps * 1'000'000u) / (60u * 8u);
+
+        std::vector<QuantizedSuperblock> sbs;
+        UllcMetalFrameOutput fo{};
+        for (int k = 0; k < 4 && ok; ++k) ok = enc.encode_frame(in, sbs, fo, false);   // let the Delta* seed settle
+        if (!ok || sbs.size() != 4080u) {
+            out_report = "[FAIL] NEON rANS4 real-frame bench: encode_frame failed\n";
+            return false;
+        }
+
+        const uint8_t flags = kAlfInFlagRefExcludesL2;
+        const uint16_t dq4  = fo.solved_delta_q4;
+        std::array<std::vector<AlfPacket>, 8> pk;
+        std::vector<double> t_b0, t_rest, t_1t;
+        for (int it = 0; it < 30; ++it) {
+            const uint64_t a0 = ios_host_time_ns();
+            pk[0].clear();
+            encode_batch_rans4_alf({sbs.data(), 540u}, 2u, 0u, 0u, dq4, -1, flags, 8u, pk[0]);
+            const uint64_t a1 = ios_host_time_ns();
+            pool.run_3way([&](int wid) {
+                const int b_start = (wid == 0) ? 1 : ((wid == 1) ? 3 : 5);
+                const int b_end   = (wid == 0) ? 3 : ((wid == 1) ? 5 : 8);
+                for (int b = b_start; b < b_end; ++b) {
+                    const uint16_t sb0 = static_cast<uint16_t>(b * 540);
+                    const uint16_t cnt = (b == 7) ? 300u : 540u;
+                    pk[size_t(b)].clear();
+                    encode_batch_rans4_alf({&sbs[sb0], cnt}, 2u, static_cast<uint8_t>(b), sb0, dq4, -1, flags, 8u, pk[size_t(b)]);
+                }
+            });
+            const uint64_t a2 = ios_host_time_ns();
+            std::array<std::vector<AlfPacket>, 8> pk1;
+            for (int b = 0; b < 8; ++b) {
+                const uint16_t sb0 = static_cast<uint16_t>(b * 540);
+                const uint16_t cnt = (b == 7) ? 300u : 540u;
+                encode_batch_rans4_alf({&sbs[sb0], cnt}, 2u, static_cast<uint8_t>(b), sb0, dq4, -1, flags, 8u, pk1[size_t(b)]);
+            }
+            const uint64_t a3 = ios_host_time_ns();
+            if (it >= 5) {   // 5 warm-up iterations
+                t_b0.push_back(double(a1 - a0) * 1e-6);
+                t_rest.push_back(double(a2 - a1) * 1e-6);
+                t_1t.push_back(double(a3 - a2) * 1e-6);
+            }
+        }
+        auto p50 = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2u]; };
+        auto p95 = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[(v.size() * 95u) / 100u]; };
+        size_t bytes = 0u, pkts = 0u;
+        for (const auto& v : pk) { pkts += v.size(); for (const auto& p : v) bytes += p.size; }
+        ok = ok && bytes > 0u;
+        std::snprintf(line, sizeof(line),
+                      "  %u Mbps (target %u B): Delta*=%u q4 | ALF %zu B in %zu pkts | B0 1T p50=%.3f ms + B1..7 3T p50=%.3f ms "
+                      "=> live rANS4=%.3f ms (p95 %.3f) | whole frame 1T p50=%.3f ms (%.0f MB/s)\n",
+                      mbps, in.target_frame_bytes, unsigned(dq4), bytes, pkts, p50(t_b0), p50(t_rest),
+                      p50(t_b0) + p50(t_rest), p95(t_b0) + p95(t_rest), p50(t_1t),
+                      double(bytes) / (p50(t_1t) * 1e3));
+        oss << line;
+    }
+    out_report = std::string(ok ? "[PASS]" : "[FAIL]") +
+                 " NEON rANS4 on real combo_a15 1080p frames (QOS_CLASS_USER_INTERACTIVE, live 1 + 3-thread layout):\n" + oss.str();
+    return ok;
+}
+
 } // namespace
 
 struct UllcIosLiveTransmitter::Impl {
@@ -1311,6 +1411,15 @@ bool run_ios_m6_on_device_selftest(const char* pair_combo_bin_path, std::string&
     const UllcT30Report t30 = run_silicon_test_t30(pair_combo_bin_path, nullptr);
     oss << t30.summary_text << "\n";
 
+    // 1b) Gate M6.2 NEON `rans4` on real quantized frames @ 35 / 65 Mbps on a `QOS_CLASS_USER_INTERACTIVE` thread
+    bool        rans_ok = false;
+    std::string rans_report;
+    std::thread([&]() {
+        elevate_darwin_user_interactive_qos();
+        rans_ok = bench_rans4_real_combo_frames(pair_combo_bin_path, rans_report);
+    }).join();
+    oss << rans_report;
+
     // 2) Normative Test `T31` (60-frame & 100-frame Two-Way AWDL Radio Blackout + Darwin Paired WMM)
     bool t31_ok = true;
     uint64_t t31_hash = 0ull;
@@ -1613,7 +1722,7 @@ bool run_ios_m6_on_device_selftest(const char* pair_combo_bin_path, std::string&
     }
 
     out_report = oss.str();
-    return t30.passed && t31_ok && live_tx_ok;
+    return t30.passed && rans_ok && t31_ok && live_tx_ok;
 }
 
 } // namespace ullc
