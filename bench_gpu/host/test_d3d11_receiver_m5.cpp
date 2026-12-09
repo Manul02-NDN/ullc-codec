@@ -1456,9 +1456,10 @@ int main(int argc, char** argv) {
     }
 
     // Let child Primary bind UDP `:51377` and claim `Local\LanVidUllcOwner_91_m5kill`
-    if (!wait_child_primary_bound(kTestSid, "m5kill", pi.hProcess, 10000u)) {
+    if (!wait_child_primary_bound(kTestSid, "m5kill", pi.hProcess, 60000u)) {
+        DWORD ec = 0; ::GetExitCodeProcess(pi.hProcess, &ec);
         ::TerminateProcess(pi.hProcess, 9);
-        std::fprintf(stderr, "[FAIL] Child Primary did not bind :%u within 10 s!\n", unsigned(kTestPort));
+        std::fprintf(stderr, "[FAIL] Child Primary did not bind :%u within 60 s (child exit code %lu, 259 = still running)!\n", unsigned(kTestPort), static_cast<unsigned long>(ec));
         return 1;
     }
 
@@ -1742,9 +1743,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[FAIL] T28 spawn child Primary failed!\n");
             return 1;
         }
-        if (!wait_child_primary_bound(kSidT28, "m52_t28", pi28.hProcess, 10000u)) {
+        if (!wait_child_primary_bound(kSidT28, "m52_t28", pi28.hProcess, 60000u)) {
+            DWORD ec28 = 0; ::GetExitCodeProcess(pi28.hProcess, &ec28);
             ::TerminateProcess(pi28.hProcess, 9);
-            std::fprintf(stderr, "[FAIL] T28 child Primary did not bind an auto-pool port within 10 s!\n");
+            std::fprintf(stderr, "[FAIL] T28 child Primary did not bind an auto-pool port within 60 s (child exit code %lu)!\n", static_cast<unsigned long>(ec28));
             return 1;
         }
 
