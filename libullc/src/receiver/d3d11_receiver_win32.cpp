@@ -1662,14 +1662,15 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             }
         }
 
-        if (has_cur_frame) {
-            finalize_current_frame(mono_qpc_ns());
-        }
+        // Graceful hand-over (`stop()`): free the UDP port and the owner mutex FIRST so a Secondary can re-elect and
+        // re-bind within its 1 ms poll. The in-flight partial frame is dropped rather than finalized: finalizing costs
+        // a GPU reconstruct on the way out and would publish into a ring whose next owner may already be writing.
         {
             std::lock_guard<std::mutex> plk(impl_->pool_wake_mu_);
             impl_->active_rx_pool_ = nullptr;
         }
         if (sock_open) rx_pool.close();
+        // Unregister BEFORE the mutex release: an in-process successor (same PID, T38) re-registers right after it.
         impl_->tdma_reg_.unregister_stream_owner(impl_->cfg_.stream_id);
         impl_->owner_mutex_.release();
     });
