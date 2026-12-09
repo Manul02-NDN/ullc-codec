@@ -692,7 +692,10 @@ DWORD t32_kill(T32Child& c, double* exit_ms = nullptr) {
     return pre;
 }
 
-int run_t32_chaotic_churn(const char* exe_path, uint32_t seed, int cycles) {
+// `slow`: deadline multiplier for liveness waits only (WARP 0x1414 rasterizes every CS on the CPU of a 4-vCPU CI
+// runner, 3 children JIT + reconstruct concurrently). Latency checks (HOT re-elect+bind <= 100 ms) are NOT scaled.
+int run_t32_chaotic_churn(const char* exe_path, uint32_t seed, int cycles, double slow = 1.0) {
+    const auto scaled_ns = [slow](uint64_t ns) { return static_cast<uint64_t>(double(ns) * slow); };
     constexpr int W = 1920, H = 1088;
     constexpr int TOTAL_SB = (W / 32) * (H / 16);
     char board_name[96]{};
@@ -780,7 +783,7 @@ int run_t32_chaotic_churn(const char* exe_path, uint32_t seed, int cycles) {
         }
         if (!fail_msg.empty()) break;
         // (2) Wait until a Primary exists and every child sees live frames.
-        const uint64_t dl = mono_ns() + 6'000'000'000ULL; // 3 x ~1.3 s D3D11 init + stagger + early restart
+        const uint64_t dl = mono_ns() + scaled_ns(6'000'000'000ULL); // 3 x ~1.3 s D3D11 init + stagger + early restart
         bool flowing = false;
         while (mono_ns() < dl && !flowing) {
             bool has_pri = false, all = true;
@@ -823,7 +826,7 @@ int run_t32_chaotic_churn(const char* exe_path, uint32_t seed, int cycles) {
                 for (int i = 0; i < 4 && el_ms < 0.0; ++i) {
                     if (i != pri && board->role[i].load() == 1u) el_ms = double(mono_ns() - t_kill) * 1e-6;
                 }
-                if (el_ms < 0.0 && mono_ns() - t_kill > 3'000'000'000ULL) break;
+                if (el_ms < 0.0 && mono_ns() - t_kill > scaled_ns(3'000'000'000ULL)) break;
                 ::Sleep(0);
             }
             reelect_ms.push_back(el_ms);
@@ -847,7 +850,7 @@ int run_t32_chaotic_churn(const char* exe_path, uint32_t seed, int cycles) {
         for (int i = 0; i < 3; ++i) if (ch[i].alive) surv = i;
         const uint64_t f0 = board->frames[surv].load() + board->frames[3].load();
         double tk = -1.0;
-        const uint64_t dl2 = mono_ns() + 3'000'000'000ULL;
+        const uint64_t dl2 = mono_ns() + scaled_ns(3'000'000'000ULL);
         const uint64_t t_diag0 = mono_ns();
         uint64_t next_dump = mono_ns();
         while (mono_ns() < dl2) {
@@ -1627,7 +1630,7 @@ int main(int argc, char** argv) {
     }
 
     // 7) Gate M6.1 T32: Chaotic Primary/Secondary Process Churn (20 cycles, random 0..200 ms, 60 fps input)
-    if (run_t32_chaotic_churn(exe_path, static_cast<uint32_t>(::GetTickCount64() | 1ull), 20) != 0) return 1;
+    if (run_t32_chaotic_churn(exe_path, static_cast<uint32_t>(::GetTickCount64() | 1ull), 20, warp_adapter ? 8.0 : 1.0) != 0) return 1;
 
     return 0;
 }
