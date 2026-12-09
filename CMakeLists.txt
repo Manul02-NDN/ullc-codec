@@ -58,7 +58,13 @@ target_include_directories(ullc_normative PUBLIC
         -Wall -Wextra -Wconversion -Werror
         -fno-fast-math -ffp-contract=off
       )
-      if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" OR CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
+      if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        # Target arch comes from CMAKE_OSX_ARCHITECTURES, not the host (arm64 cross-builds on Intel CI, universal
+        # builds): `-Xarch_x86_64` applies SSSE3 only to the x86_64 slice.
+        if(CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
+          target_compile_options(ullc_normative PRIVATE "SHELL:-Xarch_x86_64 -mssse3")
+        endif()
+      elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         target_compile_options(ullc_normative PRIVATE -mssse3)
       endif()
     endif()
