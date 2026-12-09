@@ -932,6 +932,208 @@ int run_t32_chaotic_churn(const char* exe_path, uint32_t seed, int cycles, doubl
     return 0;
 }
 
+// Waits until a child Primary process has claimed the stream and published its bound UDP port in the shared ring.
+// A fixed sleep is not enough: the child's start() includes a per-process HLSL compile (~2 s with FXC O3), and once
+// the parent's DXBC cache is warm its own Secondary would start first and win the election.
+bool wait_child_primary_bound(uint16_t sid, const char* sfx, HANDLE child, uint32_t timeout_ms) {
+    const uint64_t dl = mono_ns() + uint64_t(timeout_ms) * 1'000'000ULL;
+    while (mono_ns() < dl) {
+        if (::WaitForSingleObject(child, 0) == WAIT_OBJECT_0) return false;
+        UllcSharedFrameRing ring{};
+        if (ring.open(sid, sfx) && ring.bound_udp_port() != 0u) return true;
+        ::Sleep(5);
+    }
+    return false;
+}
+
+void send_test_frame(ConnectedDscpTransport& tx, EwRlcEncoder& fec, uint16_t sid, uint32_t fid,
+                     bool is_anc, uint32_t dst_slot, std::vector<QuantizedSuperblock>& sbs,
+                     uint16_t stride, uint16_t tail, uint8_t ep, bool p720) {
+    uint8_t hello[20]{};
+    hello[0] = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u;
+    hello[4] = static_cast<uint8_t>(sid & 0xFFu); hello[5] = static_cast<uint8_t>((sid >> 8u) & 0xFFu);
+    const uint16_t cp = tx.canonical_ctrl_port();
+    hello[6] = uint8_t(cp); hello[7] = uint8_t(cp >> 8u);
+    hello[10] = static_cast<uint8_t>(0x80u | dst_slot);
+    hello[11] = static_cast<uint8_t>(fid & 0xFFu);
+    (void)tx.send_one(hello, sizeof(hello), 48u);
+    fec.reset_frame(fid);
+    std::array<std::vector<AlfPacket>, 8> pkts;
+    std::array<std::vector<EwRlcRepairPacket>, 8> reps;
+    const uint8_t flg = is_anc ? kAlfInFlagAnchor : 0u;
+    const int eff_y = is_anc ? -1 : 32;
+    for (uint8_t b = 0u; b < 8u; ++b) {
+        const uint16_t sb0 = static_cast<uint16_t>(b * stride);
+        const uint16_t cnt = (b == 7u) ? tail : stride;
+        encode_batch_rans4_alf({&sbs[sb0], cnt}, fid, b, sb0, 112u, int16_t(eff_y), flg, 8u, pkts[b]);
+        for (auto& pkt : pkts[b]) stamp_alf_epoch_and_res(pkt, ep, p720);
+        fec.encode_batch(pkts[b], fid, sid, b, (b == 7u), reps[b]);
+    }
+    for (uint8_t b = 0u; b < 8u; ++b) {
+        for (const auto& pkt : pkts[b]) (void)tx.send_one(pkt.bytes.data(), pkt.size, 32u);
+        for (const auto& rp : reps[b])  (void)tx.send_one(rp.bytes.data(), rp.size, 32u);
+    }
+}
+
+// ==========================================================================
+// 6f) Gate M5.2 T37: Dual-GPU Yield Rule (needs >= 2 hardware adapters; SKIP otherwise, e.g. CI/WARP)
+//     Primary (LanVid Monitor role) runs on adapter A (this run's adapter). An OBS-role engine starts with
+//     `obs_required_luid` = adapter B: the Primary must yield, re-init D3D11 on B, the stream must resume on
+//     the SAME UDP port, every live engine must sit on B, all 8 ring KMT textures must open on a B device
+//     (no cross-adapter KMT), and frames after the yield must stay 0 LSB vs the CPU reference.
+//     Runs LAST: the OBS LUID heartbeat stays fresh for 2 s in the global TDMA registry.
+// ==========================================================================
+int run_t37_dual_gpu_yield(uint64_t luid_a, bool warp_adapter) {
+    ComPtr<IDXGIFactory1> fac1;
+    (void)::CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(fac1.GetAddressOf()));
+    ComPtr<IDXGIAdapter1> adp_b;
+    uint64_t luid_b = 0ull;
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter1> cand;
+        if (fac1->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 d{};
+        if (FAILED(cand->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u || d.VendorId == 0x1414u) continue;
+        const uint64_t cl = (uint64_t(uint32_t(d.AdapterLuid.HighPart)) << 32u) | uint64_t(d.AdapterLuid.LowPart);
+        if (cl != luid_a) { adp_b = cand; luid_b = cl; break; }
+    }
+    if (warp_adapter || !adp_b) {
+        std::printf("[SKIP] T37 (Dual-GPU Yield Rule): needs 2 hardware adapters\n");
+        return 0;
+    }
+
+    constexpr uint16_t kSidT37 = 3701u;
+    const char* kSfx37 = "m52_t37";
+    constexpr int W37 = 1920, AH37 = 1088, VH37 = 1080;
+    UllcD3d11ReceiverEngine pri37{}, obs37{};
+    UllcD3d11ReceiverConfig c37{};
+    c37.listen_port       = 0u;
+    c37.stream_id         = kSidT37;
+    c37.width             = W37;
+    c37.visible_height    = VH37;
+    c37.shm_tag_suffix    = kSfx37;
+    c37.compute_slot_hash = true;
+    if (!pri37.start(c37) || !pri37.stats().is_primary || pri37.adapter_luid() != luid_a) {
+        std::fprintf(stderr, "[FAIL] T37 Primary did not start as Primary on adapter A (luid=0x%llX, want 0x%llX)!\n",
+                     static_cast<unsigned long long>(pri37.adapter_luid()), static_cast<unsigned long long>(luid_a));
+        return 1;
+    }
+    const uint16_t port37 = pri37.bound_udp_port();
+    ConnectedDscpTransport tx37{};
+    (void)tx37.open_connected("127.0.0.1", port37);
+    EwRlcEncoder fec37{};
+    std::vector<QuantizedSuperblock> sbs37(static_cast<size_t>((W37 / 32) * (AH37 / 16)));
+    uint32_t fid37 = 3700u, frames37 = 0u;
+
+    // One closed-loop phase (anchor + P-frames) checked against the CPU reference on whichever engine is Primary.
+    auto run_phase37 = [&](int phase, int n_frames, const char* tag) -> bool {
+        ReferenceSlotBank bank(W37, AH37);
+        std::array<std::vector<uint8_t>, 5> cy, ccb, ccr;
+        for (size_t sl = 0; sl < 5u; ++sl) {
+            cy[sl].assign(size_t(W37 * AH37), 128u);
+            ccb[sl].assign(size_t((W37 / 2) * (AH37 / 2)), 128u);
+            ccr[sl].assign(size_t((W37 / 2) * (AH37 / 2)), 128u);
+        }
+        for (int f = 0; f < n_frames; ++f) {
+            const bool is_anc = (f == 0);
+            const uint32_t fid = ++fid37;
+            const uint64_t exp = prepare_and_reconstruct_t27_cpu_frame(W37, AH37, kDefaultBatchHeightPx, phase + 37, f,
+                                                                       sbs37, bank, cy, ccb, ccr);
+            UllcD3d11ReceiverEngine* prim = pri37.stats().is_primary ? &pri37 : &obs37;
+            const uint64_t before = prim->stats().frames_reconstructed;
+            send_test_frame(tx37, fec37, kSidT37, fid, is_anc, is_anc ? 0u : 1u, sbs37, 540u, 300u, 1u, false);
+            const uint64_t dl = mono_ns() + 2'000'000'000ULL;
+            while (mono_ns() < dl && prim->stats().frames_reconstructed <= before) ::Sleep(1);
+            const auto st = prim->stats();
+            if (st.frames_reconstructed <= before || st.last_slot_fnv1a64 != exp) {
+                std::fprintf(stderr, "[FAIL] T37 %s f=%d: frame not reconstructed or 0-LSB mismatch (GPU=0x%016llX CPU=0x%016llX)!\n",
+                             tag, f, static_cast<unsigned long long>(st.last_slot_fnv1a64), static_cast<unsigned long long>(exp));
+                return false;
+            }
+            ++frames37;
+        }
+        return true;
+    };
+
+    if (!run_phase37(0, 4, "before yield")) return 1;
+
+    // OBS starts on adapter B: the Primary must yield and follow it.
+    UllcD3d11ReceiverConfig o37 = c37;
+    o37.is_obs_host       = true;
+    o37.obs_required_luid = luid_b;
+    const uint64_t t_obs = mono_ns();
+    if (!obs37.start(o37) || obs37.adapter_luid() != luid_b) {
+        std::fprintf(stderr, "[FAIL] T37 OBS-role engine did not start on adapter B!\n");
+        return 1;
+    }
+    const double obs_start_ms = double(mono_ns() - t_obs) * 1e-6;
+    obs37.set_obs_tally_state(2u);
+    double yield_ms = -1.0, resume_ms = -1.0;
+    const uint64_t ydl = t_obs + 3'000'000'000ULL;
+    while (mono_ns() < ydl) {
+        const auto ps = pri37.stats();
+        const auto os = obs37.stats();
+        if (yield_ms < 0.0 && ps.adapter_luid == luid_b) yield_ms = double(mono_ns() - t_obs) * 1e-6;
+        if (yield_ms >= 0.0 && (ps.is_primary || os.is_primary)) {
+            resume_ms = double(mono_ns() - t_obs) * 1e-6;
+            break;
+        }
+        ::Sleep(1);
+    }
+    const auto ps37 = pri37.stats();
+    const auto os37 = obs37.stats();
+    const uint16_t new_port = ps37.is_primary ? ps37.bound_udp_port : os37.bound_udp_port;
+    // 1 s budget from the OBS engine's start() to the resumed stream: covers OBS device creation + warm-up and the
+    // Primary's re-init on adapter B; a per-start HLSL recompile (~2 s of FXC) would blow it.
+    if (yield_ms < 0.0 || resume_ms < 0.0 || resume_ms > 1000.0 || pri37.adapter_luid() != luid_b || new_port != port37) {
+        std::fprintf(stderr, "[FAIL] T37 Primary did not yield to OBS adapter: yield=%.2f ms resume=%.2f ms luid=0x%llX (want 0x%llX) port %u -> %u\n",
+                     yield_ms, resume_ms, static_cast<unsigned long long>(pri37.adapter_luid()),
+                     static_cast<unsigned long long>(luid_b), unsigned(port37), unsigned(new_port));
+        return 1;
+    }
+
+    if (!run_phase37(1, 10, "after yield")) return 1;
+
+    // Every ring slot written after the yield must open on a device of adapter B.
+    ComPtr<ID3D11Device> dev_b;
+    const D3D_FEATURE_LEVEL fl37 = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(::D3D11CreateDevice(adp_b.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   &fl37, 1u, D3D11_SDK_VERSION, &dev_b, nullptr, nullptr))) {
+        std::fprintf(stderr, "[FAIL] T37 cannot create a D3D11 device on adapter B!\n");
+        return 1;
+    }
+    UllcSharedFrameRing ring37{};
+    if (!ring37.open(kSidT37, kSfx37) || ring37.raw_header() == nullptr) {
+        std::fprintf(stderr, "[FAIL] T37 cannot map the shared KMT ring!\n");
+        return 1;
+    }
+    uint32_t kmt_opens37 = 0u;
+    for (size_t k = 0; k < UllcShmRingLayout::kSlotCount; ++k) {
+        const UllcSharedGpuSlot sl = ring37.raw_header()->slots[k];
+        ComPtr<ID3D11Texture2D> tex;
+        if (sl.dxgi_shared_handle == 0ull ||
+            FAILED(dev_b->OpenSharedResource(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(sl.dxgi_shared_handle)),
+                                             __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(tex.GetAddressOf()))) || !tex) {
+            std::fprintf(stderr, "[FAIL] T37 ring slot %zu KMT texture does not open on adapter B!\n", k);
+            return 1;
+        }
+        ++kmt_opens37;
+    }
+    UllcSharedGpuSlot got37{};
+    if (!obs37.acquire_latest_shared_frame(0ull, got37) || got37.protocol_frame_id != fid37) {
+        std::fprintf(stderr, "[FAIL] T37 OBS-role engine did not see the last frame %u (got %u)!\n", fid37, got37.protocol_frame_id);
+        return 1;
+    }
+    const bool obs_was_primary = os37.is_primary;
+    obs37.stop();
+    pri37.stop();
+    ::Sleep(2100); // let the OBS LUID heartbeat expire so later processes are not asked to yield
+    std::printf("[PASS] T37 (Dual-GPU Yield Rule): Primary on LUID 0x%llX yielded to OBS LUID 0x%llX in %.2f ms, stream resumed on :%u "
+                "in %.2f ms (new Primary=%s; OBS start() %.2f ms), %u frames 0 LSB, %u/8 KMT opens on the OBS adapter\n",
+                static_cast<unsigned long long>(luid_a), static_cast<unsigned long long>(luid_b), yield_ms, unsigned(port37),
+                resume_ms, obs_was_primary ? "OBS" : "Monitor", obs_start_ms, frames37, kmt_opens37);
+    return 0;
+}
+
 } // namespace
 
 // Gate M5.2 T36 parent <-> child (`--child-obs-tally`) handshake board in a named file mapping.
@@ -991,6 +1193,13 @@ int run_child_obs_tally_mode(const char* board_name, uint16_t sid, const char* s
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     configure_realtime_pacer_thread();
+    // `--adapter N` pins every receiver in this process AND in spawned child processes to DXGI adapter N
+    // (exported as `ULLC_D3D11_ADAPTER`, which children inherit). Same as setting the variable directly.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--adapter") == 0) {
+            (void)::SetEnvironmentVariableA("ULLC_D3D11_ADAPTER", argv[i + 1]);
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--child-churn") == 0 && i + 3 < argc) {
             return run_child_churn_mode(argv[i + 1], std::atoi(argv[i + 2]),
@@ -1196,6 +1405,9 @@ int main(int argc, char** argv) {
         warp_adapter = (md.VendorId == 0x1414u) || ((md.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u);
     }
     const double first_frame_budget_ms = warp_adapter ? 350.0 : 40.0;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--t37-only") == 0) return run_t37_dual_gpu_yield(rx.adapter_luid(), warp_adapter);
+    }
     ComPtr<ID3D11Device> consumer_dev;
     ComPtr<ID3D11DeviceContext> consumer_ctx;
     const D3D_FEATURE_LEVEL fl11 = D3D_FEATURE_LEVEL_11_0;
@@ -1243,7 +1455,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    ::Sleep(250); // Let child Primary bind UDP `:51377` and claim `Local\LanVidUllcOwner_91_m5kill`
+    // Let child Primary bind UDP `:51377` and claim `Local\LanVidUllcOwner_91_m5kill`
+    if (!wait_child_primary_bound(kTestSid, "m5kill", pi.hProcess, 10000u)) {
+        ::TerminateProcess(pi.hProcess, 9);
+        std::fprintf(stderr, "[FAIL] Child Primary did not bind :%u within 10 s!\n", unsigned(kTestPort));
+        return 1;
+    }
 
     UllcD3d11ReceiverEngine secondary_rx{};
     UllcD3d11ReceiverConfig scfg{};
@@ -1303,10 +1520,10 @@ int main(int argc, char** argv) {
     const uint64_t seq_at_kill = slot_before.frame_seq;
     const uint64_t t_kill_ns   = mono_ns();
     (void)::TerminateProcess(pi.hProcess, 9);
-    (void)::WaitForSingleObject(pi.hProcess, 100);
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
-
+    // Do NOT block on the process handle before polling: the process object is signalled only after the full
+    // kernel rundown, which on NVIDIA (D3D11 device teardown in the KMD) takes ~30..40 ms, while the owner mutex
+    // is abandoned and the UDP socket released well before that. Waiting first measured process-exit latency,
+    // not the Secondary takeover (NVIDIA 1070 Ti finding).
     double socket_takeover_ms = -1.0;
     double first_new_frame_ms = -1.0;
     while ((mono_ns() - t_kill_ns) < 500'000'000ULL) {
@@ -1322,6 +1539,10 @@ int main(int argc, char** argv) {
         }
         ::SwitchToThread();
     }
+    (void)::WaitForSingleObject(pi.hProcess, 1000);
+    const double child_exit_ms = static_cast<double>(mono_ns() - t_kill_ns) * 1e-6;
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
 
     stop_tx.store(true);
     live_tx.join();
@@ -1329,13 +1550,13 @@ int main(int argc, char** argv) {
     secondary_rx.stop();
 
     if (socket_takeover_ms < 0.0 || socket_takeover_ms > 25.0 || final_st.takeover_events == 0u) {
-        std::fprintf(stderr, "[FAIL] Primary kill failover exceeded 25 ms (sock_takeover=%.2f ms, events=%u)!\n",
-                     socket_takeover_ms, final_st.takeover_events);
+        std::fprintf(stderr, "[FAIL] Primary kill failover exceeded 25 ms (sock_takeover=%.2f ms, events=%u, last_to=%.2f)!\n",
+                     socket_takeover_ms, final_st.takeover_events, final_st.last_takeover_ms);
         return 1;
     }
 
-    std::printf("[PASS] Kill-Failover Gate: Primary `TerminateProcess` -> Secondary WAIT_ABANDONED Socket Takeover=%.2f ms (<= 25 ms!), First Reconstructed GPU Frame=%.2f ms, Crashes=0\n",
-                socket_takeover_ms, first_new_frame_ms);
+    std::printf("[PASS] Kill-Failover Gate: Primary `TerminateProcess` -> Secondary WAIT_ABANDONED Socket Takeover=%.2f ms (<= 25 ms!), First Reconstructed GPU Frame=%.2f ms, Child Exit<=%.2f ms, Crashes=0\n",
+                socket_takeover_ms, first_new_frame_ms, child_exit_ms);
 
     // ==========================================================================
     // 4) Gate M5.2 T27: Dynamic Epoch & Resolution Handover (1080p ep1 -> 720p ep2 -> 1080p ep3)
@@ -1521,7 +1742,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[FAIL] T28 spawn child Primary failed!\n");
             return 1;
         }
-        ::Sleep(250);
+        if (!wait_child_primary_bound(kSidT28, "m52_t28", pi28.hProcess, 10000u)) {
+            ::TerminateProcess(pi28.hProcess, 9);
+            std::fprintf(stderr, "[FAIL] T28 child Primary did not bind an auto-pool port within 10 s!\n");
+            return 1;
+        }
 
         UllcD3d11ReceiverEngine sec28{};
         UllcD3d11ReceiverConfig cfg28{};
@@ -1579,10 +1804,8 @@ int main(int argc, char** argv) {
         const uint64_t kill_seq = sl_pre.frame_seq;
         const uint64_t t_kill28 = mono_ns();
         (void)::TerminateProcess(pi28.hProcess, 9);
-        (void)::WaitForSingleObject(pi28.hProcess, 100);
-        ::CloseHandle(pi28.hThread);
-        ::CloseHandle(pi28.hProcess);
-
+        // Poll before waiting on the process handle (see Kill-Failover Gate): on NVIDIA the process object is
+        // signalled ~30..40 ms after the socket is already free.
         double port_takeover_ms = -1.0;
         double resume_ms = -1.0;
         while ((mono_ns() - t_kill28) < 500'000'000ULL) {
@@ -1598,6 +1821,9 @@ int main(int argc, char** argv) {
             }
             ::SwitchToThread();
         }
+        (void)::WaitForSingleObject(pi28.hProcess, 1000);
+        ::CloseHandle(pi28.hThread);
+        ::CloseHandle(pi28.hProcess);
         stop28.store(true);
         tx28_thr.join();
         const uint16_t post_port = sec28.stats().bound_udp_port;
@@ -1694,34 +1920,6 @@ int main(int argc, char** argv) {
     }
 
     // Sends one closed-loop test frame (ULHI hello + 8 rANS4 batches + EW-RLC) the way T27 does.
-    auto send_test_frame = [](ConnectedDscpTransport& tx, EwRlcEncoder& fec, uint16_t sid, uint32_t fid,
-                              bool is_anc, uint32_t dst_slot, std::vector<QuantizedSuperblock>& sbs,
-                              uint16_t stride, uint16_t tail, uint8_t ep, bool p720) {
-        uint8_t hello[20]{};
-        hello[0] = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u;
-        hello[4] = static_cast<uint8_t>(sid & 0xFFu); hello[5] = static_cast<uint8_t>((sid >> 8u) & 0xFFu);
-        const uint16_t cp = tx.canonical_ctrl_port();
-        hello[6] = uint8_t(cp); hello[7] = uint8_t(cp >> 8u);
-        hello[10] = static_cast<uint8_t>(0x80u | dst_slot);
-        hello[11] = static_cast<uint8_t>(fid & 0xFFu);
-        (void)tx.send_one(hello, sizeof(hello), 48u);
-        fec.reset_frame(fid);
-        std::array<std::vector<AlfPacket>, 8> pkts;
-        std::array<std::vector<EwRlcRepairPacket>, 8> reps;
-        const uint8_t flg = is_anc ? kAlfInFlagAnchor : 0u;
-        const int eff_y = is_anc ? -1 : 32;
-        for (uint8_t b = 0u; b < 8u; ++b) {
-            const uint16_t sb0 = static_cast<uint16_t>(b * stride);
-            const uint16_t cnt = (b == 7u) ? tail : stride;
-            encode_batch_rans4_alf({&sbs[sb0], cnt}, fid, b, sb0, 112u, int16_t(eff_y), flg, 8u, pkts[b]);
-            for (auto& pkt : pkts[b]) stamp_alf_epoch_and_res(pkt, ep, p720);
-            fec.encode_batch(pkts[b], fid, sid, b, (b == 7u), reps[b]);
-        }
-        for (uint8_t b = 0u; b < 8u; ++b) {
-            for (const auto& pkt : pkts[b]) (void)tx.send_one(pkt.bytes.data(), pkt.size, 32u);
-            for (const auto& rp : reps[b])  (void)tx.send_one(rp.bytes.data(), rp.size, 32u);
-        }
-    };
 
     // ==========================================================================
     // 6b) Gate M5.2 T35: Dynamic Epoch, Lens & Resolution Handover on the 8-slot KMT ring
@@ -2177,6 +2375,8 @@ int main(int argc, char** argv) {
 
     // 7) Gate M6.1 T32: Chaotic Primary/Secondary Process Churn (20 cycles, random 0..200 ms, 60 fps input)
     if (run_t32_chaotic_churn(exe_path, static_cast<uint32_t>(::GetTickCount64() | 1ull), 20, warp_adapter ? 8.0 : 1.0) != 0) return 1;
+
+    if (run_t37_dual_gpu_yield(rx.adapter_luid(), warp_adapter) != 0) return 1;
 
     return 0;
 }
