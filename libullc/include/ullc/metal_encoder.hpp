@@ -44,6 +44,42 @@ struct UllcMetalStageProfile {
     double fused_total_gpu_us   = 0.0;
     double fused_b0_wall_us     = 0.0;
     double fused_total_wall_us  = 0.0;
+    // Gate M6.2 clock metrology (filled for `UllcMetalProfileClock::SustainedPeak`)
+    double fused_crit_gpu_us     = 0.0;   // cb0 + cb1a (TX critical path; cb1b recon is off the TX path)
+    double fused_crit_p95_us     = 0.0;
+    double fused_total_p95_us    = 0.0;
+    double gpu_busy_pct          = 0.0;   // sum(GPU time) / wall over the measured back-to-back frames
+    double preheat_ms            = 0.0;   // wall time of the gap-free pre-heat flood
+    int    fused_frames          = 0;
+    double fused_span_us         = 0.0;   // p50 of cb1b.GPUEnd - cb0.GPUStart (one-burst frame occupancy)
+    // Diagnostic (SustainedPeak only): the cb0 chain k0..k5 as ONE pipelined CB, encoded three ways.
+    double cb0_chain_serial_us     = 0.0;   // one serial compute encoder
+    double cb0_chain_concurrent_us = 0.0;   // one concurrent encoder + `memoryBarrierWithScope:Buffers` (production)
+    double cb0_chain_split_us      = 0.0;   // one compute encoder per stage
+    double cb0_prefix_k0_k3_us     = 0.0;   // concurrent+barriers, k0..k3 only
+    double cb0_prefix_k0_k4_us     = 0.0;   // k0..k4
+    double cb0_chain_depth1_us     = 0.0;   // k0..k5 concurrent, queue depth 1 (commit -> wait -> commit)
+    double cb0_chain_depth2_us     = 0.0;   // k0..k5 concurrent, queue depth 2
+    double cb0_chain_gap_us[5]     = {};    // depth 1 with CPU idle gap 0 / 100 / 300 / 1000 / 3000 us between CBs
+};
+
+// `Cold`: legacy single-stage bursts (GPU drains between stages -> AGX DVFS parks low; kept for M6.1 comparability).
+// `SustainedPeak`: >= 300 ms gap-free pre-heat, then every stage as a pipelined CB stream (<= 3 in flight, the
+// queue never drains) and 60 back-to-back fused frames -> invariant clock ceiling of the silicon.
+enum class UllcMetalProfileClock : uint8_t { Cold = 0, SustainedPeak = 1 };
+
+// Fused 3-CB path paced at a fixed frame period (60.00 fps = 16 666.7 us), optional 1-WG pre-ignition pulse.
+struct UllcMetalPacedProfile {
+    int    frames          = 0;
+    int    overruns        = 0;       // frames whose wall time exceeded the period
+    double pulse_lead_us   = 0.0;
+    double cb0_p50_us      = 0.0;
+    double crit_p50_us     = 0.0;     // cb0 + cb1a
+    double crit_p95_us     = 0.0;
+    double total_p50_us    = 0.0;     // cb0 + cb1a + cb1b
+    double total_p95_us    = 0.0;
+    double wall_p50_us     = 0.0;
+    double span_p50_us     = 0.0;     // cb1b.GPUEnd - cb0.GPUStart
 };
 
 // Optional real-content frame for `profile_stages_us` (planar 1920x1088 Y + 960x544 Cb/Cr, top 1080 rows visible).
@@ -99,6 +135,7 @@ struct UllcMetalFrameInput {
 struct UllcMetalFrameOutput {
     bool     ok                     = false;
     uint16_t solved_delta_q4        = 96u;
+    uint16_t cpu_check_delta_q4     = 96u;    // CPU reference solve on the same GPU-summed probe bits (|diff| <= 1)
     uint32_t probe_sub_shift        = 2u;   // 2 = 1/4 (1020 WG), 3 = 1/8 (510 WG), 0 = full (1800 WG @ 720p)
     bool     auto_thermal_throttled = false;
     double   cb0_gpu_us             = 0.0;
@@ -107,6 +144,7 @@ struct UllcMetalFrameOutput {
     double   total_gpu_us           = 0.0;
     double   batch0_ready_wall_us   = 0.0;
     double   total_wall_us          = 0.0;
+    double   gpu_span_us            = 0.0;    // cb1b.GPUEndTime - cb0.GPUStartTime (one-burst frame occupancy)
     uint64_t dst_slot_fnv1a64       = 0ull; // Populated when `compute_slot_hash` is requested
 };
 
@@ -129,6 +167,13 @@ struct UllcT30Report {
     UllcMetalStageProfile profile{};             // synthetic aliased pattern vs. slot 0 (chaotic-MV stress)
     UllcMetalStageProfile profile_real35{};      // real `combo_a15` pair @ 35 Mbps (72,916 B/frame @ 60 fps)
     UllcMetalStageProfile profile_real65{};      // real `combo_a15` pair @ 65 Mbps (135,416 B/frame @ 60 fps)
+    UllcMetalStageProfile profile_peak35{};      // Gate M6.2 mode A: SustainedPeak clock, real pair @ 35 Mbps
+    UllcMetalStageProfile profile_peak65{};      // Gate M6.2 mode A: SustainedPeak clock, real pair @ 65 Mbps
+    UllcMetalPacedProfile paced60_plain{};       // Gate M6.2 mode B: 60.00 fps, 180 frames, no pulse
+    UllcMetalPacedProfile paced60_pulse{};       // Gate M6.2 mode B: 60.00 fps, 180 frames, 1-WG pulse 750 us ahead
+    uint64_t             delta_check_frames    = 0u; // GPU `k5b_solve_delta` vs CPU reference solve
+    uint32_t             delta_check_max_abs   = 0u;
+    uint64_t             delta_check_over1     = 0u;
     int                  k3_adv_cases          = 0;  // T34: adversarial MV fields checked (k3 GPU vs CPU normative)
     int                  k3_adv_mismatching    = -1;
     int                  k3_adv_max_err        = -1;
@@ -158,6 +203,8 @@ public:
     uint32_t    simd_execution_width() const noexcept;
     bool        supports_apple7_family() const noexcept;
     double      ema_gpu_phase_us() const noexcept;
+    // GPU `k5b_solve_delta` vs CPU reference solver over every non-fixed-Δ frame since init.
+    void        delta_solver_check(uint64_t& frames, uint32_t& max_abs_diff, uint64_t& over1) const noexcept;
 
     // Resets all 5 VRAM reference slots to neutral mid-gray `128`
     void clear_reference_slots() noexcept;
@@ -202,7 +249,16 @@ public:
 
     // `real_frame == nullptr` => synthetic aliased pattern against slot 0 (chaotic-MV stress, worst case for `k3`).
     UllcMetalStageProfile profile_stages_us(int warmup_iters = 12, int measure_iters = 40,
-                                            const UllcMetalProfileFrame* real_frame = nullptr);
+                                            const UllcMetalProfileFrame* real_frame = nullptr,
+                                            UllcMetalProfileClock clock = UllcMetalProfileClock::Cold);
+
+    // Real-time pacing: `frames` fused encodes released on absolute `mach_wait_until` deadlines `period_us` apart.
+    // `pulse_lead_us > 0` commits a 1-threadgroup `k4` CB that long before each frame (pre-ignition of the AGX
+    // power/clock domain). Must run after any parity check that reads intermediate buffers.
+    UllcMetalPacedProfile profile_paced_us(const UllcMetalProfileFrame* real_frame,
+                                           int frames = 180,
+                                           double period_us = 1.0e6 / 60.0,
+                                           double pulse_lead_us = 0.0);
 
 private:
     struct Impl;

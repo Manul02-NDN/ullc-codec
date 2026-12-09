@@ -1,6 +1,6 @@
 # ULLC Video Codec & Cross-Layer Wireless Transport — Architecture Specification (`v12.2`)
 
-> **Status:** `v12.2` + Gates M1, M2, M3, M4, Gate M5 Studio Windows x64 , Gate M6 Apple Metal iOS Live TX & Gate M6.1 Multi-Process Hardening Verified (`Tensor G3`, `Apple A15`, `Apple M1 Pro`, `Samsung Galaxy S21 / Exynos 2100`, `Google Pixel 3 / Snapdragon 845`, `AMD Ryzen 7 7700 / Realtek 2.5GbE / MSVC 19.44`); Annotated Tag `v12.2-spec` Preserved at Gate M1 Baseline  
+> **Status:** `v12.2` + Gates M1, M2, M3, M4, Gate M5 Studio Windows x64 , Gate M6 Apple Metal iOS Live TX, Gate M6.1 Multi-Process Hardening & Gate M6.2 A15 Clock Metrology / GPU `Δ*` Verified (`Tensor G3`, `Apple A15`, `Apple M1 Pro`, `Samsung Galaxy S21 / Exynos 2100`, `Google Pixel 3 / Snapdragon 845`, `AMD Ryzen 7 7700 / Realtek 2.5GbE / MSVC 19.44`); Annotated Tag `v12.2-spec` Preserved at Gate M1 Baseline  
 > **Target Operating Point:** 1080p60 / 4K60 live multi-camera wireless production over Wi-Fi 5/6/6E (`20–75 Mbit/s`), sub-frame end-to-end codec + transport latency (`3.2–4.7 ms` transmitter critical path on `Exynos 2100`; `3.69 ms` P50 / `6.79 ms` P99 live over-the-air frame delivery under 2-camera contention), zero I-frame congestion spikes, bit-exact cross-ISA & cross-GPU slot reconstruction (`ARM64` $\leftrightarrow$ `x86_64`, `Mali-G78` $\leftrightarrow$ `Adreno 630`).
 
 ---
@@ -277,3 +277,46 @@ To prevent `±18%` `30 Hz` $\Delta^*$ pumping when a `1–2` row horizontal forc
 3. **`T32` Chaotic Primary/Secondary Process Churn (`ullc_test_d3d11_m5`, `--t32-only [seed]`):** `20` cycles under a continuous `60 fps` sender: `3` concurrent process starts `0..200 ms` apart, a concurrent replacement start, `TerminateProcess` of the current Primary and of a Secondary at random `0..200 ms` offsets, plus random in-process engine restarts; every child opens the published KMT textures on the receiver's own adapter and runs a `32 KiB` stack canary in the exact frame depth of `start()`. The pre-fix receiver fails deterministically (**`2` canary hits in cycle `1`**); the fixed receiver passes on `RX 570` with **`0` crashes, `0` `0xc0000409`, `0` canary hits, `0` handle growth** (parent / children), hot Primary re-election + socket bind `P50 = 19.7–22.4 ms`, `Max = 26.8–35.96 ms` (bounded by OS process teardown, `exit = 10–46 ms`), across seeds `0x1F2E3D4C`, `0x00C0FFEE`, `0x5EED0032`.
 4. **8-Slot KMT Ring & Multicam Alignment Delay (`T33`):** `UllcShmRingLayout` `v3` publishes `8` slots backed by `8` `D3D11_RESOURCE_MISC_SHARED` `BGRA8` textures (`+5 × 1080p ≈ 41.5 MB` VRAM). `acquire_shared_frame_delayed(min_seq, d)` returns slot `(published_seq − d) mod 8` for `d = 0..4` frames (`0..66.7 ms @ 60 fps`) — index arithmetic only, `0` copies / allocations — validated by `frame_seq`, a `2`-slot writer guard and the KMT `ring_generation`. `obs-lanvid` exposes it per source as *Multicam Alignment Delay (frames @ 60 fps)* (default `0`), e.g. `2` frames on an `iPhone 13 mini` source (`~42 ms` PGM) to line up with a `Pixel 8 Pro` source (`~74 ms`). OBS and Monitor KMT caches hold `8` textures so delayed reads never re-open shared resources.
 5. **`Apple A15` entropy stage:** the live `IosUllcLiveTransmitter` smoke reports `rANS4 = 0.86 ms` (3-way NEON workers, overlapped with `k7` reconstruction) and `enc = 11.12 ms` total per `1080p` frame.
+
+## 10. Gate M6.2 `Apple A15` Clock Metrology, GPU-Resident `Δ*` Solve & One-Burst Frame Submission
+
+All numbers: `iPhone 13 mini` (`Apple A15 GPU`, `simdWidth = 32`, `Apple7`), real `combo_a15` `1080p` pair, hardware `GPUEndTime - GPUStartTime`. `T30` (real + `±48 px` shear) stays **`0 LSB`** with unchanged `FNV-1a` (`0xfd07dccbda5d0854`, `0x287e35ba36af885a`); `T34` `48 / 48` fields **`0 LSB`**.
+
+1. **Apple AGX idle-clock law (measured, not modelled).** The fused `cb0` chain `k0..k5` submitted as one command buffer, queue depth 1, with an artificial CPU idle gap before each commit:
+
+| GPU idle gap before the CB | `0` | `0.1 ms` | `0.3 ms` | `1 ms` | `3 ms` |
+|---|---|---|---|---|---|
+| `k0..k5` chain (`Apple A15`) | **`2.89 ms`** | `3.06–3.36 ms` | `4.64–5.88 ms` | **`10.81 ms`** | `10.85 ms` |
+| `k0..k5` chain (`Apple M1 Pro`) | `1.19 ms` | `1.19 ms` | `1.20 ms` | `1.90–2.46 ms` | `3.80 ms` |
+
+   After roughly `0.3 ms` of empty GPU queue the A15 firmware parks the GPU clock about `3.4–3.75x` lower and does not ramp it back up within a `10 ms` command buffer. The fused chain itself costs only `+2 %` over the sum of its isolated stages (`2.78` vs `2.72 ms`). Command-buffer encoding (serial, concurrent with `MTLBarrierScopeBuffers`, or one encoder per stage) makes no difference (`2.78 ms` each). The hypothesis that the SLC spills to LPDDR4X was measured and rejected.
+
+2. **Invariant silicon ceiling (Mode A, `SustainedPeak`).** A `>= 300 ms` gap-free pre-heat is followed by each stage as a pipelined command-buffer stream (`<= 3` in flight).
+
+| `k0` | `k1` | `k2` | `k3` OBMC | `k4` E-DCT | `k5` probe `1/4` | `k6` `b0` / rest | `k7` recon + deblock | `Σ k0..k7` |
+|---|---|---|---|---|---|---|---|---|
+| `105 µs` | `406 µs` | `794 µs` | **`510 µs`** | **`282 µs`** | `717 µs` | `50 / 290 µs` | `884 µs` | **`4.04 ms`** (`4.17 ms` @ `65 Mbps`) |
+
+   `k3 / k4 = 1.81` on both clock shelves. The `k3_obmc_pred` rework cut its cycle count by `6.7–7.5x` versus Gate M6.1 (`k3 / k4 = 12.3–13.8`).
+
+3. **GPU-resident `Δ*` solve and one-burst submission.**
+   - `k5b_solve_delta` (`1 × 32` threads) is appended to `cb0` after `k5_probe_only` and a buffer barrier. It does the following:
+     - sums the `32` probe stripes into the `12` bins (`R_all`, `R_U0+U1`);
+     - reproduces `solve_frame_delta_nonref_aware_q4`: monotone envelope in exact integers, log–log interpolation in `precise` float, `2.10x` `L2` rule via the `R_U0+U1` curve when `ref_excludes_l2 == 1`;
+     - copies the `Δ`-dependent words from a host-built `LUT[Δ]` (`Δ ∈ [16, 768]`, `26` words per row) into `params_b0`, `params_rest` and `recon_params`.
+   - The LUT is generated by the same `fill_step_tables_from_grid` and `scale_step_q4` code as the CPU path, so `k6` and `k7` consume bit-identical words for a given `Δ`.
+   - `cb0`, `cb1a` and `cb1b` are committed back-to-back with no CPU wait inside the frame. The CPU reads `Δ*` from `rc_state` in the Batch 0 completion handler.
+   - A CPU reference solve on the same GPU-summed probe bits checks every frame. Over `650+` real-content frames on A15 and `780+` on M1: **`max |Δgpu − Δcpu| = 0` q4**.
+
+4. **Fused 3-CB frame timings (`Apple A15`).**
+
+| Mode | `tx_crit = cb0 + cb1a` P50 (P95) | `total_gpu` P50 (P95) | Frames `> 16.67 ms` / drops | Note |
+|---|---|---|---|---|
+| A, back-to-back, CPU `Δ*` (before) | `9.75 ms` | `14.47 ms` | — | whole frame on the low clock shelf |
+| **A, back-to-back, GPU `Δ*` one burst** | **`5.59 ms` (`6.35`)** | **`8.28 ms` (`9.16`)** | — | `~0.9 ms` CPU gap between frames still resets the clock |
+| B, paced `60.00 fps` × `180` (no camera, reference) | `9.82 ms` | `14.52 ms` | `0` | `11 ms` idle per frame → low shelf; a `750 µs` 1-WG pre-ignition pulse has no effect |
+| **C, live `AVCaptureSession` `1080p60`, fixed `35 Mbps`** | **`3.71 ms` (`3.80`)** | **`8.46 ms` (`8.74`)** | `drop_busy = 0`, `IDR = 0` | `span = 8.57 ms`; live `rANS4 = 1.82 ms`, queue P95 `0.69 ms` |
+
+   In the live camera path the TX-critical part (`cb0 + cb1a`) already runs near the warm clock. The background `cb1b` (`k6` Batches `1..7` + `k7`) still takes `~4.7 ms` against `1.17 ms` at peak. The `5.5 ms` total-GPU target of Gate M6.2 is therefore met only at the silicon ceiling (`Σ k = 4.04 ms`), not in fused real-time cadence. Closing that gap needs cross-frame continuity of GPU work and stays an open item.
+
+5. **NEON `rANS4` (`QOS_CLASS_USER_INTERACTIVE`, real quantized frames):** `35 Mbps`: `0.62 ms` (P95 `0.74`), `65 Mbps`: `0.97 ms` (P95 `1.05`), live `1 + 3`-thread layout.

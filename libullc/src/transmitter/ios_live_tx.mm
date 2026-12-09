@@ -374,6 +374,9 @@ struct UllcIosLiveTransmitter::Impl {
     IosLiveTxStats            stats{};
     std::deque<double>        t_hal_win_ms;
     std::deque<double>        t_queue_win_ms;
+    std::deque<double>        gpu_crit_win_ms;
+    std::deque<double>        gpu_total_win_ms;
+    std::deque<double>        gpu_span_win_ms;
     std::deque<double>        rtt_win_ms;
     std::deque<double>        fps_dt_win_ms;
     uint64_t                  start_host_ns    = 0ull;
@@ -706,6 +709,9 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         impl_->stats.active_epoch_id = cfg.initial_epoch_id ? cfg.initial_epoch_id : 1u;
         impl_->t_hal_win_ms.clear();
         impl_->t_queue_win_ms.clear();
+        impl_->gpu_crit_win_ms.clear();
+        impl_->gpu_total_win_ms.clear();
+        impl_->gpu_span_win_ms.clear();
         impl_->rtt_win_ms.clear();
         impl_->fps_dt_win_ms.clear();
     }
@@ -1300,6 +1306,15 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 impl_->stats.avg_rans_ms            = sum_rans_ms / double(enc_cnt);
                 impl_->stats.avg_total_enc_ms       = sum_tot_ms / double(enc_cnt);
 
+                if (impl_->gpu_total_win_ms.size() >= 240u) {
+                    impl_->gpu_total_win_ms.pop_front();
+                    impl_->gpu_crit_win_ms.pop_front();
+                    impl_->gpu_span_win_ms.pop_front();
+                }
+                impl_->gpu_span_win_ms.push_back(mout.gpu_span_us * 1e-3);
+                impl_->gpu_total_win_ms.push_back(gpu_ms);
+                impl_->gpu_crit_win_ms.push_back((mout.cb0_gpu_us + mout.cb1a_gpu_us) * 1e-3);
+
                 if (t_queue_ms >= 0.0 && t_queue_ms < 100.0) {
                     if (impl_->t_queue_win_ms.size() >= 180u) impl_->t_queue_win_ms.pop_front();
                     impl_->t_queue_win_ms.push_back(t_queue_ms);
@@ -1377,6 +1392,11 @@ IosLiveTxStats UllcIosLiveTransmitter::stats() const {
     out.t_hal_p95_ms   = percentile_from_deque(impl_->t_hal_win_ms,   95.0);
     out.t_queue_p50_ms = percentile_from_deque(impl_->t_queue_win_ms, 50.0);
     out.t_queue_p95_ms = percentile_from_deque(impl_->t_queue_win_ms, 95.0);
+    out.gpu_crit_p50_ms  = percentile_from_deque(impl_->gpu_crit_win_ms,  50.0);
+    out.gpu_crit_p95_ms  = percentile_from_deque(impl_->gpu_crit_win_ms,  95.0);
+    out.gpu_total_p50_ms = percentile_from_deque(impl_->gpu_total_win_ms, 50.0);
+    out.gpu_total_p95_ms = percentile_from_deque(impl_->gpu_total_win_ms, 95.0);
+    out.gpu_span_p50_ms  = percentile_from_deque(impl_->gpu_span_win_ms,  50.0);
     out.rtt_p50_ms     = percentile_from_deque(impl_->rtt_win_ms,     50.0);
     const double dt_ms = percentile_from_deque(impl_->fps_dt_win_ms,  50.0);
     out.sensor_fps     = (dt_ms > 1.0) ? (1000.0 / dt_ms) : 0.0;
@@ -1385,13 +1405,14 @@ IosLiveTxStats UllcIosLiveTransmitter::stats() const {
 
 std::string UllcIosLiveTransmitter::format_summary() const {
     const auto s = stats();
-    char buf[512]{};
+    char buf[640]{};
     std::snprintf(
         buf, sizeof(buf),
-        "ULLC iOS Metal TX [%ux%u ep=%u %s]: %.1f Mbps | Metal=%.2f ms (b0=%.2f ms) | HAL=%.2f ms (q=%.3f ms) | RTT=%.2f ms | clean=%u/5 (pin=%d) | AWDL_surv=%llu | FNV1a=%llu/%llu | rANS4=%.2f ms | enc=%.2f ms",
+        "ULLC iOS Metal TX [%ux%u ep=%u %s]: %.1f Mbps | Metal=%.2f ms (b0=%.2f ms) | gpu_crit p50/p95=%.2f/%.2f ms | gpu_total p50/p95=%.2f/%.2f ms (span %.2f) | HAL=%.2f ms (q=%.3f ms) | RTT=%.2f ms | clean=%u/5 (pin=%d) | AWDL_surv=%llu | FNV1a=%llu/%llu | rANS4=%.2f ms | enc=%.2f ms",
         s.active_width, s.active_height, unsigned(s.active_epoch_id),
         s.last_tally_on_air ? "ON_AIR" : "PREVIEW",
         s.inst_bitrate_mbps, s.avg_metal_gpu_ms, s.avg_b0_ready_ms,
+        s.gpu_crit_p50_ms, s.gpu_crit_p95_ms, s.gpu_total_p50_ms, s.gpu_total_p95_ms, s.gpu_span_p50_ms,
         s.t_hal_p50_ms, s.t_queue_p50_ms, s.rtt_p50_ms,
         unsigned(s.clean_slot_count), int(s.pinned_slot_idx),
         static_cast<unsigned long long>(s.awdl_excursions_observed),

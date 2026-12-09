@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -104,6 +105,31 @@ struct alignas(16) MetalReconParamsCpu {
     uint32_t pos_of_rank[4][4];
 };
 static_assert(sizeof(MetalReconParamsCpu) == 144u, "MetalReconParamsCpu must match MSL UllcMetalReconParams (144 B)");
+
+// Mirror of MSL `UllcSolveDeltaParams` (`k5b_solve_delta`).
+struct SolveDeltaParamsCpu {
+    uint32_t probe_q4[6];
+    uint32_t target_total_bits;
+    uint32_t target_reliable_bits;
+    uint32_t ref_excludes_l2;
+    uint32_t fixed_delta_q4;
+    uint32_t stripes;
+    uint32_t stripe_stride;
+    uint32_t lut_row_words;
+    uint32_t n_ana;
+    uint32_t n_rec;
+    uint32_t pad0;
+    uint32_t ana_off[20];
+    uint32_t rec_off[8];
+};
+static_assert(sizeof(SolveDeltaParamsCpu) == 176u, "SolveDeltaParamsCpu must match MSL UllcSolveDeltaParams");
+
+// Δ-dependent words of `MetalAnalysisParamsCpu` (probe-grid index 2 = the solved Δ*) and `MetalReconParamsCpu`.
+constexpr uint32_t kDeltaLutMin   = 16u;
+constexpr uint32_t kDeltaLutMax   = 768u;
+constexpr uint32_t kDeltaLutAna   = 18u;  // delta_y[2][0..3], inv_delta_y[2][0..3], delta_uv[2][0..3], inv_delta_uv[2][0..3], lambda_y[0][2], lambda_uv[0][2]
+constexpr uint32_t kDeltaLutRec   = 8u;   // dy_dc, dy_l0..l2, duv_l0..l2, frame_delta
+constexpr uint32_t kDeltaLutRow   = kDeltaLutAna + kDeltaLutRec;
 
 struct alignas(16) SbMetaCpu {
     int32_t mv0;
@@ -221,6 +247,72 @@ double median_val(std::vector<double> v) noexcept {
     return v[v.size() / 2u];
 }
 
+double pct_val(std::vector<double> v, double pct) noexcept {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t idx = std::min(v.size() - 1u, size_t(std::ceil(pct / 100.0 * double(v.size()))) - (pct > 0.0 ? 1u : 0u));
+    return v[idx];
+}
+
+uint64_t host_ns_now() noexcept {
+    static mach_timebase_info_data_t tb{};
+    if (tb.denom == 0u) mach_timebase_info(&tb);
+    return mach_absolute_time() * tb.numer / tb.denom;
+}
+
+uint64_t ns_to_mach(uint64_t ns) noexcept {
+    static mach_timebase_info_data_t tb{};
+    if (tb.denom == 0u) mach_timebase_info(&tb);
+    return ns * tb.denom / tb.numer;
+}
+
+// 1920x1080 `'420f'` IOSurface-backed pixel buffer from a real planar frame or the synthetic aliased pattern.
+CVPixelBufferRef create_profile_pixbuf(const UllcMetalProfileFrame* real_frame) {
+    constexpr uint32_t W = 1920u, vis_H = 1080u;
+    NSDictionary* attrs = @{
+        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+        (id)kCVPixelBufferMetalCompatibilityKey  : @YES
+    };
+    CVPixelBufferRef pix = nullptr;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, W, vis_H, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                            (__bridge CFDictionaryRef)attrs, &pix) != kCVReturnSuccess || !pix) {
+        return nullptr;
+    }
+    CVPixelBufferLockBaseAddress(pix, 0);
+    auto* py  = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pix, 0));
+    auto* puv = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pix, 1));
+    const size_t sy  = CVPixelBufferGetBytesPerRowOfPlane(pix, 0);
+    const size_t suv = CVPixelBufferGetBytesPerRowOfPlane(pix, 1);
+    const bool use_real = real_frame && real_frame->y && real_frame->cb && real_frame->cr;
+    if (use_real) {
+        for (uint32_t y = 0; y < vis_H; ++y) {
+            std::memcpy(py + y * sy, real_frame->y + size_t(y) * real_frame->y_stride, W);
+        }
+        for (uint32_t y = 0; y < vis_H / 2u; ++y) {
+            const uint8_t* scb = real_frame->cb + size_t(y) * real_frame->uv_stride;
+            const uint8_t* scr = real_frame->cr + size_t(y) * real_frame->uv_stride;
+            for (uint32_t x = 0; x < W / 2u; ++x) {
+                puv[y * suv + x * 2 + 0] = scb[x];
+                puv[y * suv + x * 2 + 1] = scr[x];
+            }
+        }
+    } else {
+        for (uint32_t y = 0; y < vis_H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                py[y * sy + x] = static_cast<uint8_t>(40 + ((x * 13 + y * 9 + (x ^ y)) % 175));
+            }
+        }
+        for (uint32_t y = 0; y < vis_H / 2u; ++y) {
+            for (uint32_t x = 0; x < W / 2u; ++x) {
+                puv[y * suv + x * 2 + 0] = static_cast<uint8_t>(112 + ((x + y) & 31));
+                puv[y * suv + x * 2 + 1] = static_cast<uint8_t>(140 - ((x ^ y) & 31));
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pix, 0);
+    return pix;
+}
+
 void unpack_sbs_range(const SbMetaCpu* meta_ptr,
                       const int32_t* quant_ptr,
                       uint32_t sb_begin,
@@ -268,6 +360,14 @@ struct UllcMetalEncoder::Impl {
     id<MTLComputePipelineState> pso_k7a_recon   = nil;
     id<MTLComputePipelineState> pso_k7b_deb_v   = nil;
     id<MTLComputePipelineState> pso_k7c_deb_h   = nil;
+    id<MTLComputePipelineState> pso_k5b_solve   = nil;
+    id<MTLBuffer>               buf_solve_params = nil;
+    id<MTLBuffer>               buf_rc_state     = nil;   // [0] = GPU Δ*, [1..12] = summed probe bits (R_all, R_U0U1)
+    id<MTLBuffer>               buf_delta_lut    = nil;   // (768 - 16 + 1) x 26 u32, built once by the host
+    SolveDeltaParamsCpu         solve_tpl{};              // offsets / LUT geometry (per-frame fields patched)
+    uint64_t                    delta_check_frames  = 0u;
+    uint32_t                    delta_check_max_abs = 0u;
+    uint64_t                    delta_check_over1   = 0u;
 
     // Coherent Apple Silicon Unified Memory buffers (`MTLResourceStorageModeShared`)
     id<MTLBuffer> buf_cur_y         = nil;
@@ -342,6 +442,10 @@ void UllcMetalEncoder::shutdown() noexcept {
     impl_->pso_k7a_recon  = nil;
     impl_->pso_k7b_deb_v  = nil;
     impl_->pso_k7c_deb_h  = nil;
+    impl_->pso_k5b_solve  = nil;
+    impl_->buf_solve_params = nil;
+    impl_->buf_rc_state     = nil;
+    impl_->buf_delta_lut    = nil;
 
     impl_->buf_cur_y         = nil;
     impl_->buf_cur_cb        = nil;
@@ -451,7 +555,8 @@ bool UllcMetalEncoder::init(uint32_t max_width,
             !make_pso(@"k6_quant_batch",                impl_->pso_k6_quant) ||
             !make_pso(@"k7a_recon_idct_obmc",           impl_->pso_k7a_recon) ||
             !make_pso(@"k7b_deblock_pass_v",            impl_->pso_k7b_deb_v) ||
-            !make_pso(@"k7c_deblock_pass_h_commit",     impl_->pso_k7c_deb_h))
+            !make_pso(@"k7c_deblock_pass_h_commit",     impl_->pso_k7c_deb_h) ||
+            !make_pso(@"k5b_solve_delta",               impl_->pso_k5b_solve))
         {
             shutdown();
             return false;
@@ -507,7 +612,66 @@ bool UllcMetalEncoder::init(uint32_t max_width,
         impl_->buf_params_rest   = [impl_->device newBufferWithLength:sizeof(MetalAnalysisParamsCpu)   options:sh];
         impl_->buf_recon_params  = [impl_->device newBufferWithLength:sizeof(MetalReconParamsCpu)      options:sh];
 
-        if (!impl_->buf_cur_y || !impl_->buf_slot_y || !impl_->buf_quant_packed || !impl_->buf_recon_params) {
+        impl_->buf_solve_params  = [impl_->device newBufferWithLength:sizeof(SolveDeltaParamsCpu)       options:sh];
+        impl_->buf_rc_state      = [impl_->device newBufferWithLength:16u * sizeof(uint32_t)           options:sh];
+        impl_->buf_delta_lut     = [impl_->device newBufferWithLength:size_t(kDeltaLutMax - kDeltaLutMin + 1u) *
+                                                                       kDeltaLutRow * sizeof(uint32_t) options:sh];
+        if (impl_->buf_delta_lut) {
+            // Host-built LUT[Δ]: the exact CPU functions, so GPU-solved and CPU-solved frames feed `k6` / `k7`
+            // bit-identical words for the same Δ.
+            auto* lut = static_cast<uint32_t*>([impl_->buf_delta_lut contents]);
+            for (uint32_t d = kDeltaLutMin; d <= kDeltaLutMax; ++d) {
+                MetalAnalysisParamsCpu t{};
+                std::array<uint16_t, kProbeCount> g{};
+                g.fill(uint16_t(d));
+                fill_step_tables_from_grid(t, g);
+                uint32_t* row = lut + size_t(d - kDeltaLutMin) * kDeltaLutRow;
+                size_t k = 0;
+                for (int c = 0; c < 4; ++c) row[k++] = t.delta_y_q4[2][c];
+                for (int c = 0; c < 4; ++c) row[k++] = t.inv_delta_y_q16[2][c];
+                for (int c = 0; c < 4; ++c) row[k++] = t.delta_uv_q4[2][c];
+                for (int c = 0; c < 4; ++c) row[k++] = t.inv_delta_uv_q16[2][c];
+                row[k++] = t.lambda_y_q4[0][2];
+                row[k++] = t.lambda_uv_q4[0][2];
+                const uint16_t bf = static_cast<uint16_t>(std::clamp<uint32_t>(d * 32u, 16u, 65535u));
+                row[k++] = scale_step_q4(bf, kDcStepScaleQ8);
+                row[k++] = scale_step_q4(bf, kLumaLayerScaleQ8[0]);
+                row[k++] = scale_step_q4(bf, kLumaLayerScaleQ8[1]);
+                row[k++] = scale_step_q4(bf, kLumaLayerScaleQ8[2]);
+                row[k++] = scale_step_q4(bf, kChromaLayerScaleQ8[0]);
+                row[k++] = scale_step_q4(bf, kChromaLayerScaleQ8[1]);
+                row[k++] = scale_step_q4(bf, kChromaLayerScaleQ8[2]);
+                row[k++] = d;
+            }
+            auto& tp = impl_->solve_tpl;
+            tp = SolveDeltaParamsCpu{};
+            tp.stripes       = Impl::kProbeStripes;
+            tp.stripe_stride = Impl::kStripeStrideU32;
+            tp.lut_row_words = kDeltaLutRow;
+            tp.n_ana         = kDeltaLutAna;
+            tp.n_rec         = kDeltaLutRec;
+            auto woff = [](size_t byte_off) { return uint32_t(byte_off / sizeof(uint32_t)); };
+            using A = MetalAnalysisParamsCpu;
+            using R = MetalReconParamsCpu;
+            size_t k = 0;
+            for (uint32_t c = 0; c < 4u; ++c) tp.ana_off[k++] = woff(offsetof(A, delta_y_q4))       + 2u * 4u + c;
+            for (uint32_t c = 0; c < 4u; ++c) tp.ana_off[k++] = woff(offsetof(A, inv_delta_y_q16))  + 2u * 4u + c;
+            for (uint32_t c = 0; c < 4u; ++c) tp.ana_off[k++] = woff(offsetof(A, delta_uv_q4))      + 2u * 4u + c;
+            for (uint32_t c = 0; c < 4u; ++c) tp.ana_off[k++] = woff(offsetof(A, inv_delta_uv_q16)) + 2u * 4u + c;
+            tp.ana_off[k++] = woff(offsetof(A, lambda_y_q4))  + 2u;
+            tp.ana_off[k++] = woff(offsetof(A, lambda_uv_q4)) + 2u;
+            tp.rec_off[0] = woff(offsetof(R, dy_dc_q4));
+            tp.rec_off[1] = woff(offsetof(R, dy_l0_q4));
+            tp.rec_off[2] = woff(offsetof(R, dy_l1_q4));
+            tp.rec_off[3] = woff(offsetof(R, dy_l2_q4));
+            tp.rec_off[4] = woff(offsetof(R, duv_l0_q4));
+            tp.rec_off[5] = woff(offsetof(R, duv_l1_q4));
+            tp.rec_off[6] = woff(offsetof(R, duv_l2_q4));
+            tp.rec_off[7] = woff(offsetof(R, frame_delta_q4));
+        }
+
+        if (!impl_->buf_cur_y || !impl_->buf_slot_y || !impl_->buf_quant_packed || !impl_->buf_recon_params ||
+            !impl_->buf_solve_params || !impl_->buf_rc_state || !impl_->buf_delta_lut) {
             shutdown();
             return false;
         }
@@ -517,6 +681,12 @@ bool UllcMetalEncoder::init(uint32_t max_width,
         impl_->ready = true;
         return true;
     }
+}
+
+void UllcMetalEncoder::delta_solver_check(uint64_t& frames, uint32_t& max_abs_diff, uint64_t& over1) const noexcept {
+    frames       = impl_ ? impl_->delta_check_frames : 0u;
+    max_abs_diff = impl_ ? impl_->delta_check_max_abs : 0u;
+    over1        = impl_ ? impl_->delta_check_over1 : 0u;
 }
 
 bool UllcMetalEncoder::is_ready() const noexcept {
@@ -720,6 +890,62 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         // Clear 2 KB probe stripes directly in coherent Unified Memory (< 0.1 us on CPU!)
         std::memset([impl_->buf_probe_stripes contents], 0, Impl::kProbeWords * sizeof(uint32_t));
 
+        // Pre-fill `cb1a` / `cb1b` parameters BEFORE `cb0` is committed. Every Δ-independent word is final here;
+        // the Δ-dependent words (grid index 2 steps / lambdas, recon steps) are overwritten on the GPU by
+        // `k5b_solve_delta` from LUT[Δ*], so the CPU never waits for `cb0` inside the frame.
+        const uint32_t batch_h_px   = static_cast<uint32_t>(p_cb0->batch_height_px);
+        const uint32_t batch0_rows  = std::max(1u, batch_h_px / 16u);
+        const uint32_t batch0_sbs   = std::min(total_sb, batch0_rows * sb_cols); // 540 @ 1080p, 240 @ 720p
+        const uint32_t rest_sbs     = total_sb - batch0_sbs;
+
+        auto* p_b0   = static_cast<MetalAnalysisParamsCpu*>([impl_->buf_params_b0 contents]);
+        auto* p_rest = static_cast<MetalAnalysisParamsCpu*>([impl_->buf_params_rest contents]);
+        *p_b0 = *p_cb0;
+        fill_step_tables_from_grid(*p_b0, probe_grid);
+        p_b0->quant_sb_offset = 0u;
+        p_b0->quant_sb_count  = batch0_sbs;
+
+        *p_rest = *p_b0;
+        p_rest->quant_sb_offset = batch0_sbs;
+        p_rest->quant_sb_count  = rest_sbs;
+
+        const uint16_t base_freq_q4 = static_cast<uint16_t>(
+            std::clamp<uint32_t>(uint32_t(probe_grid[2]) * 32u, 16u, 65535u));
+        auto* p_rec = static_cast<MetalReconParamsCpu*>([impl_->buf_recon_params contents]);
+        std::memset(p_rec, 0, sizeof(MetalReconParamsCpu));
+        p_rec->width           = W;
+        p_rec->height          = H;
+        p_rec->visible_height  = vis_H;
+        p_rec->sb_cols         = sb_cols;
+        p_rec->sb_rows         = sb_rows;
+        p_rec->cur_slot        = dst_slot;
+        p_rec->fallback_slot   = ref_slot;
+        p_rec->theta_q16       = kDefaultCentroidThetaQ16;
+        p_rec->dy_dc_q4        = scale_step_q4(base_freq_q4, kDcStepScaleQ8);
+        p_rec->dy_l0_q4        = scale_step_q4(base_freq_q4, kLumaLayerScaleQ8[0]);
+        p_rec->dy_l1_q4        = scale_step_q4(base_freq_q4, kLumaLayerScaleQ8[1]);
+        p_rec->dy_l2_q4        = scale_step_q4(base_freq_q4, kLumaLayerScaleQ8[2]);
+        p_rec->duv_l0_q4       = scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[0]);
+        p_rec->duv_l1_q4       = scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[1]);
+        p_rec->duv_l2_q4       = scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[2]);
+        p_rec->frame_delta_q4  = probe_grid[2];
+        p_rec->batch_height_px = int32_t(batch_h_px);
+        p_rec->eff_y_clean     = in.eff_y_clean;
+        p_rec->ref_excludes_l2 = in.ref_excludes_l2 ? 1u : 0u;
+        p_rec->use_single_step = 2u; // Bit 1 (`2u`): reuse exact 8-bit OBMC `pred` cached in `scratch_y/cb/cr` by `k3_obmc_pred`!
+        std::memcpy(p_rec->pos_of_rank, impl_->rom_pos_of_rank, sizeof(impl_->rom_pos_of_rank));
+
+
+        auto* p_solve = static_cast<SolveDeltaParamsCpu*>([impl_->buf_solve_params contents]);
+        *p_solve = impl_->solve_tpl;
+        for (size_t i = 0; i < kProbeCount; ++i) p_solve->probe_q4[i] = probe_grid[i];
+        p_solve->target_total_bits    = static_cast<uint32_t>(std::max(10000.0, double(in.target_frame_bytes) * 8.0 * 0.82));
+        p_solve->target_reliable_bits = static_cast<uint32_t>(double(p_solve->target_total_bits) * 0.72);
+        p_solve->ref_excludes_l2      = in.ref_excludes_l2 ? 1u : 0u;
+        p_solve->fixed_delta_q4       = in.fixed_delta_q4;
+        auto* rc_state = static_cast<uint32_t*>([impl_->buf_rc_state contents]);
+        rc_state[0] = 0u;
+
         // ======================================================================
         // Command Buffer `cb0`: ONE compute encoder `k0` -> `k1a/k1b` -> `k2` -> `k3` -> `k4` -> `k5`
         //   (concurrent dispatch type + explicit `MTLBarrierScopeBuffers` barrier between dependent passes)
@@ -804,83 +1030,22 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         [enc0 dispatchThreadgroups:MTLSizeMake(probe_wgs, 1u, 1u)
              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
+        // `k5b`: GPU-resident Δ* solve -> LUT[Δ*] words into `params_b0` / `params_rest` / `recon_params`.
+        [enc0 memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc0 setComputePipelineState:impl_->pso_k5b_solve];
+        [enc0 setBuffer:impl_->buf_probe_stripes offset:0 atIndex:0];
+        [enc0 setBuffer:impl_->buf_solve_params  offset:0 atIndex:1];
+        [enc0 setBuffer:impl_->buf_delta_lut     offset:0 atIndex:2];
+        [enc0 setBuffer:impl_->buf_params_b0     offset:0 atIndex:3];
+        [enc0 setBuffer:impl_->buf_params_rest   offset:0 atIndex:4];
+        [enc0 setBuffer:impl_->buf_recon_params  offset:0 atIndex:5];
+        [enc0 setBuffer:impl_->buf_rc_state      offset:0 atIndex:6];
+        [enc0 dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
         [enc0 endEncoding];
-        [cb0 commit];
-        [cb0 waitUntilCompleted];
+        [cb0 commit];   // no wait: `cb1a` / `cb1b` follow in the same burst (0 us CPU round-trip inside the frame)
 
-        if (cv_tex_y) CFRelease(cv_tex_y);
-        if (cv_tex_cbcr) CFRelease(cv_tex_cbcr);
-
-        // ======================================================================
-        // Coherent Unified-Memory `Δ*` Solve (< 5 us, 0 PCIe/staging copies!)
-        // ======================================================================
-        uint16_t solved_delta_q4 = seed_delta;
-        if (in.fixed_delta_q4 != 0u) {
-            solved_delta_q4 = in.fixed_delta_q4;
-        } else {
-            const auto* pbuf = static_cast<const uint32_t*>([impl_->buf_probe_stripes contents]);
-            std::array<uint32_t, kProbeCount> probe_all_bits{};
-            std::array<uint32_t, kProbeCount> probe_u0u1_bits{};
-            for (size_t p = 0; p < kProbeCount; ++p) {
-                uint64_t all_b = 0ull, u01_b = 0ull;
-                for (uint32_t st = 0; st < Impl::kProbeStripes; ++st) {
-                    all_b += pbuf[st * Impl::kStripeStrideU32 + p];
-                    u01_b += pbuf[st * Impl::kStripeStrideU32 + 6u + p];
-                }
-                probe_all_bits[p]  = static_cast<uint32_t>(std::clamp<uint64_t>(all_b, 1ull, 0xFFFFFFFFull));
-                probe_u0u1_bits[p] = static_cast<uint32_t>(std::clamp<uint64_t>(u01_b, 1ull, 0xFFFFFFFFull));
-            }
-            const uint32_t target_total_bits    = static_cast<uint32_t>(std::max(10000.0, double(in.target_frame_bytes) * 8.0 * 0.82));
-            const uint32_t target_reliable_bits = static_cast<uint32_t>(double(target_total_bits) * 0.72);
-            const auto dual = solve_frame_delta_nonref_aware_q4(
-                probe_grid, probe_all_bits, probe_u0u1_bits, target_reliable_bits, target_total_bits, in.ref_excludes_l2);
-            solved_delta_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(dual.delta_q4, 16u, 768u));
-        }
-        impl_->prev_delta_q4 = solved_delta_q4;
-
-        // Populate `cb1a` (Batch 0) & `cb1b` (Batches 1..7 + 3-pass Slot Recon/Deblock) parameters
-        const uint32_t batch_h_px   = static_cast<uint32_t>(p_cb0->batch_height_px);
-        const uint32_t batch0_rows  = std::max(1u, batch_h_px / 16u);
-        const uint32_t batch0_sbs   = std::min(total_sb, batch0_rows * sb_cols); // 540 @ 1080p, 240 @ 720p
-        const uint32_t rest_sbs     = total_sb - batch0_sbs;
-
-        probe_grid[2] = solved_delta_q4;
-        auto* p_b0   = static_cast<MetalAnalysisParamsCpu*>([impl_->buf_params_b0 contents]);
-        auto* p_rest = static_cast<MetalAnalysisParamsCpu*>([impl_->buf_params_rest contents]);
-        *p_b0 = *p_cb0;
-        fill_step_tables_from_grid(*p_b0, probe_grid);
-        p_b0->quant_sb_offset = 0u;
-        p_b0->quant_sb_count  = batch0_sbs;
-
-        *p_rest = *p_b0;
-        p_rest->quant_sb_offset = batch0_sbs;
-        p_rest->quant_sb_count  = rest_sbs;
-
-        const uint16_t base_freq_q4 = static_cast<uint16_t>(
-            std::clamp<uint32_t>(uint32_t(solved_delta_q4) * 32u, 16u, 65535u));
-        auto* p_rec = static_cast<MetalReconParamsCpu*>([impl_->buf_recon_params contents]);
-        std::memset(p_rec, 0, sizeof(MetalReconParamsCpu));
-        p_rec->width           = W;
-        p_rec->height          = H;
-        p_rec->visible_height  = vis_H;
-        p_rec->sb_cols         = sb_cols;
-        p_rec->sb_rows         = sb_rows;
-        p_rec->cur_slot        = dst_slot;
-        p_rec->fallback_slot   = ref_slot;
-        p_rec->theta_q16       = kDefaultCentroidThetaQ16;
-        p_rec->dy_dc_q4        = scale_step_q4(base_freq_q4, kDcStepScaleQ8);
-        p_rec->dy_l0_q4        = scale_step_q4(base_freq_q4, kLumaLayerScaleQ8[0]);
-        p_rec->dy_l1_q4        = scale_step_q4(base_freq_q4, kLumaLayerScaleQ8[1]);
-        p_rec->dy_l2_q4        = scale_step_q4(base_freq_q4, kLumaLayerScaleQ8[2]);
-        p_rec->duv_l0_q4       = scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[0]);
-        p_rec->duv_l1_q4       = scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[1]);
-        p_rec->duv_l2_q4       = scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[2]);
-        p_rec->frame_delta_q4  = solved_delta_q4;
-        p_rec->batch_height_px = int32_t(batch_h_px);
-        p_rec->eff_y_clean     = in.eff_y_clean;
-        p_rec->ref_excludes_l2 = in.ref_excludes_l2 ? 1u : 0u;
-        p_rec->use_single_step = 2u; // Bit 1 (`2u`): reuse exact 8-bit OBMC `pred` cached in `scratch_y/cb/cr` by `k3_obmc_pred`!
-        std::memcpy(p_rec->pos_of_rank, impl_->rom_pos_of_rank, sizeof(impl_->rom_pos_of_rank));
+        const volatile uint32_t* rc_ptr = static_cast<const volatile uint32_t*>([impl_->buf_rc_state contents]);
 
         out_frame_sbs.resize(total_sb);
         const auto* meta_ptr  = static_cast<const SbMetaCpu*>([impl_->buf_sb_meta contents]);
@@ -932,7 +1097,7 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
                 if (p_b0_unpacked_done->exchange(true, std::memory_order_acq_rel)) return;
                 p_b0_ready_ns->store(metal_mono_ns(), std::memory_order_release);
                 unpack_sbs_range(meta_ptr, quant_ptr, 0u, batch0_sbs, sbs_base);
-                (*p_user_cb)(std::span<const QuantizedSuperblock>(sbs_base, batch0_sbs), solved_delta_q4);
+                (*p_user_cb)(std::span<const QuantizedSuperblock>(sbs_base, batch0_sbs), uint16_t(rc_ptr[0]));
                 dispatch_semaphore_signal(b0_cb_sem);
             };
             if (has_event) {
@@ -1025,6 +1190,25 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         [cb1b commit];
 
         [cb1a waitUntilCompleted];
+        const uint16_t solved_delta_q4 = static_cast<uint16_t>(rc_ptr[0]);
+        impl_->prev_delta_q4 = solved_delta_q4;
+        uint16_t cpu_delta_q4 = solved_delta_q4;
+        if (in.fixed_delta_q4 == 0u) {
+            // Control check: the CPU reference solver on the very same GPU-summed probe bits.
+            std::array<uint32_t, kProbeCount> all_b{}, u01_b{};
+            for (size_t i = 0; i < kProbeCount; ++i) {
+                all_b[i] = rc_ptr[1u + i];
+                u01_b[i] = rc_ptr[7u + i];
+            }
+            const uint32_t tt = static_cast<uint32_t>(std::max(10000.0, double(in.target_frame_bytes) * 8.0 * 0.82));
+            const uint32_t tr = static_cast<uint32_t>(double(tt) * 0.72);
+            const auto dual = solve_frame_delta_nonref_aware_q4(probe_grid, all_b, u01_b, tr, tt, in.ref_excludes_l2);
+            cpu_delta_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(dual.delta_q4, 16u, 768u));
+            const uint32_t diff = uint32_t(std::abs(int(cpu_delta_q4) - int(solved_delta_q4)));
+            ++impl_->delta_check_frames;
+            impl_->delta_check_max_abs = std::max(impl_->delta_check_max_abs, diff);
+            if (diff > 1u) ++impl_->delta_check_over1;
+        }
         if (!in.on_batch0_ready) {
             unpack_sbs_range(meta_ptr, quant_ptr, 0u, batch0_sbs, out_frame_sbs.data());
         } else if (b0_cb_sem != nullptr) {
@@ -1045,6 +1229,8 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         }
 
         [cb1b waitUntilCompleted];
+        if (cv_tex_y) CFRelease(cv_tex_y);
+        if (cv_tex_cbcr) CFRelease(cv_tex_cbcr);
 
         const uint64_t t_wall1 = metal_mono_ns();
         const uint64_t b0_ns   = b0_ready_ns.load(std::memory_order_acquire);
@@ -1067,6 +1253,8 @@ bool UllcMetalEncoder::encode_frame(const UllcMetalFrameInput& in,
         out_stats.cb0_gpu_us             = cb0_us;
         out_stats.cb1a_gpu_us            = cb1a_us;
         out_stats.cb1b_gpu_us            = cb1b_us;
+        out_stats.cpu_check_delta_q4     = cpu_delta_q4;
+        out_stats.gpu_span_us            = (cb1b.GPUEndTime > cb0.GPUStartTime) ? ((cb1b.GPUEndTime - cb0.GPUStartTime) * 1e6) : 0.0;
         out_stats.total_gpu_us           = tot_gpu;
         out_stats.batch0_ready_wall_us   = (b0_ns > t_wall0) ? (double(b0_ns - t_wall0) * 1e-3) : (double(t_wall1 - t_wall0) * 1e-3);
         out_stats.total_wall_us          = double(t_wall1 - t_wall0) * 1e-3;
@@ -1281,7 +1469,9 @@ int UllcMetalEncoder::verify_k3_adversarial_parity(uint32_t seed, int cases, int
 }
 
 UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int measure_iters,
-                                                          const UllcMetalProfileFrame* real_frame) {
+                                                          const UllcMetalProfileFrame* real_frame,
+                                                          UllcMetalProfileClock clock) {
+    const bool sustained = (clock == UllcMetalProfileClock::SustainedPeak);
     UllcMetalStageProfile prof{};
     if (!is_ready()) return prof;
 
@@ -1289,48 +1479,9 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
         constexpr uint32_t W = 1920u, vis_H = 1080u, H = 1088u, sb_cols = 60u, sb_rows = 68u, total_sb = 4080u;
         if (W > impl_->max_width || H > impl_->max_aligned_height) return prof;
 
-        NSDictionary* attrs = @{
-            (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
-            (id)kCVPixelBufferMetalCompatibilityKey  : @YES
-        };
-        CVPixelBufferRef pix = nullptr;
-        if (CVPixelBufferCreate(kCFAllocatorDefault, W, vis_H,
-                                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                                (__bridge CFDictionaryRef)attrs, &pix) != kCVReturnSuccess || !pix) {
-            return prof;
-        }
-        CVPixelBufferLockBaseAddress(pix, 0);
-        auto* py  = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pix, 0));
-        auto* puv = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pix, 1));
-        const size_t sy  = CVPixelBufferGetBytesPerRowOfPlane(pix, 0);
-        const size_t suv = CVPixelBufferGetBytesPerRowOfPlane(pix, 1);
         const bool use_real = real_frame && real_frame->y && real_frame->cb && real_frame->cr;
-        if (use_real) {
-            for (uint32_t y = 0; y < vis_H; ++y) {
-                std::memcpy(py + y * sy, real_frame->y + size_t(y) * real_frame->y_stride, W);
-            }
-            for (uint32_t y = 0; y < vis_H / 2u; ++y) {
-                const uint8_t* scb = real_frame->cb + size_t(y) * real_frame->uv_stride;
-                const uint8_t* scr = real_frame->cr + size_t(y) * real_frame->uv_stride;
-                for (uint32_t x = 0; x < W / 2u; ++x) {
-                    puv[y * suv + x * 2 + 0] = scb[x];
-                    puv[y * suv + x * 2 + 1] = scr[x];
-                }
-            }
-        } else {
-            for (uint32_t y = 0; y < vis_H; ++y) {
-                for (uint32_t x = 0; x < W; ++x) {
-                    py[y * sy + x] = static_cast<uint8_t>(40 + ((x * 13 + y * 9 + (x ^ y)) % 175));
-                }
-            }
-            for (uint32_t y = 0; y < vis_H / 2u; ++y) {
-                for (uint32_t x = 0; x < W / 2u; ++x) {
-                    puv[y * suv + x * 2 + 0] = static_cast<uint8_t>(112 + ((x + y) & 31));
-                    puv[y * suv + x * 2 + 1] = static_cast<uint8_t>(140 - ((x ^ y) & 31));
-                }
-            }
-        }
-        CVPixelBufferUnlockBaseAddress(pix, 0);
+        CVPixelBufferRef pix = create_profile_pixbuf(real_frame);
+        if (!pix) return prof;
 
         UllcMetalFrameInput fin{};
         fin.cv_pixel_buffer_420f  = pix;
@@ -1346,12 +1497,27 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
         std::vector<QuantizedSuperblock> sbs;
         UllcMetalFrameOutput fout{};
 
-        for (int i = 0; i < warmup_iters; ++i) {
-            fin.frame_id = uint32_t(10 + i);
-            (void)encode_frame(fin, sbs, fout, false);
+        if (sustained) {
+            // Gap-free pre-heat: back-to-back fused frames for >= 300 ms (the GPU only idles for the in-frame
+            // CPU sync points: Δ* solve after cb0 and the Batch 0 unpack), then 60 measured frames.
+            const uint64_t t_heat0 = host_ns_now();
+            uint32_t fid = 10u;
+            while (host_ns_now() - t_heat0 < 300'000'000ull) {
+                fin.frame_id = fid++;
+                (void)encode_frame(fin, sbs, fout, false);
+            }
+            prof.preheat_ms = double(host_ns_now() - t_heat0) * 1e-6;
+            measure_iters   = std::max(measure_iters, 60);
+        } else {
+            for (int i = 0; i < warmup_iters; ++i) {
+                fin.frame_id = uint32_t(10 + i);
+                (void)encode_frame(fin, sbs, fout, false);
+            }
         }
 
-        std::vector<double> v_cb0, v_cb1a, v_cb1b, v_tot_gpu, v_b0_wall, v_tot_wall;
+        std::vector<double> v_cb0, v_cb1a, v_cb1b, v_tot_gpu, v_b0_wall, v_tot_wall, v_crit, v_span;
+        double sum_gpu_us = 0.0;
+        const uint64_t t_meas0 = host_ns_now();
         for (int i = 0; i < measure_iters; ++i) {
             fin.frame_id = uint32_t(100 + i);
             fin.on_batch0_ready = [](std::span<const QuantizedSuperblock>, uint16_t) {};
@@ -1362,8 +1528,18 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
                 v_tot_gpu.push_back(fout.total_gpu_us);
                 v_b0_wall.push_back(fout.batch0_ready_wall_us);
                 v_tot_wall.push_back(fout.total_wall_us);
+                v_crit.push_back(fout.cb0_gpu_us + fout.cb1a_gpu_us);
+                v_span.push_back(fout.gpu_span_us);
+                sum_gpu_us += fout.total_gpu_us;
             }
         }
+        const double meas_wall_us = double(host_ns_now() - t_meas0) * 1e-3;
+        prof.fused_frames       = int(v_tot_gpu.size());
+        prof.fused_crit_gpu_us  = median_val(v_crit);
+        prof.fused_span_us      = median_val(v_span);
+        prof.fused_crit_p95_us  = pct_val(v_crit, 95.0);
+        prof.fused_total_p95_us = pct_val(v_tot_gpu, 95.0);
+        prof.gpu_busy_pct       = (meas_wall_us > 0.0) ? (100.0 * sum_gpu_us / meas_wall_us) : 0.0;
         prof.fused_cb0_gpu_us    = median_val(v_cb0);
         prof.fused_cb1a_gpu_us   = median_val(v_cb1a);
         prof.fused_cb1b_gpu_us   = median_val(v_cb1b);
@@ -1372,6 +1548,39 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
         prof.fused_total_wall_us = median_val(v_tot_wall);
 
         auto measure_single = [&](auto&& encode_block) -> double {
+            if (sustained) {
+                // Pipelined stream of the same stage (<= 3 CBs in flight, queue never drains): >= 40 ms of
+                // un-sampled lead-in, then 60 samples on the pre-heated clock.
+                std::vector<id<MTLCommandBuffer>> inflight;
+                std::vector<double> samples;
+                const uint64_t t_lead0 = host_ns_now();
+                int measured_committed = 0;
+                std::vector<bool> is_sample;
+                std::vector<id<MTLCommandBuffer>> all;
+                while (measured_committed < 60) {
+                    const bool lead = (host_ns_now() - t_lead0) < 40'000'000ull;
+                    if (inflight.size() >= 3u) {
+                        [inflight.front() waitUntilCompleted];
+                        inflight.erase(inflight.begin());
+                    }
+                    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    encode_block(enc);
+                    [enc endEncoding];
+                    [cb commit];
+                    inflight.push_back(cb);
+                    all.push_back(cb);
+                    is_sample.push_back(!lead);
+                    if (!lead) ++measured_committed;
+                }
+                for (auto& cb : inflight) [cb waitUntilCompleted];
+                for (size_t k = 0; k < all.size(); ++k) {
+                    if (is_sample[k] && all[k].GPUEndTime > all[k].GPUStartTime) {
+                        samples.push_back((all[k].GPUEndTime - all[k].GPUStartTime) * 1e6);
+                    }
+                }
+                return median_val(samples);
+            }
             std::vector<double> samples;
             samples.reserve(size_t(measure_iters));
             // Enqueue bursts of 4 back-to-back command buffers so iOS mobile DVFS holds active GPU clock
@@ -1397,6 +1606,12 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
             return median_val(samples);
         };
 
+        std::vector<std::function<void(id<MTLComputeCommandEncoder>)>> cb0_chain;
+        auto keep = [&](auto&& block) -> double {
+            cb0_chain.emplace_back(block);
+            return measure_single(block);
+        };
+
         CVMetalTextureRef cv_y = nullptr, cv_uv = nullptr;
         CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, impl_->tex_cache, pix, nullptr,
                                                   MTLPixelFormatR8Uint, W, vis_H, 0, &cv_y);
@@ -1406,7 +1621,7 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
         id<MTLTexture> tuv = cv_uv ? CVMetalTextureGetTexture(cv_uv) : nil;
 
         if (ty && tuv) {
-            prof.k0_unpack_420f_us = measure_single([&](id<MTLComputeCommandEncoder> enc) {
+            prof.k0_unpack_420f_us = keep([&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:impl_->pso_k0_unpack];
                 [enc setTexture:ty  atIndex:0];
                 [enc setTexture:tuv atIndex:1];
@@ -1418,12 +1633,9 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
                     threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
             });
         }
-        if (cv_y) CFRelease(cv_y);
-        if (cv_uv) CFRelease(cv_uv);
-        CVPixelBufferRelease(pix);
 
         const uint32_t pyr_words = ((W >> 2u) * (H >> 2u)) >> 2u;
-        prof.k1_pyr4_coarse_me_us = measure_single([&](id<MTLComputeCommandEncoder> enc) {
+        prof.k1_pyr4_coarse_me_us = keep([&](id<MTLComputeCommandEncoder> enc) {
             [enc setComputePipelineState:impl_->pso_k1a_pyr];
             [enc setBuffer:impl_->buf_cur_y       offset:0 atIndex:0];
             [enc setBuffer:impl_->buf_slot_y      offset:0 atIndex:1];
@@ -1440,7 +1652,7 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
                 threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
         });
 
-        prof.k2_me_fine_us = measure_single([&](id<MTLComputeCommandEncoder> enc) {
+        prof.k2_me_fine_us = keep([&](id<MTLComputeCommandEncoder> enc) {
             [enc setComputePipelineState:impl_->pso_k2_fine];
             [enc setBuffer:impl_->buf_cur_y      offset:0 atIndex:0];
             [enc setBuffer:impl_->buf_slot_y     offset:0 atIndex:1];
@@ -1451,7 +1663,7 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
                 threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
         });
 
-        prof.k3_obmc_pred_us = measure_single([&](id<MTLComputeCommandEncoder> enc) {
+        prof.k3_obmc_pred_us = keep([&](id<MTLComputeCommandEncoder> enc) {
             [enc setComputePipelineState:impl_->pso_k3_obmc];
             [enc setBuffer:impl_->buf_cur_y      offset:0 atIndex:0];
             [enc setBuffer:impl_->buf_cur_cb     offset:0 atIndex:1];
@@ -1470,7 +1682,7 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
                 threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
         });
 
-        prof.k4_edct_only_us = measure_single([&](id<MTLComputeCommandEncoder> enc) {
+        prof.k4_edct_only_us = keep([&](id<MTLComputeCommandEncoder> enc) {
             [enc setComputePipelineState:impl_->pso_k4_edct];
             [enc setBuffer:impl_->buf_res_packed   offset:0 atIndex:0];
             [enc setBuffer:impl_->buf_coeff_packed offset:0 atIndex:1];
@@ -1481,7 +1693,7 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
 
         auto* p_cb0 = static_cast<MetalAnalysisParamsCpu*>([impl_->buf_params_cb0 contents]);
         p_cb0->probe_ctrl = 31u | (2u << 8u);
-        prof.k5_probe_q4_us = measure_single([&](id<MTLComputeCommandEncoder> enc) {
+        prof.k5_probe_q4_us = keep([&](id<MTLComputeCommandEncoder> enc) {
             [enc setComputePipelineState:impl_->pso_k5_probe];
             [enc setBuffer:impl_->buf_coeff_packed  offset:0 atIndex:0];
             [enc setBuffer:impl_->buf_probe_stripes offset:0 atIndex:1];
@@ -1489,6 +1701,63 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
             [enc dispatchThreadgroups:MTLSizeMake(1020u, 1u, 1u)
                 threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
         });
+
+        if (sustained && cb0_chain.size() == 6u) {
+            enum { kSerial = 0, kConcurrent = 1, kSplit = 2 };
+            auto measure_chain = [&](int how, size_t n_blocks = 6u, size_t depth = 3u, uint64_t gap_ns = 0u) -> double {
+                std::vector<id<MTLCommandBuffer>> all, inflight;
+                std::vector<bool> is_sample;
+                const uint64_t t_lead0 = host_ns_now();
+                int committed = 0;
+                while (committed < 60) {
+                    const bool lead = (host_ns_now() - t_lead0) < 40'000'000ull;
+                    if (inflight.size() >= depth) {
+                        [inflight.front() waitUntilCompleted];
+                        inflight.erase(inflight.begin());
+                        if (gap_ns > 0u) mach_wait_until(ns_to_mach(host_ns_now() + gap_ns));
+                    }
+                    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                    if (how == kSplit) {
+                        for (size_t b = 0; b < n_blocks; ++b) {
+                            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                            cb0_chain[b](e);
+                            [e endEncoding];
+                        }
+                    } else {
+                        id<MTLComputeCommandEncoder> e = (how == kConcurrent)
+                            ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                            : [cb computeCommandEncoder];
+                        for (size_t b = 0; b < n_blocks; ++b) {
+                            if (how == kConcurrent && b > 0u) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            cb0_chain[b](e);
+                        }
+                        [e endEncoding];
+                    }
+                    [cb commit];
+                    inflight.push_back(cb);
+                    all.push_back(cb);
+                    is_sample.push_back(!lead);
+                    if (!lead) ++committed;
+                }
+                for (auto& cb : inflight) [cb waitUntilCompleted];
+                std::vector<double> v;
+                for (size_t k = 0; k < all.size(); ++k) {
+                    if (is_sample[k] && all[k].GPUEndTime > all[k].GPUStartTime) {
+                        v.push_back((all[k].GPUEndTime - all[k].GPUStartTime) * 1e6);
+                    }
+                }
+                return median_val(v);
+            };
+            prof.cb0_chain_serial_us     = measure_chain(kSerial);
+            prof.cb0_chain_concurrent_us = measure_chain(kConcurrent);
+            prof.cb0_chain_split_us      = measure_chain(kSplit);
+            prof.cb0_prefix_k0_k3_us     = measure_chain(kConcurrent, 4u);
+            prof.cb0_prefix_k0_k4_us     = measure_chain(kConcurrent, 5u);
+            prof.cb0_chain_depth1_us     = measure_chain(kConcurrent, 6u, 1u);
+            prof.cb0_chain_depth2_us     = measure_chain(kConcurrent, 6u, 2u);
+            const uint64_t gaps_ns[5] = {0u, 100'000u, 300'000u, 1'000'000u, 3'000'000u};
+            for (int g = 0; g < 5; ++g) prof.cb0_chain_gap_us[g] = measure_chain(kConcurrent, 6u, 1u, gaps_ns[g]);
+        }
 
         p_cb0->probe_ctrl = 31u | (3u << 8u);
         prof.k5_probe_q8_us = measure_single([&](id<MTLComputeCommandEncoder> enc) {
@@ -1551,8 +1820,86 @@ UllcMetalStageProfile UllcMetalEncoder::profile_stages_us(int warmup_iters, int 
             [enc dispatchThreadgroups:MTLSizeMake((W + 63u) / 64u, (H / 8u) - 1u, 1u)
                 threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
         });
+        if (cv_y) CFRelease(cv_y);
+        if (cv_uv) CFRelease(cv_uv);
+        CVPixelBufferRelease(pix);
     }
     return prof;
+}
+
+UllcMetalPacedProfile UllcMetalEncoder::profile_paced_us(const UllcMetalProfileFrame* real_frame,
+                                                         int frames, double period_us, double pulse_lead_us) {
+    UllcMetalPacedProfile out{};
+    out.pulse_lead_us = pulse_lead_us;
+    if (!is_ready() || frames <= 0 || period_us <= 0.0) return out;
+
+    @autoreleasepool {
+        constexpr uint32_t W = 1920u, vis_H = 1080u;
+        if (W > impl_->max_width || 1088u > impl_->max_aligned_height) return out;
+        CVPixelBufferRef pix = create_profile_pixbuf(real_frame);
+        if (!pix) return out;
+        const bool use_real = real_frame && real_frame->y && real_frame->cb && real_frame->cr;
+
+        UllcMetalFrameInput fin{};
+        fin.cv_pixel_buffer_420f  = pix;
+        fin.encode_width          = W;
+        fin.encode_visible_height = vis_H;
+        fin.dst_slot              = 1u;
+        fin.ref_slot              = 0u;
+        fin.is_anchor_frame       = false;
+        fin.ref_excludes_l2       = true;
+        fin.target_frame_bytes    = use_real ? real_frame->target_frame_bytes : 72000u;
+        fin.on_batch0_ready       = [](std::span<const QuantizedSuperblock>, uint16_t) {};
+        std::vector<QuantizedSuperblock> sbs;
+        UllcMetalFrameOutput fout{};
+
+        // One un-timed frame so the pulse CB sees valid `params_cb0` and the PSOs are resident.
+        fin.frame_id = 1000u;
+        (void)encode_frame(fin, sbs, fout, false);
+
+        std::vector<double> v_cb0, v_crit, v_tot, v_wall, v_span;
+        const uint64_t period_ns = uint64_t(std::llround(period_us * 1000.0));
+        const uint64_t lead_ns   = uint64_t(std::llround(std::max(0.0, pulse_lead_us) * 1000.0));
+        const uint64_t t0        = host_ns_now() + 2u * period_ns;
+        for (int i = 0; i < frames; ++i) {
+            const uint64_t due = t0 + uint64_t(i) * period_ns;
+            if (lead_ns > 0u) {
+                const uint64_t pulse_at = due - lead_ns;
+                if (host_ns_now() < pulse_at) mach_wait_until(ns_to_mach(pulse_at));
+                // 1-threadgroup `k4` (SB 0 only; overwritten by the frame's own `k4` below).
+                id<MTLCommandBuffer> pcb = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+                [penc setComputePipelineState:impl_->pso_k4_edct];
+                [penc setBuffer:impl_->buf_res_packed   offset:0 atIndex:0];
+                [penc setBuffer:impl_->buf_coeff_packed offset:0 atIndex:1];
+                [penc setBuffer:impl_->buf_params_cb0   offset:0 atIndex:2];
+                [penc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                [penc endEncoding];
+                [pcb commit];
+            }
+            if (host_ns_now() < due) mach_wait_until(ns_to_mach(due));
+            fin.frame_id = uint32_t(1001 + i);
+            if (encode_frame(fin, sbs, fout, false)) {
+                v_cb0.push_back(fout.cb0_gpu_us);
+                v_crit.push_back(fout.cb0_gpu_us + fout.cb1a_gpu_us);
+                v_tot.push_back(fout.total_gpu_us);
+                v_wall.push_back(fout.total_wall_us);
+                v_span.push_back(fout.gpu_span_us);
+                if (fout.total_wall_us > period_us) ++out.overruns;
+            }
+        }
+        CVPixelBufferRelease(pix);
+
+        out.frames       = int(v_tot.size());
+        out.cb0_p50_us   = median_val(v_cb0);
+        out.crit_p50_us  = median_val(v_crit);
+        out.crit_p95_us  = pct_val(v_crit, 95.0);
+        out.total_p50_us = median_val(v_tot);
+        out.total_p95_us = pct_val(v_tot, 95.0);
+        out.wall_p50_us  = median_val(v_wall);
+        out.span_p50_us  = median_val(v_span);
+    }
+    return out;
 }
 
 // ==============================================================================
@@ -2084,6 +2431,14 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
             rep.profile_real35 = enc.profile_stages_us(10, 30, &rf);
             rf.target_frame_bytes = 65'000'000u / (60u * 8u);   // 135,416 B
             rep.profile_real65 = enc.profile_stages_us(10, 30, &rf);
+
+            // Gate M6.2 clock metrology: A = invariant clock ceiling, B = real 60.00 fps cadence (+ pre-ignition).
+            rf.target_frame_bytes = 35'000'000u / (60u * 8u);
+            rep.profile_peak35 = enc.profile_stages_us(10, 60, &rf, UllcMetalProfileClock::SustainedPeak);
+            rep.paced60_plain  = enc.profile_paced_us(&rf, 180, 1.0e6 / 60.0, 0.0);
+            rep.paced60_pulse  = enc.profile_paced_us(&rf, 180, 1.0e6 / 60.0, 750.0);
+            rf.target_frame_bytes = 65'000'000u / (60u * 8u);
+            rep.profile_peak65 = enc.profile_stages_us(10, 60, &rf, UllcMetalProfileClock::SustainedPeak);
         }
 
         // ----------------------------------------------------------------------
@@ -2091,6 +2446,7 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
         // ----------------------------------------------------------------------
         rep.k3_adv_cases       = 48;
         rep.k3_adv_mismatching = enc.verify_k3_adversarial_parity(0xC0FFEE11u, rep.k3_adv_cases, rep.k3_adv_max_err);
+        enc.delta_solver_check(rep.delta_check_frames, rep.delta_check_max_abs, rep.delta_check_over1);
 
         rep.passed = (rep.max_err_unpack_420f   == 0) &&
                      (rep.max_err_obmc_combo    == 0) &&
@@ -2102,7 +2458,8 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
                      (rep.metal_fnv1a_shear48   == rep.cpu_fnv1a_shear48) &&
                      shear_mv_lock_ok &&
                      (rep.k3_adv_mismatching    == 0) &&
-                     (rep.k3_adv_max_err        == 0);
+                     (rep.k3_adv_max_err        == 0) &&
+                     (rep.delta_check_over1     == 0u);
 
         char buf[3072]{};
         std::snprintf(
@@ -2160,6 +2517,54 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
             rep.profile_real65.fused_total_gpu_us, rep.profile_real65.fused_total_wall_us,
             rep.k3_adv_cases, rep.k3_adv_mismatching, rep.k3_adv_max_err);
         rep.summary_text = buf;
+
+        const auto& pa = rep.profile_peak35;
+        const auto& pb = rep.profile_peak65;
+        auto sum_k = [](const UllcMetalStageProfile& p) {
+            return p.k0_unpack_420f_us + p.k1_pyr4_coarse_me_us + p.k2_me_fine_us + p.k3_obmc_pred_us +
+                   p.k4_edct_only_us + p.k5_probe_q4_us + p.k6_quant_b0_us + p.k6_quant_rest_us + p.k7_recon_deblock_us;
+        };
+        auto paced_line = [&](const char* tag, const UllcMetalPacedProfile& q) {
+            // Peak reference: the same k0..k5 chain submitted with no GPU idle gap (depth 1, gap 0).
+            const double clk = (q.cb0_p50_us > 0.0) ? (pa.cb0_chain_gap_us[0] / q.cb0_p50_us) : 0.0;
+            char ln[512]{};
+            std::snprintf(ln, sizeof(ln),
+                "    B %-12s x%d: tx_crit p50=%.1f p95=%.1f us | total_gpu p50=%.1f p95=%.1f us | cb0=%.1f us"
+                " | span p50=%.1f us | clock~%.0f%% of peak (k4_eq=%.1f us) | wall p50=%.1f us, overruns=%d\n",
+                tag, q.frames, q.crit_p50_us, q.crit_p95_us, q.total_p50_us, q.total_p95_us, q.cb0_p50_us, q.span_p50_us,
+                100.0 * clk, (clk > 0.0) ? pa.k4_edct_only_us / clk : 0.0, q.wall_p50_us, q.overruns);
+            return std::string(ln);
+        };
+        char cbuf[3072]{};
+        std::snprintf(cbuf, sizeof(cbuf),
+            "\n  Gate M6.2 clock metrology (real combo_a15, fused 3-CB cb0[k0..k5] + cb1a[k6a] + cb1b[k6b,k7a..c]):\n"
+            "    A SustainedPeak 35M (pre-heat %.0f ms, stages pipelined <=3 CB in flight):\n"
+            "      k0=%.1f k1=%.1f k2=%.1f k3=%.1f k4=%.1f k5=%.1f k6_b0=%.1f k6_rest=%.1f k7=%.1f => sum_k=%.1f us\n"
+            "      fused x%d back-to-back: cb0=%.1f cb1a=%.1f cb1b=%.1f | tx_crit p50=%.1f p95=%.1f | total_gpu p50=%.1f p95=%.1f us | span p50=%.1f us | GPU busy %.0f%%\n"
+            "      cb0 chain as 1 pipelined CB: k0..k3=%.1f | k0..k4=%.1f | k0..k5 serial=%.1f concurrent+barriers=%.1f split=%.1f | depth1=%.1f depth2=%.1f us\n"
+            "      cb0 chain depth1 + CPU idle gap 0/0.1/0.3/1/3 ms: %.1f / %.1f / %.1f / %.1f / %.1f us\n"
+            "    A SustainedPeak 65M: k3=%.1f k4=%.1f k7=%.1f sum_k=%.1f us | fused tx_crit p50=%.1f | total_gpu p50=%.1f p95=%.1f us | span p50=%.1f us\n",
+            pa.preheat_ms,
+            pa.k0_unpack_420f_us, pa.k1_pyr4_coarse_me_us, pa.k2_me_fine_us, pa.k3_obmc_pred_us, pa.k4_edct_only_us,
+            pa.k5_probe_q4_us, pa.k6_quant_b0_us, pa.k6_quant_rest_us, pa.k7_recon_deblock_us, sum_k(pa),
+            pa.fused_frames, pa.fused_cb0_gpu_us, pa.fused_cb1a_gpu_us, pa.fused_cb1b_gpu_us,
+            pa.fused_crit_gpu_us, pa.fused_crit_p95_us, pa.fused_total_gpu_us, pa.fused_total_p95_us, pa.fused_span_us, pa.gpu_busy_pct,
+            pa.cb0_prefix_k0_k3_us, pa.cb0_prefix_k0_k4_us,
+            pa.cb0_chain_serial_us, pa.cb0_chain_concurrent_us, pa.cb0_chain_split_us,
+            pa.cb0_chain_depth1_us, pa.cb0_chain_depth2_us,
+            pa.cb0_chain_gap_us[0], pa.cb0_chain_gap_us[1], pa.cb0_chain_gap_us[2], pa.cb0_chain_gap_us[3], pa.cb0_chain_gap_us[4],
+            pb.k3_obmc_pred_us, pb.k4_edct_only_us, pb.k7_recon_deblock_us, sum_k(pb),
+            pb.fused_crit_gpu_us, pb.fused_total_gpu_us, pb.fused_total_p95_us, pb.fused_span_us);
+        rep.summary_text += cbuf;
+        rep.summary_text += paced_line("plain", rep.paced60_plain);
+        rep.summary_text += paced_line("pulse-750us", rep.paced60_pulse);
+        char dbuf[256]{};
+        std::snprintf(dbuf, sizeof(dbuf),
+            "  k5b GPU Δ* solve vs CPU reference: %llu frames, max|Δgpu-Δcpu|=%u q4, frames with |diff|>1: %llu\n",
+            static_cast<unsigned long long>(rep.delta_check_frames), rep.delta_check_max_abs,
+            static_cast<unsigned long long>(rep.delta_check_over1));
+        rep.summary_text += dbuf;
+        if (!rep.summary_text.empty() && rep.summary_text.back() == '\n') rep.summary_text.pop_back();
     }
     return rep;
 }

@@ -71,6 +71,11 @@ struct IosLiveTxStats {
     bool     metal_active            = false;
     double   avg_metal_gpu_ms        = 0.0;    // Hardware `GPUEndTime - GPUStartTime`
     double   last_metal_gpu_ms       = 0.0;
+    double   gpu_crit_p50_ms         = 0.0;    // cb0 + cb1a (TX critical path), last 240 frames
+    double   gpu_crit_p95_ms         = 0.0;
+    double   gpu_total_p50_ms        = 0.0;    // cb0 + cb1a + cb1b, last 240 frames
+    double   gpu_total_p95_ms        = 0.0;
+    double   gpu_span_p50_ms         = 0.0;    // cb1b.GPUEnd - cb0.GPUStart (frame GPU occupancy incl. preemption)
     double   avg_b0_ready_ms         = 0.0;    // Subframe `cb1a` Batch 0 ready latency
     double   avg_rans_ms             = 0.0;
     double   avg_total_enc_ms        = 0.0;

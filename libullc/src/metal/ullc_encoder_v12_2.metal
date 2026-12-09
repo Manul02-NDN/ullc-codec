@@ -2038,3 +2038,107 @@ kernel void k7c_deblock_pass_h_commit(
         }
     }
 }
+
+// ==============================================================================
+// Gate M6.2 `k5b_solve_delta`: GPU-resident Δ* rate-control solve (1 threadgroup x 32 threads).
+//   Appended to `cb0` after `k5_probe_only` so `cb0 -> cb1a -> cb1b` are committed as ONE burst with no CPU
+//   round-trip (Apple AGX drops its clock ~3.4x after >= 0.3 ms of empty GPU queue).
+//   Non-normative encoder control: it only selects Δ*; every Δ-dependent step / lambda / recon word is copied
+//   from a host-built LUT[Δ] (same `fill_step_tables_from_grid` / `scale_step_q4` as the CPU path), so for a
+//   given Δ the `k6` / `k7` inputs are bit-identical to the CPU-solved path.
+// ==============================================================================
+struct UllcSolveDeltaParams {
+    uint probe_q4[6];
+    uint target_total_bits;
+    uint target_reliable_bits;
+    uint ref_excludes_l2;
+    uint fixed_delta_q4;
+    uint stripes;
+    uint stripe_stride;
+    uint lut_row_words;
+    uint n_ana;
+    uint n_rec;
+    uint pad0;
+    uint ana_off[20];
+    uint rec_off[8];
+};
+
+static uint ullc_round_u16(float v) {
+    if (v < 1.0f) return 1u;
+    if (v > 65535.0f) return 65535u;
+    return uint(precise::floor(v + 0.5f));
+}
+
+// Mirrors `solve_frame_delta_q4` (delta_solver.cpp): monotone envelope in exact integers, log-log interpolation.
+static uint ullc_solve_delta_q4(thread const uint* pq, thread const uint* bits, uint target) {
+    if (target == 0u) return pq[5];
+    uint r[6];
+    r[0] = max(bits[0], 1u);
+    for (uint i = 1u; i < 6u; ++i) r[i] = min(r[i - 1u], max(bits[i], 1u));
+    if (target >= r[0]) return pq[0];
+    if (target <= r[5]) return pq[5];
+    for (uint i = 0u; i < 5u; ++i) {
+        if (target <= r[i] && target >= r[i + 1u]) {
+            if (r[i] == r[i + 1u]) return pq[i];
+            const float lr0 = precise::log(float(r[i]));
+            const float lr1 = precise::log(float(r[i + 1u]));
+            const float ld0 = precise::log(float(pq[i]));
+            const float ld1 = precise::log(float(pq[i + 1u]));
+            const float den = lr1 - lr0;
+            if (precise::fabs(den) < 1e-9f) return pq[i];
+            const float t = precise::clamp((precise::log(float(target)) - lr0) / den, 0.0f, 1.0f);
+            const uint  v = ullc_round_u16(precise::exp(ld0 + t * (ld1 - ld0)));
+            return clamp(v, pq[0], pq[5]);
+        }
+    }
+    return pq[2];
+}
+
+kernel void k5b_solve_delta(
+    device const uint*                  probe_stripes  [[buffer(0)]],
+    constant UllcSolveDeltaParams&      sp             [[buffer(1)]],
+    device const uint*                  delta_lut      [[buffer(2)]],
+    device uint*                        params_b0      [[buffer(3)]],
+    device uint*                        params_rest    [[buffer(4)]],
+    device uint*                        params_rec     [[buffer(5)]],
+    device uint*                        rc_state       [[buffer(6)]],
+    uint                                tid            [[thread_index_in_threadgroup]])
+{
+    threadgroup uint s_bits[13];   // [0..11] summed probe bits, [12] solved Δ*
+    if (tid < 12u) {
+        ulong acc = 0ul;
+        for (uint st = 0u; st < sp.stripes; ++st) acc += ulong(probe_stripes[st * sp.stripe_stride + tid]);
+        s_bits[tid] = uint(min(max(acc, 1ul), 0xFFFFFFFFul));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint d;
+        if (sp.fixed_delta_q4 != 0u) {
+            d = sp.fixed_delta_q4;
+        } else {
+            uint pq[6], bits[6];
+            const bool excl = (sp.ref_excludes_l2 != 0u);
+            for (uint i = 0u; i < 6u; ++i) {
+                pq[i]   = sp.probe_q4[i];
+                bits[i] = excl ? s_bits[6u + i] : s_bits[i];
+            }
+            const uint target = excl ? ((sp.target_reliable_bits > 0u) ? sp.target_reliable_bits : sp.target_total_bits)
+                                     : sp.target_total_bits;
+            d = ullc_solve_delta_q4(pq, bits, target);
+        }
+        d = clamp(d, 16u, 768u);
+        s_bits[12] = d;
+        rc_state[0] = d;
+        for (uint i = 0u; i < 12u; ++i) rc_state[1u + i] = s_bits[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = (s_bits[12] - 16u) * sp.lut_row_words;
+    for (uint k = tid; k < sp.n_ana; k += 32u) {
+        const uint v = delta_lut[row + k];
+        params_b0[sp.ana_off[k]]   = v;
+        params_rest[sp.ana_off[k]] = v;
+    }
+    for (uint k = tid; k < sp.n_rec; k += 32u) {
+        params_rec[sp.rec_off[k]] = delta_lut[row + sp.n_ana + k];
+    }
+}
