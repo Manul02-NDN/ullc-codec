@@ -86,6 +86,7 @@ struct IosLiveTxStats {
     double   inst_bitrate_mbps       = 0.0;
     double   avg_bitrate_mbps        = 0.0;
     double   rtt_p50_ms              = 0.0;
+    double   rtt_p95_ms              = 0.0;
     double   max_awdl_gap_ms         = 0.0;
     // AVFoundation PTS convention (calibrated in Gate M1 on iPhone 13 mini `iPhone14,4`, `+1.70 ms` mid-readout offset):
     //   `CMSampleBufferGetPresentationTimeStamp` records row-0 mid-exposure (`t_sof + 0.5 * t_exposure`), so row-0 end-of-exposure

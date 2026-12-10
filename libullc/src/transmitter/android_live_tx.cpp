@@ -612,6 +612,22 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<bool>     slot0_acked{false};
     std::array<std::atomic<uint32_t>, 5> slot_owner_fid{};
     std::array<std::atomic<bool>, 5>     slot_clean_acked{};
+    // A LAN receiver acks a frame in a few ms, often before this side has finished the CPU reconstruction of the same
+    // frame. Such an ack is kept here and applied when the reconstruction lands; dropping it left the encoder predicting
+    // from an old anchor. `ack_mu` makes "apply the ack" atomic between the RX thread and the reconstruction.
+    std::mutex                           ack_mu;
+    std::array<uint32_t, 5>              slot_early_ack_fid{};
+    std::atomic<uint64_t>                early_acks{0ull};
+    void apply_slot_ack_locked(uint8_t slot) {
+        slot_clean_acked[slot].store(true, std::memory_order_release);
+        if (slot == 0u) {
+            slot0_acked.store(true, std::memory_order_release);
+            last_acked_clean_slot.store(0u, std::memory_order_release);
+        } else if (slot == pending_ack_slot.load(std::memory_order_acquire)) {
+            last_acked_clean_slot.store(slot, std::memory_order_release);
+            pending_ack_slot.store(0u, std::memory_order_release);
+        }
+    }
     std::atomic<uint32_t> active_hold_us{0u};
     std::atomic<uint8_t>  active_tally_on_air{1u};
     std::atomic<uint32_t> cadence_phase{0u};
@@ -831,7 +847,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     for (size_t s = 0u; s < 5u; ++s) {
         impl_->slot_owner_fid[s].store(0u, std::memory_order_relaxed);
         impl_->slot_clean_acked[s].store(false, std::memory_order_relaxed);
+        impl_->slot_early_ack_fid[s] = 0u;
     }
+    impl_->early_acks.store(0ull, std::memory_order_relaxed);
 
     impl_->tx_socket_init_done.store(false, std::memory_order_relaxed);
     impl_->running.store(true, std::memory_order_release);
@@ -1036,15 +1054,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                          : fallback_sbs;
 
             if (fb.clean_sb_count >= exp_sbs && fb.acked_slot < 5u) {
-                if (impl_->slot_owner_fid[fb.acked_slot].load(std::memory_order_acquire) == fb.acked_frame_id &&
-                    fb.acked_frame_id != 0u) {
-                    impl_->slot_clean_acked[fb.acked_slot].store(true, std::memory_order_release);
-                    if (fb.acked_slot == 0u) {
-                        impl_->slot0_acked.store(true, std::memory_order_release);
-                        impl_->last_acked_clean_slot.store(0u, std::memory_order_release);
-                    } else if (fb.acked_slot == impl_->pending_ack_slot.load(std::memory_order_acquire)) {
-                        impl_->last_acked_clean_slot.store(fb.acked_slot, std::memory_order_release);
-                        impl_->pending_ack_slot.store(0u, std::memory_order_release);
+                if (fb.acked_frame_id != 0u) {
+                    std::lock_guard<std::mutex> alk(impl_->ack_mu);
+                    if (impl_->slot_owner_fid[fb.acked_slot].load(std::memory_order_acquire) == fb.acked_frame_id) {
+                        impl_->apply_slot_ack_locked(fb.acked_slot);
+                    } else {
+                        impl_->slot_early_ack_fid[fb.acked_slot] = fb.acked_frame_id;
                     }
                 }
             }
@@ -2295,7 +2310,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     impl_->hash_fid[sh] = fid_c;
                     impl_->hash_val[sh] = tx_hash;
                 }
+                std::lock_guard<std::mutex> alk(impl_->ack_mu);
                 impl_->slot_owner_fid[dst_c].store(fid_c, std::memory_order_release);
+                if (impl_->slot_early_ack_fid[dst_c] == fid_c) {
+                    impl_->apply_slot_ack_locked(static_cast<uint8_t>(dst_c));
+                    ++impl_->early_acks;
+                }
             };
 
             if (is_ref_candidate) {
@@ -2633,6 +2653,7 @@ AndroidLiveTxStats UllcAndroidLiveTransmitter::stats() const {
         std::vector<double> r = impl_->rtt_samples_ms;
         std::sort(r.begin(), r.end());
         s.rtt_p50_ms = r[r.size() / 2u];
+        s.rtt_p95_ms = r[std::min(r.size() - 1u, r.size() * 95u / 100u)];
     }
     pct_stats(impl_->hal_samples_ms, s.t_hal_p50_ms, s.t_hal_p95_ms, s.t_hal_max_ms);
     pct_stats(impl_->queue_samples_ms, s.t_queue_p50_ms, s.t_queue_p95_ms, s.t_queue_max_ms);
@@ -2671,8 +2692,8 @@ std::string UllcAndroidLiveTransmitter::format_summary() const {
                   "GPU=%s(%s,%.0fMHz) %ux%u ep=%u fps=%.2f exp=%.2fms cap=%llu enc=%llu drop=%llu | "
                   "t_hal=%.2f/%.2f/%.2fms t_queue=%.2f/%.2f/%.2fms | "
                   "%.1f/%.1f Mbps(tgt=%uk) delta=%u gpu=%.2fms rans=%.2fms tot=%.2fms | "
-                  "pkts=%llu fec_tx=%llu rx_healed=%u slots=%u/5 exclL2=%u therm=%u stby=%u | "
-                  "C(t)=%llu(CS6:%llu) rttP50=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu) | "
+                  "pkts=%llu fec_tx=%llu rx_healed=%u slots=%u/5 early_ack=%llu exclL2=%u therm=%u stby=%u | "
+                  "C(t)=%llu(CS6:%llu) rttP50=%.2fms rttP95=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu) | "
                   "rc=%.2f/%.2f l2cut=%u | U0/U1/U2/FEC=%.1f/%.1f/%.1f/%.1f Mbps intra=%.1f%% pvw=%.0f%% cad_skip=%llu | "
                   "stage prep/flush/vk/quant/tot=%.1f/%.1f/%.1f/%.1f/%.1fms grid=%ux%u cad=1/%u thermal=L%u(sw=%llu)",
                   s.gpu_name.c_str(), s.vulkan_active ? "VK" : "CPU", s.gpu_freq_mhz,
@@ -2689,11 +2710,13 @@ std::string UllcAndroidLiveTransmitter::format_summary() const {
                   static_cast<unsigned long long>(s.pkts_sent),
                   static_cast<unsigned long long>(s.fec_repair_sent),
                   unsigned(s.last_rx_fec_healed),
-                  unsigned(s.clean_slot_count), unsigned(s.ref_excludes_l2_active ? 1u : 0u),
+                  unsigned(s.clean_slot_count),
+                  static_cast<unsigned long long>(impl_->early_acks.load(std::memory_order_relaxed)),
+                  unsigned(s.ref_excludes_l2_active ? 1u : 0u),
                   unsigned(s.thermal_status), unsigned(s.warm_standby ? 1u : 0u),
                   static_cast<unsigned long long>(s.ctrl_cs6_rx),
                   static_cast<unsigned long long>(s.ctrl_dscp48_rx),
-                  s.rtt_p50_ms, unsigned(s.last_tally_on_air), unsigned(s.last_hold_delay_us),
+                  s.rtt_p50_ms, s.rtt_p95_ms, unsigned(s.last_tally_on_air), unsigned(s.last_hold_delay_us),
                   static_cast<unsigned long long>(s.hash_matches),
                   static_cast<unsigned long long>(s.hash_checks),
                   static_cast<unsigned long long>(s.hash_mismatches),

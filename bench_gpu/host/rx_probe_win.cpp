@@ -31,6 +31,7 @@ int main(int argc, char** argv) {
         else if (a == "--luid") cfg.obs_required_luid = std::strtoull(nxt(), nullptr, 0);
         else if (a == "--tally") tally = std::atoi(nxt());
         else if (a == "--tag") cfg.shm_tag_suffix = nxt();
+        else if (a == "--hash") cfg.compute_slot_hash = std::atoi(nxt()) != 0; // reference-slot drift audit against the sender
     }
     ullc::UllcD3d11ReceiverEngine eng;
     if (!eng.start(cfg)) {

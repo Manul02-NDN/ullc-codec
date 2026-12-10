@@ -81,6 +81,7 @@ struct AndroidLiveTxStats {
     double   inst_bitrate_mbps      = 0.0;  // Rolling 0.5 s live wire bitrate for HUD
     double   gpu_freq_mhz           = 0.0;  // Estimated/observed GPU clock f_hat
     double   rtt_p50_ms             = 0.0;
+    double   rtt_p95_ms             = 0.0;
     double   t_hal_p50_ms           = 0.0;  // t_onImageAvailable - (t_sensor_sof + t_exposure)
     double   t_hal_p95_ms           = 0.0;
     double   t_hal_max_ms           = 0.0;

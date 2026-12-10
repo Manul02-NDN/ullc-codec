@@ -1493,6 +1493,7 @@ IosLiveTxStats UllcIosLiveTransmitter::stats() const {
     out.gpu_total_p95_ms = percentile_from_deque(impl_->gpu_total_win_ms, 95.0);
     out.gpu_span_p50_ms  = percentile_from_deque(impl_->gpu_span_win_ms,  50.0);
     out.rtt_p50_ms     = percentile_from_deque(impl_->rtt_win_ms,     50.0);
+    out.rtt_p95_ms     = percentile_from_deque(impl_->rtt_win_ms,     95.0);
     const double dt_ms = percentile_from_deque(impl_->fps_dt_win_ms,  50.0);
     out.sensor_fps     = (dt_ms > 1.0) ? (1000.0 / dt_ms) : 0.0;
     return out;
@@ -1503,12 +1504,12 @@ std::string UllcIosLiveTransmitter::format_summary() const {
     char buf[768]{};
     std::snprintf(
         buf, sizeof(buf),
-        "ULLC iOS Metal TX [%ux%u ep=%u %s]: %.1f Mbps | Metal=%.2f ms (b0=%.2f ms) | gpu_crit p50/p95=%.2f/%.2f ms | gpu_total p50/p95=%.2f/%.2f ms (span %.2f) | HAL=%.2f ms (q=%.3f ms) | RTT=%.2f ms | clean=%u/5 (pin=%d) | AWDL_surv=%llu | FNV1a=%llu/%llu | rANS4=%.2f ms | enc=%.2f ms | cad_skip=%llu",
+        "ULLC iOS Metal TX [%ux%u ep=%u %s]: %.1f Mbps | Metal=%.2f ms (b0=%.2f ms) | gpu_crit p50/p95=%.2f/%.2f ms | gpu_total p50/p95=%.2f/%.2f ms (span %.2f) | HAL=%.2f ms (q=%.3f ms) | RTT=%.2f ms rttP95=%.2f ms | clean=%u/5 (pin=%d) | AWDL_surv=%llu | FNV1a=%llu/%llu | rANS4=%.2f ms | enc=%.2f ms | cad_skip=%llu",
         s.active_width, s.active_height, unsigned(s.active_epoch_id),
         s.last_tally_on_air ? "ON_AIR" : "PREVIEW",
         s.inst_bitrate_mbps, s.avg_metal_gpu_ms, s.avg_b0_ready_ms,
         s.gpu_crit_p50_ms, s.gpu_crit_p95_ms, s.gpu_total_p50_ms, s.gpu_total_p95_ms, s.gpu_span_p50_ms,
-        s.t_hal_p50_ms, s.t_queue_p50_ms, s.rtt_p50_ms,
+        s.t_hal_p50_ms, s.t_queue_p50_ms, s.rtt_p50_ms, s.rtt_p95_ms,
         unsigned(s.clean_slot_count), int(s.pinned_slot_idx),
         static_cast<unsigned long long>(s.awdl_excursions_observed),
         static_cast<unsigned long long>(s.hash_matches),
