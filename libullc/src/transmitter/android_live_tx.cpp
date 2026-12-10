@@ -604,6 +604,7 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::array<std::atomic<bool>, 5>     slot_clean_acked{};
     std::atomic<uint32_t> active_hold_us{0u};
     std::atomic<uint8_t>  active_tally_on_air{1u};
+    std::atomic<uint32_t> cadence_phase{0u};
 
     mutable std::mutex stats_mu;
     AndroidLiveTxStats stats{};
@@ -615,6 +616,15 @@ struct UllcAndroidLiveTransmitter::Impl {
     uint64_t            total_wire_bytes   = 0ull;
     uint64_t            win_wire_bytes     = 0ull;
     uint64_t            win_wire_start_ns  = 0ull;
+    // Wire breakdown since the previous format_summary(): source bytes per SubbandLayer (U0/U1/U2), proactive
+    // EW-RLC repair bytes, frames, and intra superblocks (all incl. 42 B IP/UDP/Ethernet overhead per packet).
+    uint64_t            bd_layer_bytes[3]  = {0ull, 0ull, 0ull};
+    uint64_t            bd_fec_bytes       = 0ull;
+    uint64_t            bd_frames          = 0ull;
+    uint64_t            bd_intra_sbs       = 0ull;
+    uint64_t            bd_total_sbs       = 0ull;
+    uint64_t            bd_start_ns        = 0ull;
+    uint64_t            bd_frames_preview  = 0ull;
 };
 
 UllcAndroidLiveTransmitter::UllcAndroidLiveTransmitter() : impl_(std::make_unique<Impl>()) {}
@@ -1072,6 +1082,11 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const uint16_t batch_stride = job.is_720p ? 240u : 540u;
             const uint16_t last_cnt     = job.is_720p ? 120u : 300u;
 
+            uint64_t frame_intra_sbs = 0ull;
+            const uint64_t frame_total_sbs = job.sbs_ptr ? uint64_t(job.sbs_ptr->size()) : 0ull;
+            if (job.sbs_ptr) {
+                for (const auto& q : *job.sbs_ptr) frame_intra_sbs += q.is_intra ? 1ull : 0ull;
+            }
             const uint64_t t_r0 = mono_ns();
             rans_pool.run_3way([&](int wid) {
                 const int b0 = (wid == 0) ? 0 : (wid == 1 ? 3 : 6);
@@ -1121,6 +1136,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 (elapsed_s <= double(impl_->cfg.loss_end_sec));
 
             uint64_t frame_pkts = 0ull, frame_reps = 0ull, frame_inj_drop = 0ull, frame_bytes = 0ull;
+            uint64_t frame_layer_bytes[3] = {0ull, 0ull, 0ull}, frame_fec_bytes = 0ull;
             if (fec_profile_air != job.tally_air) {
                 fec_enc.set_config((job.tally_air != 0u) ? EwRlcConfig{} : preview_fec_cfg);
                 fec_profile_air = job.tally_air;
@@ -1157,11 +1173,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     paced_send(p.bytes.data(), p.size, dscp);
                     ++frame_pkts;
                     frame_bytes += p.size + 42u;
+                    frame_layer_bytes[std::min<unsigned>(unsigned(layer), 2u)] += p.size + 42u;
                 }
                 for (const auto& r : reps) {
                     paced_send(r.bytes.data(), r.size, 32u); // Proactive FEC -> CS4
                     ++frame_reps;
                     frame_bytes += r.size + 42u;
+                    frame_fec_bytes += r.size + 42u;
                 }
             }
 
@@ -1197,6 +1215,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 impl_->stats.pkts_injected_loss += frame_inj_drop;
                 impl_->total_wire_bytes         += frame_bytes;
                 impl_->win_wire_bytes           += frame_bytes;
+                for (int l = 0; l < 3; ++l) impl_->bd_layer_bytes[l] += frame_layer_bytes[l];
+                impl_->bd_fec_bytes      += frame_fec_bytes;
+                impl_->bd_frames         += 1ull;
+                impl_->bd_frames_preview += (job.tally_air == 0u) ? 1ull : 0ull;
+                impl_->bd_intra_sbs      += frame_intra_sbs;
+                impl_->bd_total_sbs      += frame_total_sbs;
+                if (impl_->bd_start_ns == 0ull) impl_->bd_start_ns = t_send_ns;
                 const double dur_s = std::max(0.1, double(now_l - impl_->start_mono_ns) * 1e-9);
                 impl_->stats.avg_bitrate_mbps = (double(impl_->total_wire_bytes) * 8.0) / (dur_s * 1e6);
                 const double win_s = double(now_l - impl_->win_wire_start_ns) * 1e-9;
@@ -1269,6 +1294,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         uint64_t pending_ack_sent_ns = 0ull;
         uint16_t cur_delta_q4 = 64u;
         double smooth_dt_s = 1.0 / 60.0;
+        bool   prev_half_cadence = false;
         double smooth_thermal_scale = 1.0;
         uint64_t prev_enc_start_ns = 0ull;
         uint64_t last_freq_poll_ns = 0ull;
@@ -1589,7 +1615,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const double desired_therm_scale = thermal_severe ? 0.70 : 1.00;
             smooth_thermal_scale = 0.90 * smooth_thermal_scale + 0.10 * desired_therm_scale;
             const uint32_t eff_kbps = static_cast<uint32_t>(std::max(3000.0, double(base_kbps) * smooth_thermal_scale));
-            const double target_frame_bytes = (double(eff_kbps) * 1000.0 / 8.0) * smooth_dt_s;
+            // Preview half cadence: keep the 60 fps per-frame budget (smooth_dt_s doubles to ~33 ms), so the Preview
+            // wire rate halves too; on ProgramOnAir the dt estimate snaps back to one 60 fps period at once.
+            const bool half_cad = impl_->cfg.preview_half_cadence && !tally_air;
+            if (!half_cad && prev_half_cadence) smooth_dt_s = std::min(smooth_dt_s, 1.0 / 60.0);
+            prev_half_cadence = half_cad;
+            const double budget_dt_s = half_cad ? std::max(0.010, 0.5 * smooth_dt_s) : smooth_dt_s;
+            const double target_frame_bytes = (double(eff_kbps) * 1000.0 / 8.0) * budget_dt_s;
 
 #if defined(__ANDROID__)
             if (vk.ready) vk.submit_async_tick();
@@ -2317,6 +2349,19 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
         return true;
     }
 
+    // Gate M7 Preview half cadence: drop every 2nd camera frame before any copy while PreviewOffAir. The parity
+    // resets on ProgramOnAir so the first ON AIR frame is never the skipped one.
+    if (impl_->cfg.preview_half_cadence &&
+        impl_->active_tally_on_air.load(std::memory_order_acquire) == 0u) {
+        if ((impl_->cadence_phase.fetch_add(1u, std::memory_order_relaxed) & 1u) != 0u) {
+            std::lock_guard<std::mutex> slk(impl_->stats_mu);
+            ++impl_->stats.frames_cadence_skipped;
+            return true;
+        }
+    } else {
+        impl_->cadence_phase.store(0u, std::memory_order_relaxed);
+    }
+
     std::lock_guard<std::mutex> plk(impl_->in_prod_mu);
     int write_slot = -1;
     {
@@ -2507,14 +2552,33 @@ AndroidLiveTxStats UllcAndroidLiveTransmitter::stats() const {
 
 std::string UllcAndroidLiveTransmitter::format_summary() const {
     const auto s = stats();
-    char buf[1024];
+    // Wire breakdown window: Mbit/s per layer, repair share, intra superblock share, Preview frame share.
+    double bd_mbps[4] = {0.0, 0.0, 0.0, 0.0};
+    double bd_intra_pct = 0.0, bd_pvw_pct = 0.0;
+    {
+        std::lock_guard<std::mutex> slk(impl_->stats_mu);
+        const uint64_t now = mono_ns();
+        const double dt = (impl_->bd_start_ns != 0ull && now > impl_->bd_start_ns)
+                              ? double(now - impl_->bd_start_ns) * 1e-9 : 0.0;
+        if (dt > 0.05) {
+            for (int l = 0; l < 3; ++l) bd_mbps[l] = double(impl_->bd_layer_bytes[l]) * 8.0 / (dt * 1e6);
+            bd_mbps[3] = double(impl_->bd_fec_bytes) * 8.0 / (dt * 1e6);
+        }
+        if (impl_->bd_total_sbs) bd_intra_pct = 100.0 * double(impl_->bd_intra_sbs) / double(impl_->bd_total_sbs);
+        if (impl_->bd_frames) bd_pvw_pct = 100.0 * double(impl_->bd_frames_preview) / double(impl_->bd_frames);
+        for (auto& v : impl_->bd_layer_bytes) v = 0ull;
+        impl_->bd_fec_bytes = impl_->bd_frames = impl_->bd_frames_preview = 0ull;
+        impl_->bd_intra_sbs = impl_->bd_total_sbs = 0ull;
+        impl_->bd_start_ns = now;
+    }
+    char buf[1280];
     std::snprintf(buf, sizeof(buf),
                   "GPU=%s(%s,%.0fMHz) %ux%u ep=%u fps=%.2f exp=%.2fms cap=%llu enc=%llu drop=%llu | "
                   "t_hal=%.2f/%.2f/%.2fms t_queue=%.2f/%.2f/%.2fms | "
                   "%.1f/%.1f Mbps(tgt=%uk) delta=%u gpu=%.2fms rans=%.2fms tot=%.2fms | "
                   "pkts=%llu fec_tx=%llu rx_healed=%u slots=%u/5 exclL2=%u therm=%u stby=%u | "
                   "C(t)=%llu(CS6:%llu) rttP50=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu) | "
-                  "rc=%.2f/%.2f l2cut=%u",
+                  "rc=%.2f/%.2f l2cut=%u | U0/U1/U2/FEC=%.1f/%.1f/%.1f/%.1f Mbps intra=%.1f%% pvw=%.0f%% cad_skip=%llu",
                   s.gpu_name.c_str(), s.vulkan_active ? "VK" : "CPU", s.gpu_freq_mhz,
                   unsigned(s.active_width), unsigned(s.active_height), unsigned(s.active_epoch_id),
                   s.sensor_fps, s.last_exposure_ms,
@@ -2539,7 +2603,9 @@ std::string UllcAndroidLiveTransmitter::format_summary() const {
                   static_cast<unsigned long long>(s.hash_mismatches),
                   double(impl_->rc_corr_milli[0].load(std::memory_order_relaxed)) * 1e-3,
                   double(impl_->rc_corr_milli[1].load(std::memory_order_relaxed)) * 1e-3,
-                  unsigned(impl_->preview_l2_cut.load(std::memory_order_relaxed) ? 1u : 0u));
+                  unsigned(impl_->preview_l2_cut.load(std::memory_order_relaxed) ? 1u : 0u),
+                  bd_mbps[0], bd_mbps[1], bd_mbps[2], bd_mbps[3], bd_intra_pct, bd_pvw_pct,
+                  static_cast<unsigned long long>(s.frames_cadence_skipped));
     return buf;
 }
 

@@ -34,12 +34,16 @@ struct IosLiveTxConfig {
     bool        enable_warm_standby  = false;
     bool        enable_core_motion   = true;   // 100 Hz CMMotionManager on iOS device
     bool        audit_slot_hash      = false;  // Closed-loop 64-bit FNV-1a verification against PC C(t)
+    // Gate M7 Preview cadence saver: while PreviewOffAir, encode every 2nd camera frame (30 fps) at the 60 fps
+    // per-frame budget; the first ProgramOnAir frame is encoded at once. TX scheduling only, v12.2 unchanged.
+    bool        preview_half_cadence = true;
 };
 
 struct IosLiveTxStats {
     uint64_t frames_captured         = 0ull;
     uint64_t frames_encoded          = 0ull;
     uint64_t frames_dropped_busy     = 0ull;
+    uint64_t frames_cadence_skipped  = 0ull;   // Preview half cadence: camera frames intentionally not encoded
     uint64_t pkts_sent               = 0ull;
     uint64_t fec_repair_sent         = 0ull;
     uint64_t ctrl_cs6_rx             = 0ull;
@@ -163,6 +167,7 @@ public:
     std::string    format_summary() const;
 
 private:
+    bool skip_for_preview_cadence() noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

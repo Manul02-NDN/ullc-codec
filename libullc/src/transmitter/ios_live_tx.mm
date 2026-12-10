@@ -334,6 +334,7 @@ struct UllcIosLiveTransmitter::Impl {
     std::atomic<uint32_t>     preview_kbps{12000u};
     std::atomic<bool>         auto_tally_bitrate{true};
     std::atomic<uint8_t>      active_tally_on_air{1u};
+    std::atomic<uint32_t>     cadence_phase{0u};
     std::atomic<uint32_t>     active_hold_us{0u};
     std::atomic<uint8_t>      active_epoch_id{1u};
     std::atomic<uint8_t>      thermal_state{0u};
@@ -512,6 +513,20 @@ void UllcIosLiveTransmitter::push_imu_sample(int64_t host_ts_ns,
     impl_->stats.last_omega_deg_s = deg_s;
 }
 
+// Gate M7 Preview half cadence: every 2nd camera frame is dropped before any GPU work while PreviewOffAir.
+// The phase restarts on ProgramOnAir, so the first ON AIR frame is always encoded.
+bool UllcIosLiveTransmitter::skip_for_preview_cadence() noexcept {
+    if (!impl_->cfg.preview_half_cadence ||
+        impl_->active_tally_on_air.load(std::memory_order_acquire) != 0u) {
+        impl_->cadence_phase.store(0u, std::memory_order_relaxed);
+        return false;
+    }
+    if ((impl_->cadence_phase.fetch_add(1u, std::memory_order_relaxed) & 1u) == 0u) return false;
+    std::lock_guard<std::mutex> slk(impl_->stats_mu);
+    ++impl_->stats.frames_cadence_skipped;
+    return true;
+}
+
 bool UllcIosLiveTransmitter::push_sample_buffer(void*   cm_sample_buffer,
                                                 void*   session_sync_clock,
                                                 int64_t did_output_host_ns,
@@ -524,6 +539,7 @@ bool UllcIosLiveTransmitter::push_sample_buffer(void*   cm_sample_buffer,
                                                 bool    is_front_camera) noexcept
 {
     if (!is_running() || !cm_sample_buffer) return false;
+    if (skip_for_preview_cadence()) return true;
     CMSampleBufferRef sbuf = static_cast<CMSampleBufferRef>(cm_sample_buffer);
     CVImageBufferRef  pix  = CMSampleBufferGetImageBuffer(sbuf);
     if (!pix) return false;
@@ -634,6 +650,7 @@ bool UllcIosLiveTransmitter::push_planar_yuv420(const uint8_t* y_plane, int y_st
                                                 int64_t exposure_ns) noexcept
 {
     if (!is_running() || !y_plane || !cb_plane || !cr_plane || width <= 0 || height <= 0) return false;
+    if (skip_for_preview_cadence()) return true;
     const int64_t cb_ns = static_cast<int64_t>(ios_host_time_ns());
     const int cw = width / 2, ch = height / 2;
 
@@ -1483,10 +1500,10 @@ IosLiveTxStats UllcIosLiveTransmitter::stats() const {
 
 std::string UllcIosLiveTransmitter::format_summary() const {
     const auto s = stats();
-    char buf[640]{};
+    char buf[768]{};
     std::snprintf(
         buf, sizeof(buf),
-        "ULLC iOS Metal TX [%ux%u ep=%u %s]: %.1f Mbps | Metal=%.2f ms (b0=%.2f ms) | gpu_crit p50/p95=%.2f/%.2f ms | gpu_total p50/p95=%.2f/%.2f ms (span %.2f) | HAL=%.2f ms (q=%.3f ms) | RTT=%.2f ms | clean=%u/5 (pin=%d) | AWDL_surv=%llu | FNV1a=%llu/%llu | rANS4=%.2f ms | enc=%.2f ms",
+        "ULLC iOS Metal TX [%ux%u ep=%u %s]: %.1f Mbps | Metal=%.2f ms (b0=%.2f ms) | gpu_crit p50/p95=%.2f/%.2f ms | gpu_total p50/p95=%.2f/%.2f ms (span %.2f) | HAL=%.2f ms (q=%.3f ms) | RTT=%.2f ms | clean=%u/5 (pin=%d) | AWDL_surv=%llu | FNV1a=%llu/%llu | rANS4=%.2f ms | enc=%.2f ms | cad_skip=%llu",
         s.active_width, s.active_height, unsigned(s.active_epoch_id),
         s.last_tally_on_air ? "ON_AIR" : "PREVIEW",
         s.inst_bitrate_mbps, s.avg_metal_gpu_ms, s.avg_b0_ready_ms,
@@ -1496,7 +1513,8 @@ std::string UllcIosLiveTransmitter::format_summary() const {
         static_cast<unsigned long long>(s.awdl_excursions_observed),
         static_cast<unsigned long long>(s.hash_matches),
         static_cast<unsigned long long>(s.hash_checks),
-        s.avg_rans_ms, s.avg_total_enc_ms);
+        s.avg_rans_ms, s.avg_total_enc_ms,
+        static_cast<unsigned long long>(s.frames_cadence_skipped));
     return buf;
 }
 
