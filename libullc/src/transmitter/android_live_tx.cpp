@@ -2507,13 +2507,14 @@ AndroidLiveTxStats UllcAndroidLiveTransmitter::stats() const {
 
 std::string UllcAndroidLiveTransmitter::format_summary() const {
     const auto s = stats();
-    char buf[896];
+    char buf[1024];
     std::snprintf(buf, sizeof(buf),
                   "GPU=%s(%s,%.0fMHz) %ux%u ep=%u fps=%.2f exp=%.2fms cap=%llu enc=%llu drop=%llu | "
                   "t_hal=%.2f/%.2f/%.2fms t_queue=%.2f/%.2f/%.2fms | "
                   "%.1f/%.1f Mbps(tgt=%uk) delta=%u gpu=%.2fms rans=%.2fms tot=%.2fms | "
                   "pkts=%llu fec_tx=%llu rx_healed=%u slots=%u/5 exclL2=%u therm=%u stby=%u | "
-                  "C(t)=%llu(CS6:%llu) rttP50=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu)",
+                  "C(t)=%llu(CS6:%llu) rttP50=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu) | "
+                  "rc=%.2f/%.2f l2cut=%u",
                   s.gpu_name.c_str(), s.vulkan_active ? "VK" : "CPU", s.gpu_freq_mhz,
                   unsigned(s.active_width), unsigned(s.active_height), unsigned(s.active_epoch_id),
                   s.sensor_fps, s.last_exposure_ms,
@@ -2535,7 +2536,10 @@ std::string UllcAndroidLiveTransmitter::format_summary() const {
                   s.rtt_p50_ms, unsigned(s.last_tally_on_air), unsigned(s.last_hold_delay_us),
                   static_cast<unsigned long long>(s.hash_matches),
                   static_cast<unsigned long long>(s.hash_checks),
-                  static_cast<unsigned long long>(s.hash_mismatches));
+                  static_cast<unsigned long long>(s.hash_mismatches),
+                  double(impl_->rc_corr_milli[0].load(std::memory_order_relaxed)) * 1e-3,
+                  double(impl_->rc_corr_milli[1].load(std::memory_order_relaxed)) * 1e-3,
+                  unsigned(impl_->preview_l2_cut.load(std::memory_order_relaxed) ? 1u : 0u));
     return buf;
 }
 

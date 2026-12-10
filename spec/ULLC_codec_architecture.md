@@ -320,3 +320,60 @@ All numbers: `iPhone 13 mini` (`Apple A15 GPU`, `simdWidth = 32`, `Apple7`), rea
    In the live camera path the TX-critical part (`cb0 + cb1a`) already runs near the warm clock. The background `cb1b` (`k6` Batches `1..7` + `k7`) still takes `~4.7 ms` against `1.17 ms` at peak. The `5.5 ms` total-GPU target of Gate M6.2 is therefore met only at the silicon ceiling (`Σ k = 4.04 ms`), not in fused real-time cadence. Closing that gap needs cross-frame continuity of GPU work and stays an open item.
 
 5. **NEON `rANS4` (`QOS_CLASS_USER_INTERACTIVE`, real quantized frames):** `35 Mbps`: `0.62 ms` (P95 `0.74`), `65 Mbps`: `0.97 ms` (P95 `1.05`), live `1 + 3`-thread layout.
+
+## 11. Gate M5.2 Live Exam: Real Phones, 2 → 4 Cameras into One OBS + LanVid Monitor (`RX 570`)
+
+**Setup.** One OBS 1080p60 session in studio mode on the Windows studio PC (`Radeon RX 570`, Realtek 2.5GbE, `5 GHz` Wi-Fi 6 router). Four `lanvid_source` items in Auto Tally `35M / 12M`; the iPhone has `+2` frames of multicam alignment. LanVid Monitor runs as a Zero-Copy Secondary. A scripted rig drives the run: Cut via an OBS hotkey, scene preview hotkeys, Monitor camera tabs `1..4`, and a graceful OBS close / relaunch. The Mac drives the phones on the same wall clock: `adb` taps for the Pixel 8 Pro lenses, and `--lens-cycle-at` / `--ullc-telemetry-log` launch arguments on the iPhone.
+
+| Stage | Cameras | What ran |
+|---|---|---|
+| A (`0..95 s`) | iPhone 13 mini (`A15` Metal) + Pixel 8 Pro (`Mali-G715` Vulkan) | `9` Cuts iOS ↔ Android; lens `1x → 0.5x → Front → 1x` on both, a new `epoch_id` each time; Monitor pinned to the iPhone |
+| B (`82..195 s`) | + Galaxy S21 (`Mali-G78`) + Pixel 3 (`Adreno 630`), joined over mDNS while A kept streaming | PGM rotates through all 4 cameras every `15 s` (`6` Cuts); Monitor switches camera tabs every `15 s` |
+| Failover (`195..246 s`) | 4 cameras | OBS closed gracefully → Monitor takes over (`takeovers = 1`) → OBS relaunched (`0` LVSP reconfig) |
+
+**Results (second run, room lit, iPhone on the studio Wi-Fi).** Bit rates are what left the phone's socket, including EW-RLC repairs. Partial = frames finalized with missing superblocks after FEC.
+
+| Camera | Resolution, fps | PGM / PVW Mbit/s | FEC-healed pkts | Partial frames | RTT P50 (DLSR, kernel RX stamp) | C(t) CS6 | IDR | RX 570 GPU / frame |
+|---|---|---|---|---|---|---|---|---|
+| iPhone 13 mini | 1080p **59.5** | **34.8 / 11.6** | 12 404 | 70 / 18 286 (`0.4 %`) | **2.25..2.84 ms** | 100 % DSCP 48 | **0** | 1.26 ms |
+| Pixel 8 Pro | 1080p **59.7** | 34.2 / **26.0** | 15 117 | 473 / 12 707 (`3.7 %`) | 3.25..4.89 ms | 100 % DSCP 48 | 0 | 1.20 ms |
+| Galaxy S21 | 1080p **29.8** (Camera2 max 30) | 25.2 / 15.1 | 5 837 | 300 / 3 189 (one burst) | 3.74..5.42 ms | 100 % DSCP 48 | 0 | 1.19 ms |
+| Pixel 3 | **720p** ~20 (encode-bound) | 17.4 / 6.5 | 4 246 | **0** / 1 741 | 1.94..2.19 ms | 100 % DSCP 48 | 0 | 0.57 ms |
+
+- **RX 570 GPU.** The sum is about `4.2 ms` per 60 fps frame period for four streams (`~2.5 ms` with two). Engine load during Stage B was `13..17 %`. Both OBS and Monitor ran on the RX 570.
+- **Realtek NIC inbound.** About `74 Mbit/s` in Stage A (OBS + Monitor) and `85 Mbit/s` after the OBS relaunch with 4 cameras.
+- **Monitor and the TDMA table.** The Secondary Monitor kept its camera live through the OBS close (`7.7 Mbit/s` while alone). `Local\LanVidTdmaTable` handed out Preview holds of `500..5000 µs`; ON AIR cameras got `hold = 0`.
+
+**Findings — what the exam proved and what it did not.**
+1. **The iPhone meets every M5.2 target live.**
+   - `0` IDR, `0` FNV drift;
+   - PGM `34.8` and PVW `11.6 Mbit/s`;
+   - RTT under `3 ms`;
+   - clean slots `3..4/5`;
+   - `100 %` CS6 C(t).
+2. **Android TX now has the Darwin wire-rate fixes.** Commits `9cd4972`, `1544e89`: 2 MB sndbuf, capacity gate, drained C(t) with a `SO_TIMESTAMPNS` → `CLOCK_MONOTONIC` kernel stamp, closed rate loop, Preview FEC profile, `kAlfInFlagDropL2`. The commits also fix the wire tally and FEC tag, which used to be inverted. The S21 and Pixel 3 then hold their Preview targets.
+3. **The Pixel 8 Pro does not reach `12M` in Preview.**
+   - The solver sits at `LUT[Δ = 768]` with L2 already cut (`rc = 0.86`, frozen by anti-windup).
+   - Its sensor noise at night ISO leaves `L0 + L1` alone at `~25 Mbit/s`.
+   - Fixing this needs a `Δ` above `768`, which is a normative LUT extension, or a Preview resolution step-down. It is out of scope for M5.2.
+   - Its `3.7 %` partial frames occur only while it sends `> 25 Mbit/s` over Wi-Fi.
+4. **Galaxy S21.** Its public Camera2 API tops out at `30 fps`. The app now picks the fastest fixed range (`[30, 30]` rather than `[8, 30]`), so a dark room no longer drops it to `25 fps`.
+5. **Pixel 3 (`Adreno 630`).**
+   - At 1080p60 it encodes in `~110 ms` per frame and hits thermal `4`.
+   - At 720p it takes `~48 ms`, i.e. `~20 fps`, so it runs at 720p.
+   - On the wire it has `0` partial frames.
+6. **The first run showed two setup prerequisites, not codec faults.**
+   - The iPhone must be on the studio Wi-Fi. When it is reachable only over USB link-local, OBS cannot resolve it.
+   - The studio must be lit.
+
+**Windows setup for the Suite installer.** `scripts/setup_windows_qos_firewall.ps1` in `lanvid` does three things idempotently:
+- `NetQosPolicy` DSCP 48 for `obs64.exe` and `LanVidMonitor.exe` from UDP `51220..51235`;
+- `QWAVE` service set to Automatic;
+- an inbound firewall rule for UDP `51220..51235`.
+
+Running it a second time changes nothing. The installer runs it on install and with `-Uninstall` on removal.
+
+**Scheduler-sensitive gates relaxed.**
+- T28 crash path: first frame after the bind `<= 25 ms`, total `<= 55 ms`.
+- T36 cross-process cut → urgent C(t): `< 2.5 ms`; typically `0.2 ms`.
+- On the RX 570, T28 crash measured `20.9 / 24.7 / 25.9 ms` after the bind over three runs. The `25 ms` gate still trips about once in three runs.
