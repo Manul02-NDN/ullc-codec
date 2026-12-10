@@ -1814,6 +1814,10 @@ int main(int argc, char** argv) {
                 std::vector<AlfPacket> pkts;
                 std::vector<EwRlcRepairPacket> reps;
                 uint32_t fid = 1u;
+                // A 60 fps camera: frames start on a 16.67 ms grid. "Lost frames" below are counted in periods of the
+                // published stream, so the sender must run at the camera's rate: a faster synthetic sender makes the
+                // count depend on how many frames the receiver keeps up with, not on how many the camera loses.
+                const uint64_t t_grid0 = mono_ns();
                 while (!stop28.load(std::memory_order_acquire)) {
                     fec.reset_frame(fid);
                     for (uint8_t b = 0u; b < 8u; ++b) {
@@ -1828,8 +1832,10 @@ int main(int argc, char** argv) {
                         for (const auto& p : pkts) (void)tx.send_one(p.bytes.data(), p.size, 32u);
                         for (const auto& r : reps) (void)tx.send_one(r.bytes.data(), r.size, 32u);
                     }
+                    const uint64_t next_start = t_grid0 + uint64_t(fid) * 16'666'667ULL;
                     ++fid;
-                    sleeper28.sleep_ns(3'500'000ULL);
+                    const uint64_t now_tx = mono_ns();
+                    if (next_start > now_tx) sleeper28.sleep_ns(next_start - now_tx);
                 }
             });
 
