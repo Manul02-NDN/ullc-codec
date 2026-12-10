@@ -1343,6 +1343,9 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             uint8_t  epoch = 0u;
         };
         static constexpr size_t kMaxGpuInFlight = 3u; // << kRing: a slot being written is never the one a consumer reads
+        // A software rasterizer (WARP) runs every queued frame on the same CPU cores as this thread, the camera socket
+        // and a Secondary waiting to take over: queueing more than one frame only adds CPU backlog that outlives stop().
+        const size_t max_gpu_in_flight = impl_->software_adapter_ ? 1u : kMaxGpuInFlight;
         std::deque<PendingGpuFrame> gpu_pending;
 
         auto complete_gpu_frame = [&](const PendingGpuFrame& pf, double gpu_us) {
@@ -1502,7 +1505,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 }
             }
             drain_gpu_pending(false);
-            if (gpu_pending.size() >= kMaxGpuInFlight) {
+            if (gpu_pending.size() >= max_gpu_in_flight) {
                 // GPU overloaded (e.g. two 1080p60 streams on an iGPU): skip this frame's reconstruction instead of
                 // stalling the network thread. Its slot is marked dirty and never acked, so the camera, which only
                 // references acked-clean slots, never predicts from it.
