@@ -20,6 +20,9 @@ inline constexpr int      kDefaultBatchHeightPx = 144;
 
 // Input flag bits passed via `flags` parameter to `encode_batch_rans4_alf`:
 inline constexpr uint8_t kAlfInFlagAnchor        = 0x01u; // bit 0: is_anchor_frame
+inline constexpr uint8_t kAlfInFlagDropL2        = 0x02u; // bit 1 (encoder input only, never on the wire): emit no L2
+                                                         // packets for this batch, exactly as if every L2 coefficient
+                                                         // were zero (valid only with kAlfInFlagRefExcludesL2)
 inline constexpr uint8_t kAlfInFlagRefExcludesL2 = 0x40u; // bit 6: non-reference L2 mode (0 Dirty SBs on CS0 loss!)
 inline constexpr uint8_t kAlfInFlagPreviewOffAir = 0x80u; // bit 7: 0 = ProgramOnAir (default), 1 = PreviewOffAir
 

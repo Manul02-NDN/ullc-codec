@@ -891,6 +891,9 @@ void encode_batch_rans4_alf(
     }
     const bool is_anchor       = ((flags & kAlfInFlagAnchor) != 0u);
     const bool ref_excludes_l2 = ((flags & kAlfInFlagRefExcludesL2) != 0u);
+    if ((flags & kAlfInFlagDropL2) != 0u && ref_excludes_l2) {
+        active_layers_mask = static_cast<uint8_t>(active_layers_mask & ~4u); // L2 is display-only: decoders treat it as 0
+    }
     const bool tally_on_air    = ((flags & kAlfInFlagPreviewOffAir) == 0u);
 
     // Phase B: Exact O(N) MTU packet slicer per layer (packs interior packets to ~1130-1180 B MTU!)

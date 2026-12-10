@@ -39,6 +39,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <mach/mach_time.h>
 #include <pthread/qos.h>
 #elif defined(__linux__)
 #include <sched.h>
@@ -298,13 +299,13 @@ private:
 #if defined(_WIN32)
 // ==============================================================================
 // High-Throughput Winsock2 Overlapped `WSARecvMsg` IOCP Pool (`Gate M5 §2.1`)
-//   - Replaces missing `recvmmsg()` on Windows with `64` pre-posted `WSARecvMsg`
+//   - Replaces missing `recvmmsg()` on Windows with `256` pre-posted `WSARecvMsg`
 //     buffers and `GetQueuedCompletionStatusEx` (reaps up to `32` packets per kernel call!),
 //     amortizing Windows Defender (`WFP`) & `afd.sys` transitions at `20,000+ pkt/s`.
 // ==============================================================================
 class Win32UdpIocpRxPool {
 public:
-    static constexpr size_t kPoolSize   = 64u;
+    static constexpr size_t kPoolSize   = 256u; // ~0.5 MB of posted buffers: absorbs a 2-camera burst while the RX thread works
     static constexpr size_t kMaxBatch   = 32u;
     static constexpr size_t kMaxPktSize = 2048u;
 
@@ -725,8 +726,11 @@ public:
     //   - Polls `fds_[3]` (`canonical_ctrl_fd()`, `CS6 / VO`) first.
     //   - On 4-socket Darwin (`__APPLE__`), also non-blockingly polls `fds_[2]` (`fd_cs4`, `CS4 / VI`) so
     //     signalless receivers locking onto `U0_Base` source port deliver `C(t)` with 100% reliability!
-    size_t try_recv_ctrl(uint8_t* out_buf, size_t cap, uint8_t& out_rx_dscp) noexcept {
+    //   - `out_rx_host_ns` (Darwin): kernel arrival time from `SO_TIMESTAMP_MONOTONIC`, i.e. `mach_absolute_time` in ns —
+    //     the same clock domain as `CMClockGetHostTimeClock`, so RTT does not include how late the TX loop polled.
+    size_t try_recv_ctrl(uint8_t* out_buf, size_t cap, uint8_t& out_rx_dscp, uint64_t* out_rx_host_ns = nullptr) noexcept {
         out_rx_dscp = 0u;
+        if (out_rx_host_ns) *out_rx_host_ns = 0ull;
 #if defined(_WIN32)
         const std::array<NativeSocket, 2> poll_fds = {fds_[3], fds_[2]};
         for (NativeSocket fd : poll_fds) {
@@ -758,6 +762,14 @@ public:
 #endif
                 )) {
                     out_rx_dscp = static_cast<uint8_t>((*reinterpret_cast<const uint8_t*>(CMSG_DATA(cm))) >> 2u);
+                }
+#endif
+#if defined(__APPLE__) && defined(SCM_TIMESTAMP_MONOTONIC)
+                if (out_rx_host_ns && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_TIMESTAMP_MONOTONIC &&
+                    cm->cmsg_len >= CMSG_LEN(sizeof(uint64_t))) {
+                    uint64_t ticks = 0ull;
+                    std::memcpy(&ticks, CMSG_DATA(cm), sizeof(ticks));
+                    *out_rx_host_ns = mach_ticks_to_ns(ticks);
                 }
 #endif
             }
@@ -870,10 +882,25 @@ private:
 #if defined(IP_RECVTOS)
         const int one = 1;
         (void)::setsockopt(fd, IPPROTO_IP, IP_RECVTOS, reinterpret_cast<const char*>(&one), sizeof(one));
+#if defined(__APPLE__) && defined(SO_TIMESTAMP_MONOTONIC)
+        (void)::setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP_MONOTONIC, &one, sizeof(one));
+#endif
 #else
         (void)fd;
 #endif
     }
+
+#if defined(__APPLE__)
+    static uint64_t mach_ticks_to_ns(uint64_t ticks) noexcept {
+        static const mach_timebase_info_data_t tb = [] {
+            mach_timebase_info_data_t i{};
+            (void)mach_timebase_info(&i);
+            return i;
+        }();
+        if (tb.denom == 0u) return ticks;
+        return static_cast<uint64_t>((static_cast<unsigned __int128>(ticks) * tb.numer) / tb.denom);
+    }
+#endif
 
     static NativeSocket make_nonblocking_udp(int sndbuf_bytes, int& out_actual_sndbuf) noexcept {
         const NativeSocket fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);

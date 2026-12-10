@@ -325,6 +325,9 @@ struct UllcIosLiveTransmitter::Impl {
     std::atomic<uint16_t>     bound_cs4_port{0u};
 
     // Hot dynamic LVSP / Tally / Epoch / Thermal atomics
+    // (w, h, epoch, slot reset) change together in reconfigure()/lens bump and are latched together once per frame by
+    // the TX loop, so no frame can carry a new epoch with the old resolution (receiver ring_gen flap) or vice versa.
+    std::mutex                geom_mu;
     std::atomic<uint32_t>     desired_width{1920u};
     std::atomic<uint32_t>     desired_height{1080u};
     std::atomic<uint32_t>     on_air_kbps{35000u};
@@ -441,17 +444,20 @@ uint8_t UllcIosLiveTransmitter::reconfigure(uint32_t on_air_kbps,
 
     const uint32_t norm_w = (width <= 1280u && width > 0u) ? 1280u : 1920u;
     const uint32_t norm_h = (height <= 720u && height > 0u) ? 720u : 1080u;
-    const uint32_t prev_w = impl_->desired_width.exchange(norm_w, std::memory_order_acq_rel);
-    const uint32_t prev_h = impl_->desired_height.exchange(norm_h, std::memory_order_acq_rel);
-
-    uint8_t ep = impl_->active_epoch_id.load(std::memory_order_acquire);
-    if (norm_w != prev_w || norm_h != prev_h) {
-        uint8_t next_ep = static_cast<uint8_t>(ep + 1u);
-        if (next_ep == 0u) next_ep = 1u;
-        impl_->active_epoch_id.store(next_ep, std::memory_order_release);
-        impl_->epoch_slot_reset_req.store(true, std::memory_order_release);
-        impl_->force_anchor_req.store(true, std::memory_order_release);
-        ep = next_ep;
+    uint8_t ep = 0u;
+    {
+        std::lock_guard<std::mutex> g(impl_->geom_mu);
+        const uint32_t prev_w = impl_->desired_width.exchange(norm_w, std::memory_order_acq_rel);
+        const uint32_t prev_h = impl_->desired_height.exchange(norm_h, std::memory_order_acq_rel);
+        ep = impl_->active_epoch_id.load(std::memory_order_acquire);
+        if (norm_w != prev_w || norm_h != prev_h) {
+            uint8_t next_ep = static_cast<uint8_t>(ep + 1u);
+            if (next_ep == 0u) next_ep = 1u;
+            impl_->active_epoch_id.store(next_ep, std::memory_order_release);
+            impl_->epoch_slot_reset_req.store(true, std::memory_order_release);
+            impl_->force_anchor_req.store(true, std::memory_order_release);
+            ep = next_ep;
+        }
     }
     notify_lvsp_keepalive();
     return ep;
@@ -470,11 +476,15 @@ uint8_t UllcIosLiveTransmitter::bump_epoch_for_lens_switch(float fx_px,
     if (cy_px > 1.0f)  impl_->lens_cy.store(cy_px, std::memory_order_relaxed);
     impl_->lens_is_front.store(is_front_camera, std::memory_order_relaxed);
 
-    uint8_t ep = static_cast<uint8_t>(impl_->active_epoch_id.load(std::memory_order_acquire) + 1u);
-    if (ep == 0u) ep = 1u;
-    impl_->active_epoch_id.store(ep, std::memory_order_release);
-    impl_->epoch_slot_reset_req.store(true, std::memory_order_release);
-    impl_->force_anchor_req.store(true, std::memory_order_release);
+    uint8_t ep = 0u;
+    {
+        std::lock_guard<std::mutex> g(impl_->geom_mu);
+        ep = static_cast<uint8_t>(impl_->active_epoch_id.load(std::memory_order_acquire) + 1u);
+        if (ep == 0u) ep = 1u;
+        impl_->active_epoch_id.store(ep, std::memory_order_release);
+        impl_->epoch_slot_reset_req.store(true, std::memory_order_release);
+        impl_->force_anchor_req.store(true, std::memory_order_release);
+    }
     notify_lvsp_keepalive();
     return ep;
 }
@@ -758,7 +768,10 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         elevate_darwin_user_interactive_qos();
 
         FixedDscpSocketBank tx{};
-        if (!tx.open_connected(impl_->cfg.dst_ipv4.c_str(), impl_->cfg.dst_port)) {
+        // 2 MB SO_SNDBUF per socket (Darwin): a full 35 Mbit/s anchor frame + repairs never hits EAGAIN mid-batch;
+        // the capacity gate below keeps the actual queue short.
+        static constexpr int kDarwinTxSndBufBytes = 2 * 1024 * 1024;
+        if (!tx.open_connected(impl_->cfg.dst_ipv4.c_str(), impl_->cfg.dst_port, kDarwinTxSndBufBytes)) {
             init_ok.store(false, std::memory_order_release);
             init_done.store(true, std::memory_order_release);
             return;
@@ -809,6 +822,21 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
 
         RansWorkerPool3Way rans_pool{};
         EwRlcEncoder       fec_enc{};
+        // Wire-rate control (Gate M5.2 #3). EW-RLC emits a near-constant ~15 repairs per frame: ~25% of 35 Mbit/s but
+        // ~70% of 12 Mbit/s, so (a) Preview uses a lighter parity profile, (b) a slow closed loop scales the solver
+        // budget by the measured wire bytes per frame (source + repairs + headers) per tally state, and (c) when the
+        // solver sits at the top of LUT[Delta=768] in Preview, L2 (display-only under ref_excludes_l2) is not sent.
+        EwRlcConfig preview_fec_cfg{};
+        preview_fec_cfg.u0_parities_per_batch   = 0u; // U0 stays covered by W_01 + tail flush (Invariant 2 kept)
+        preview_fec_cfg.u01_period_batches      = 4u;
+        preview_fec_cfg.tail_flush_u0_parities  = 1u;
+        preview_fec_cfg.tail_flush_u01_parities = 1u;
+        uint8_t  fec_profile_air  = 0xFFu;
+        double   rc_corr[2]       = {1.0, 1.0}; // [0] Preview, [1] Program
+        double   rc_wire_ema[2]   = {0.0, 0.0};
+        bool     preview_l2_cut   = false;
+        uint32_t dq4_sat_frames   = 0u;
+        uint32_t last_solved_dq4  = 0u;
         CapacityPacedTxQueue pacer(80'000'000ULL);
         WhipAnchorDelayGate whip_gate(15, 100.0, 25.0);
 
@@ -829,14 +857,21 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         uint64_t enc_cnt        = 0ull;
 
         auto poll_feedback_ct = [&]() {
-            for (int poll = 0; poll < 16; ++poll) {
+            // Drain to EAGAIN: a backlog of C(t) (two cameras, urgent tally bursts) must never age in the socket.
+            for (int poll = 0; poll < 1024; ++poll) {
                 uint8_t rx_dscp = 0u;
-                const size_t n  = tx.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp);
+                uint64_t rx_kernel_ns = 0ull;
+                const size_t n  = tx.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp, &rx_kernel_ns);
                 if (n == 0u) break;
                 UllcCtrlFeedbackWire fb{};
                 if (!parse_ctrl_feedback(cbuf, n, fb)) continue;
 
-                const uint64_t now_rx = ios_host_time_ns();
+                // Kernel arrival stamp (same host clock as `t_send_echo_ns`), else the poll time.
+                const uint64_t now_poll = ios_host_time_ns();
+                const uint64_t now_rx   = (rx_kernel_ns != 0ull && rx_kernel_ns <= now_poll &&
+                                           (now_poll - rx_kernel_ns) < 1'000'000'000ULL)
+                                              ? rx_kernel_ns
+                                              : now_poll;
                 impl_->last_peer_alive_ns.store(now_rx, std::memory_order_release);
                 if (impl_->in_warm_standby.exchange(false, std::memory_order_acq_rel)) {
                     impl_->force_anchor_req.store(true, std::memory_order_release);
@@ -955,10 +990,17 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                                                   : 0.0;
             poll_feedback_ct();
 
-            const uint32_t want_w = impl_->desired_width.load(std::memory_order_acquire);
-            const uint32_t want_h = impl_->desired_height.load(std::memory_order_acquire);
+            uint32_t want_w = 0u, want_h = 0u;
+            uint8_t  latched_epoch = 0u;
+            bool     slot_reset    = false;
+            {
+                std::lock_guard<std::mutex> g(impl_->geom_mu);
+                want_w        = impl_->desired_width.load(std::memory_order_acquire);
+                want_h        = impl_->desired_height.load(std::memory_order_acquire);
+                latched_epoch = impl_->active_epoch_id.load(std::memory_order_acquire);
+                slot_reset    = impl_->epoch_slot_reset_req.exchange(false, std::memory_order_acq_rel);
+            }
             const bool     res_changed = (want_w != cur_w || want_h != cur_h);
-            const bool     slot_reset  = impl_->epoch_slot_reset_req.exchange(false, std::memory_order_acq_rel);
 
             if (res_changed || slot_reset) {
                 cur_w = want_w;
@@ -974,7 +1016,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             ++frame_id;
             const bool     is_720p   = (cur_w <= 1280u);
             const uint32_t aligned_h = is_720p ? 720u : 1088u;
-            const uint8_t  epoch_id  = impl_->active_epoch_id.load(std::memory_order_acquire);
+            const uint8_t  epoch_id  = latched_epoch;
             const uint8_t  tally_air = impl_->active_tally_on_air.load(std::memory_order_acquire);
             const uint8_t  therm     = impl_->thermal_state.load(std::memory_order_relaxed);
 #if TARGET_OS_IOS
@@ -1096,12 +1138,28 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 eff_kbps = std::max(8000u, (eff_kbps * 72u) / 100u);
             }
             const uint32_t target_frame_bytes = std::max(8000u, (eff_kbps * 1000u) / (60u * 8u));
+            const int      rc_idx             = (tally_air != 0u) ? 1 : 0;
+            if (fec_profile_air != tally_air) {
+                fec_enc.set_config((tally_air != 0u) ? EwRlcConfig{} : preview_fec_cfg);
+                fec_profile_air = tally_air;
+                preview_l2_cut  = false;
+                dq4_sat_frames  = 0u;
+            }
+            if (tally_air == 0u) {
+                dq4_sat_frames = (last_solved_dq4 >= 760u) ? (dq4_sat_frames + 1u) : 0u;
+                if (dq4_sat_frames >= 3u) preview_l2_cut = true;
+                else if (last_solved_dq4 != 0u && last_solved_dq4 <= 384u) preview_l2_cut = false;
+            }
+            const uint32_t solver_frame_bytes = static_cast<uint32_t>(
+                std::clamp(double(target_frame_bytes) * rc_corr[rc_idx], 4000.0, 400000.0));
 
             // On 4-socket Darwin WMM (`BE/BK/VI/VO`), `U2` (`L2`) rides unprotected `NET_SERVICE_TYPE_BE` (`CS0`)
             // while `U0+U1` ride `NET_SERVICE_TYPE_VI` (`CS4`). Keeping `ref_excludes_l2 = true` (`T14`) renders 100%
             // of received `L2` high-frequency detail on display (`u_disp_luma`) while guaranteeing 0-LSB reference slot
             // parity (`Metal == RX 570 HLSL`) and 0 Dirty SBs even when Wi-Fi EDCA reorders `AC_BE` behind `AC_VI`!
-            (void)pacer;
+            // Mandatory capacity pacing: ~8x the target bitrate (160..400 Mbit/s) spreads a frame over ~2 ms on the wire.
+            pacer.set_estimated_capacity_bps(
+                std::clamp<uint64_t>(uint64_t(eff_kbps) * 8000ULL, 160'000'000ULL, 400'000'000ULL));
             const bool ref_excl_l2 = true;
 
             // Rolling-Intra clean wave (2 SB rows = 32 px per frame when not whip-panning, 0 IDR spikes!)
@@ -1118,7 +1176,8 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
 
             const uint8_t pkt_flags = (is_anchor ? kAlfInFlagAnchor : 0u)
                                     | (ref_excl_l2 ? kAlfInFlagRefExcludesL2 : 0u)
-                                    | ((tally_air == 0u) ? kAlfInFlagPreviewOffAir : 0u);
+                                    | ((tally_air == 0u) ? kAlfInFlagPreviewOffAir : 0u)
+                                    | ((preview_l2_cut && ref_excl_l2) ? kAlfInFlagDropL2 : 0u);
 
             const uint32_t hold_us = (tally_air != 0u)
                                          ? 0u
@@ -1131,6 +1190,18 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             uint64_t t_send_echo_ns  = 0ull;
             fec_enc.reset_frame(frame_id, impl_->cfg.stream_id);
 
+            auto paced_send = [&](const uint8_t* d, size_t n, uint8_t dscp) {
+                for (;;) {
+                    const int64_t w = pacer.gate_wait_ns(n, static_cast<int64_t>(ios_host_time_ns()));
+                    if (w <= 0) break;
+                    if (w > 200'000) std::this_thread::sleep_for(std::chrono::nanoseconds(w - 100'000));
+                    else std::this_thread::yield();
+                }
+                const auto sr = tx.send_one(d, n, dscp);
+                pacer.gate_consume(n);
+                return sr;
+            };
+
             auto transmit_encoded_batch = [&](uint8_t b, std::vector<AlfPacket>& pkts) {
                 if (epoch_id != 0u || is_720p) {
                     for (auto& pkt : pkts) {
@@ -1142,7 +1213,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
 
                 for (const auto& p : pkts) {
                     const uint8_t dscp = p.dscp();
-                    auto sr = tx.send_one(p.bytes.data(), p.size, dscp);
+                    auto sr = paced_send(p.bytes.data(), p.size, dscp);
                     if (sr == CapacityPacedTxQueue::SendResult::WouldBlock && p.layer() != SubbandLayer::L2_Detail) {
                         std::this_thread::sleep_for(std::chrono::microseconds(150));
                         (void)tx.send_one(p.bytes.data(), p.size, dscp);
@@ -1151,7 +1222,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                     frame_wire_bytes += p.size + 42u;
                 }
                 for (const auto& r : reps) {
-                    auto sr = tx.send_one(r.bytes.data(), r.size, 32u); // Proactive FEC -> CS4 (`fd_cs4` AC_VI)
+                    auto sr = paced_send(r.bytes.data(), r.size, 32u); // Proactive FEC -> CS4 (`fd_cs4` AC_VI)
                     if (sr == CapacityPacedTxQueue::SendResult::WouldBlock) {
                         std::this_thread::sleep_for(std::chrono::microseconds(150));
                         (void)tx.send_one(r.bytes.data(), r.size, 32u);
@@ -1185,7 +1256,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             min.intra_row_end          = intra_r1;
             min.eff_y_clean            = eff_y_clean;
             min.batch_height_px        = is_720p ? 96 : 144;
-            min.target_frame_bytes     = target_frame_bytes;
+            min.target_frame_bytes     = solver_frame_bytes;
             min.batch_seed_dx_px       = seed_dx_px;
             min.batch_seed_dy_px       = seed_dy_px;
 
@@ -1234,14 +1305,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                                          static_cast<uint8_t>(frame_id & 0xFFu),
                                          t_send_echo_ns);
                     }
-                    transmit_encoded_batch(b, batch_pkts[b]);
-                    // Only pace heavy Anchor bursts (>= 8 pkts/batch -> >60 pkts/frame) using zero-slop mach yield!
-                    if (b < 7u && (batch_pkts[b].size() + reps.size()) >= 8u) {
-                        const uint64_t pace_dl = ios_host_time_ns() + 140'000ULL;
-                        while (ios_host_time_ns() < pace_dl) {
-                            std::this_thread::yield();
-                        }
-                    }
+                    transmit_encoded_batch(b, batch_pkts[b]); // paced per datagram by `paced_send`
                 }
             };
 
@@ -1275,6 +1339,20 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             const double   gpu_ms    = mout.total_gpu_us * 1e-3;
             const double   b0_ms     = mout.batch0_ready_wall_us * 1e-3;
             const double   rans_ms   = double(rans_ns_accum) * 1e-6;
+
+            // Closed wire-rate loop: EMA of what really left the sockets vs the per-frame target of this tally state.
+            // Integral step ~0.03/frame (~0.5 s), frozen while the solver is pinned at a LUT end (anti-windup).
+            last_solved_dq4 = mout.solved_delta_q4;
+            {
+                double& ema = rc_wire_ema[rc_idx];
+                ema = (ema <= 0.0) ? double(frame_wire_bytes) : (0.9 * ema + 0.1 * double(frame_wire_bytes));
+                const double ratio = double(target_frame_bytes) / std::max(1.0, ema);
+                const bool pinned_hi = (last_solved_dq4 >= 760u) && (ratio < 1.0);
+                const bool pinned_lo = (last_solved_dq4 <= 16u) && (ratio > 1.0);
+                if (!pinned_hi && !pinned_lo && frame_wire_bytes > 0ull) {
+                    rc_corr[rc_idx] = std::clamp(rc_corr[rc_idx] * std::pow(ratio, 0.03), 0.3, 2.0);
+                }
+            }
 
             ++enc_cnt;
             sum_gpu_ms  += gpu_ms;

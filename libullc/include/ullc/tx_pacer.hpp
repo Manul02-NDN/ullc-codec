@@ -108,6 +108,30 @@ public:
                      urgent_nack_or_ctrl ? PacketRole::UrgentNackRetxOrCtrl : PacketRole::VideoSublayer);
     }
 
+    // In-place pacing gate for senders that write each batch straight to connected sockets (Darwin/iOS TX: ALF source
+    // packets + EW-RLC repairs, which do not fit `QueuedDatagram`). Same `c_hat_bps_` token bucket as `pump_quantum`,
+    // but with a burst cap of a quarter quantum (~4 datagrams at 280 Mbit/s): a frame leaves as an even stream instead
+    // of a line-rate burst. Returns the ns to wait before `bytes` may be sent (0 = now); call `gate_consume` after sending.
+    int64_t gate_wait_ns(size_t bytes, int64_t now_ns) noexcept {
+        const uint64_t burst = std::max<uint64_t>(kAlfMaxDatagramBytes * 2u,
+                                                  (c_hat_bps_ * static_cast<uint64_t>(quantum_ns_ / 4)) / 8'000'000'000ULL);
+        if (gate_last_ns_ == 0 || (now_ns - gate_last_ns_) > 4LL * quantum_ns_) {
+            gate_credit_ = burst; // idle -> active: one small burst, never credit accumulated over an idle gap
+        } else if (now_ns > gate_last_ns_) {
+            gate_credit_ = std::min<uint64_t>(
+                burst, gate_credit_ + (c_hat_bps_ * static_cast<uint64_t>(now_ns - gate_last_ns_)) / 8'000'000'000ULL);
+        }
+        gate_last_ns_ = now_ns;
+        if (gate_credit_ >= bytes) return 0;
+        return static_cast<int64_t>(((bytes - gate_credit_) * 8'000'000'000ULL) / c_hat_bps_) + 1;
+    }
+
+    void gate_consume(size_t bytes) noexcept {
+        gate_credit_ = (gate_credit_ > bytes) ? (gate_credit_ - bytes) : 0u;
+        sent_bytes_ += bytes;
+        ++sent_pkts_;
+    }
+
     // Drains up to one `0.5 ms` capacity quantum (with up to `4 * quantum_ns` OS timer-slack catchup cap) via `send_fn`.
     // `send_fn(const uint8_t* data, size_t len, uint8_t dscp) -> SendResult`
     template <typename SendFn>
@@ -345,6 +369,8 @@ private:
     int64_t  hold_release_ns_       = 0LL;
     int64_t  last_pump_ns_          = 0;
     uint64_t credit_bytes_          = 0u;
+    int64_t  gate_last_ns_          = 0;
+    uint64_t gate_credit_           = 0u;
     size_t   sent_pkts_             = 0u;
     uint64_t sent_bytes_            = 0u;
     size_t   shed_l2_pkts_          = 0u;

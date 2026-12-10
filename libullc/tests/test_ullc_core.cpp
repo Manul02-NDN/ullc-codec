@@ -2685,6 +2685,66 @@ void test_t33_multicam_sync_delay_ring() {
                 "no re-delivery, ring-generation guard\n");
 }
 
+// =============================================================================
+// T34: Gate M5.2 wire-rate fixes — Preview L2 cut (`kAlfInFlagDropL2`) and the in-place capacity gate
+// =============================================================================
+void test_t34_preview_l2_cut_and_capacity_gate() {
+    constexpr size_t N = 540u;
+    std::vector<QuantizedSuperblock> sbs(N);
+    for (size_t sb = 0; sb < N; ++sb) {
+        for (int g = 0; g < 24; ++g) {
+            for (int i = 0; i < 32; ++i) {
+                sbs[sb].q[g * 32 + i] = static_cast<int16_t>(((int(sb * 7 + g * 3 + i) % 9) - 4));
+            }
+        }
+    }
+    auto count_l2 = [&](uint8_t flags, size_t& total, size_t& l2, uint8_t& act0) {
+        std::vector<AlfPacket> pkts;
+        encode_batch_rans4_alf(std::span<const QuantizedSuperblock>(sbs.data(), N), 7u, 0u, 0u, 96u, 1088, flags, 8u, pkts);
+        total = pkts.size();
+        l2 = 0u;
+        for (const auto& p : pkts) if (p.layer() == SubbandLayer::L2_Detail) ++l2;
+        act0 = pkts.empty() ? 0u : unpack_alf_active_layers(pkts.front().bytes[19]);
+        // Every packet must still decode; with the cut, L2 coefficients simply come out as zero
+        std::vector<QuantizedSuperblock> dec(N);
+        for (const auto& p : pkts) {
+            ULLC_CHECK(decode_alf_packet_rans4(std::span<const uint8_t>(p.bytes.data(), p.size), 8u, dec));
+        }
+    };
+    size_t t_full = 0u, l2_full = 0u, t_cut = 0u, l2_cut = 0u, t_noref = 0u, l2_noref = 0u;
+    uint8_t a_full = 0u, a_cut = 0u, a_noref = 0u;
+    count_l2(kAlfInFlagRefExcludesL2, t_full, l2_full, a_full);
+    count_l2(kAlfInFlagRefExcludesL2 | kAlfInFlagDropL2 | kAlfInFlagPreviewOffAir, t_cut, l2_cut, a_cut);
+    count_l2(kAlfInFlagDropL2, t_noref, l2_noref, a_noref); // without ref_excludes_l2 the cut must be ignored
+    ULLC_CHECK(l2_full > 0u && (a_full & 4u) != 0u);
+    ULLC_CHECK(l2_cut == 0u && (a_cut & 4u) == 0u && t_cut + l2_full == t_full);
+    ULLC_CHECK(l2_noref == l2_full && t_noref == t_full);
+
+    // Capacity gate: one small burst after idle, then ~size*8/rate per datagram
+    CapacityPacedTxQueue pacer(200'000'000ULL);
+    int64_t now = 1'000'000'000LL;
+    size_t burst_pkts = 0u;
+    while (pacer.gate_wait_ns(1200u, now) == 0) { pacer.gate_consume(1200u); ++burst_pkts; }
+    ULLC_CHECK(burst_pkts >= 2u && burst_pkts <= 4u);
+    const int64_t w = pacer.gate_wait_ns(1200u, now);
+    ULLC_CHECK(w > 0 && w <= 48'001); // 1200 B at 200 Mbit/s = 48 us
+    now += 48'001;
+    ULLC_CHECK(pacer.gate_wait_ns(1200u, now) == 0);
+    pacer.gate_consume(1200u);
+    // 100 datagrams paced back to back take ~100 * 48 us, never a line-rate burst
+    int64_t t = now;
+    for (int i = 0; i < 100; ++i) {
+        int64_t ww = 0;
+        while ((ww = pacer.gate_wait_ns(1200u, t)) > 0) t += ww;
+        pacer.gate_consume(1200u);
+    }
+    const int64_t span = t - now;
+    ULLC_CHECK(span >= 4'500'000 && span <= 5'100'000);
+    std::printf("[PASS] T34: Preview L2 cut %zu -> %zu pkts (L2 %zu -> 0, ignored without ref_excludes_l2); "
+                "capacity gate burst %zu pkts, 100 x 1200 B in %.2f ms @200 Mbit/s\n",
+                t_full, t_cut, l2_full, burst_pkts, double(span) * 1e-6);
+}
+
 int main() {
     test_edct8x8_roundtrip_and_parseval();
     test_dequant_v122_mmse_and_chroma_scaling();
@@ -2717,6 +2777,7 @@ int main() {
     test_t29_multi_consumer_refcount_and_sub_ms_tally_promotion();
     test_t31_awdl_60frame_blackout_clean_slot_pinning_and_darwin_wmm();
     test_t33_multicam_sync_delay_ring();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5, GATE M5.2, GATE M6 & GATE M6.1 (T01..T33) TESTS PASSED\n");
+    test_t34_preview_l2_cut_and_capacity_gate();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5, GATE M5.2, GATE M6 & GATE M6.1 (T01..T34) TESTS PASSED\n");
     return 0;
 }
