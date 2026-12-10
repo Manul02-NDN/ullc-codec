@@ -33,9 +33,10 @@ struct AndroidLiveTxConfig {
     uint32_t    loss_start_sec       = 25u;
     uint32_t    loss_end_sec         = 30u;
     bool        audit_slot_hash      = false;  // Compute normative 64-bit FNV-1a Y-slot hash to compare vs RX570 C(t)
-    // Gate M7 Preview cadence saver: while PreviewOffAir, encode every 2nd camera frame (30 fps) with the 60 fps
-    // per-frame budget (half the radio airtime, GPU time and heat). The first frame after ProgramOnAir is encoded
-    // at once. Purely a TX scheduling choice: the v12.2 bitstream and decoder are unchanged.
+    // Gate M7 Preview cadence saver: while PreviewOffAir, encode 30 fps (every 2nd frame of a 60 fps sensor, every
+    // frame of a 30 fps one) with the 60 fps per-frame budget (half the radio airtime, GPU time and heat). The first
+    // frame after ProgramOnAir is encoded at once. Purely a TX scheduling choice: the v12.2 bitstream and decoder are
+    // unchanged.
     bool        preview_half_cadence = true;
 };
 
@@ -52,7 +53,7 @@ struct AndroidLiveTxStats {
     uint64_t hash_matches           = 0ull;
     uint64_t hash_mismatches        = 0ull;
     uint64_t idr_frames_sent        = 0ull; // Strictly 0 (rolling Intra wave + explicit epoch/tally anchors)
-    uint64_t frames_cadence_skipped = 0ull; // Preview half-cadence: camera frames intentionally not encoded
+    uint64_t frames_cadence_skipped = 0ull; // Preview / thermal cadence: camera frames intentionally not encoded
     uint64_t imu_samples_rx         = 0ull;
     uint64_t ois_samples_rx         = 0ull;
     uint32_t last_rx_fec_healed     = 0u;

@@ -2188,6 +2188,100 @@ int main(int argc, char** argv) {
     }
 
     // ==========================================================================
+    // 6b2) Gate M7 T39: L1/L2 reordered behind batch 7
+    //     L2 (and in Preview L1 too) travels in a lower Wi-Fi access category, so it can land after every batch's L0. When batch 7 carries
+    //     no L2 of its own, the receiver must still wait for the L2 of batches 0..6 (the active-layer mask in an ALF header
+    //     describes its own batch only). When L2 is really lost, the frame is still published as a partial one.
+    // ==========================================================================
+    {
+        constexpr uint16_t kSidT39 = 3901u;
+        UllcD3d11ReceiverEngine rx39{};
+        UllcD3d11ReceiverConfig c39{};
+        c39.listen_port    = 0u;
+        c39.stream_id      = kSidT39;
+        c39.width          = 1920u;
+        c39.visible_height = 1080u;
+        c39.shm_tag_suffix = "m7_t39";
+        if (!rx39.start(c39)) {
+            std::fprintf(stderr, "[FAIL] T39 receiver start() failed!\n");
+            return 1;
+        }
+        ::Sleep(15);
+        ConnectedDscpTransport tx39{};
+        (void)tx39.open_connected("127.0.0.1", rx39.bound_udp_port());
+
+        std::vector<QuantizedSuperblock> sbs39(4080u);
+        {
+            ReferenceSlotBank bank39(1920, 1088);
+            std::array<std::vector<uint8_t>, 5> cy, ccb, ccr;
+            for (size_t sl = 0; sl < 5u; ++sl) {
+                cy[sl].assign(size_t(1920 * 1088), 128u);
+                ccb[sl].assign(size_t(960 * 544), 128u);
+                ccr[sl].assign(size_t(960 * 544), 128u);
+            }
+            (void)prepare_and_reconstruct_t27_cpu_frame(1920, 1088, kDefaultBatchHeightPx, 7, 0, sbs39, bank39, cy, ccb, ccr);
+        }
+        for (size_t sb = 3780u; sb < 4080u; ++sb) std::fill(std::begin(sbs39[sb].q), std::end(sbs39[sb].q), int16_t(0));
+
+        // Sends L0 (+ L1) of all batches, then the held-back layers (from `first_late`) after delay_us; delay_us < 0 =
+        // never. Returns 1 = published complete, 0 = published partial, -1 = not published.
+        uint32_t fid39 = 3900u;
+        bool sane39 = true;
+        auto send_l2_last = [&](int delay_us, SubbandLayer first_late = SubbandLayer::L2_Detail) -> int {
+            ++fid39;
+            uint8_t hello[20]{0x55u, 0x4Cu, 0x48u, 0x49u};
+            hello[4] = uint8_t(kSidT39 & 0xFFu); hello[5] = uint8_t(kSidT39 >> 8u);
+            const uint16_t cp = tx39.canonical_ctrl_port();
+            hello[6] = uint8_t(cp); hello[7] = uint8_t(cp >> 8u);
+            hello[10] = 0x80u; hello[11] = uint8_t(fid39 & 0xFFu);
+            std::vector<AlfPacket> base39, l2_39;
+            for (uint8_t b = 0u; b < 8u; ++b) {
+                std::vector<AlfPacket> pk;
+                const uint16_t cnt = (b == 7u) ? 300u : 540u;
+                encode_batch_rans4_alf({&sbs39[b * 540u], cnt}, fid39, b, uint16_t(b * 540u), 112u, -1, kAlfInFlagAnchor, 8u, pk);
+                for (auto& pkt : pk) {
+                    stamp_alf_epoch_and_res(pkt, 1u, false);
+                    if (b == 7u && (unpack_alf_active_layers(pkt.bytes[19]) & 4u) != 0u) sane39 = false;
+                    (int(pkt.layer()) >= int(first_late) ? l2_39 : base39).push_back(pkt);
+                }
+            }
+            if (l2_39.empty()) sane39 = false;
+            const auto st0 = rx39.stats();
+            (void)tx39.send_one(hello, sizeof(hello), 48u);
+            for (const auto& pkt : base39) (void)tx39.send_one(pkt.bytes.data(), pkt.size, 32u);
+            if (delay_us > 0) { const uint64_t t = mono_ns() + uint64_t(delay_us) * 1000ull; while (mono_ns() < t) ::YieldProcessor(); }
+            if (delay_us >= 0) for (const auto& pkt : l2_39) (void)tx39.send_one(pkt.bytes.data(), pkt.size, 8u);
+            const uint64_t dl = mono_ns() + 3'000'000'000ULL;
+            while (mono_ns() < dl && rx39.stats().frames_reconstructed == st0.frames_reconstructed) ::Sleep(1);
+            ::Sleep(10);
+            const auto st1 = rx39.stats();
+            if (st1.frames_reconstructed == st0.frames_reconstructed) return -1;
+            return (st1.frames_partial == st0.frames_partial) ? 1 : 0;
+        };
+        int clean39 = 0, lag39 = 0, lagu39 = 0, lost39 = 0;
+        for (int f = 0; f < 8; ++f) clean39 += (send_l2_last(0) == 1) ? 1 : 0;
+        for (int f = 0; f < 8; ++f) lag39 += (send_l2_last(1500) == 1) ? 1 : 0;
+        for (int f = 0; f < 8; ++f) lagu39 += (send_l2_last(1500, SubbandLayer::L1_Mid) == 1) ? 1 : 0;
+        for (int f = 0; f < 4; ++f) lost39 += (send_l2_last(-1) == 0) ? 1 : 0;
+        const auto st39 = rx39.stats();
+        rx39.stop();
+        // A busy software rasterizer may stall the RX thread past the 4 ms gap, so the lagging phase only needs half there.
+        if (!sane39 || clean39 != 8 || lag39 < (warp_adapter ? 4 : 8) ||
+            lagu39 < (warp_adapter ? 4 : 8) || lost39 != 4) {
+            std::fprintf(stderr, "[FAIL] T39 (L2 behind batch 7): sane=%d clean=%d/8 L2 lag=%d/8 L1+L2 lag=%d/8 lost->partial=%d/4 "
+                                 "(fin cmpl=%llu next=%llu quiet=%llu dl=%llu late=%llu)\n",
+                         sane39 ? 1 : 0, clean39, lag39, lagu39, lost39,
+                         static_cast<unsigned long long>(st39.fin_complete), static_cast<unsigned long long>(st39.fin_next_frame),
+                         static_cast<unsigned long long>(st39.fin_quiet_gap), static_cast<unsigned long long>(st39.fin_deadline),
+                         static_cast<unsigned long long>(st39.alf_late_drops));
+            return 1;
+        }
+        std::printf("[PASS] T39 (L1/L2 behind batch 7): %d/8 reordered, %d/8 with L2 and %d/8 with L1+L2 lagging 1.5 ms published complete; "
+                    "%d/4 without L2 published partial\n",
+                    clean39, lag39, lagu39, lost39);
+    }
+
+    // ==========================================================================
     // 6c) Gate M5.2 T36: Multi-Consumer Refcount, Cross-Process Tally Promotion & Primary Handover
     //     Primary = this process (LanVid Monitor role), Secondary = child process (OBS role) that cuts the
     //     camera Preview -> Program: the Primary must send the urgent C(t) in < 1 ms. Closing the Primary is

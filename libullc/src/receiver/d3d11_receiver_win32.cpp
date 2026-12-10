@@ -109,6 +109,8 @@ struct SbMetaGpu {
 
 // Partial-frame deadline from a frame's first datagram (see the quiet-gap / next-frame finalize paths in the RX loop)
 constexpr uint64_t kPartialFrameDeadlineNs = 40'000'000ULL;
+// Minimum silence before the quiet-gap finalize gives up on a frame whose L0 is complete (see the RX loop).
+constexpr uint64_t kQuietGapUpperLayersNs = 4'000'000ULL;
 constexpr uint32_t kUllcHelloMagic = 0x49484C55u; // "ULHI" optional sender ctrl-port + applied_hold_us beacon
 // "ULWK": 8-byte loopback datagram a Secondary process (e.g. `obs64.exe` next to a `LanVidMonitor.exe` Primary) sends
 // to the Primary's bound UDP port after an OBS tally change. It only wakes the Primary's IOCP wait so the urgent
@@ -1131,6 +1133,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         uint32_t prev_clean_slot       = 0u;
         uint32_t rolling_inter_slot    = 1u;
         size_t   cur_l2_rx_cnt         = 0u;
+        uint64_t last_dgram_ns         = 0ull; // arrival of the latest datagram batch of any kind
         bool     have_peer             = false;
         sockaddr_in ctrl_peer{};
 
@@ -1326,12 +1329,17 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             }
         };
 
-        auto all_sbs_complete = [&]() noexcept -> bool {
-            const uint8_t req = (cur_active_layers != 0u) ? cur_active_layers : 7u;
+        auto all_sbs_have = [&](uint8_t layers) noexcept -> bool {
             for (uint32_t sb = 0u; sb < total_sb; ++sb) {
-                if ((rx_trk.sb_layer_rx_mask[sb] & req) != req) return false;
+                if ((rx_trk.sb_layer_rx_mask[sb] & layers) != layers) return false;
             }
             return true;
+        };
+        auto all_sbs_complete = [&]() noexcept -> bool {
+            // The active-layer mask in an ALF header describes its own batch only, and ingest_alf() already marks that
+            // batch's inactive layers as received. Testing every SB against the LAST packet's mask closed the frame
+            // without its L2 whenever batch 7 carried none and Wi-Fi (L2 = CS1 / AC_BK) delivered L2 behind it.
+            return all_sbs_have(7u);
         };
 
         // ---- Async GPU completion: publish + C(t) once the GPU finished a submitted frame ----
@@ -1476,9 +1484,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 const bool u0_ok  = rx_trk.has_layer(sb, SubbandLayer::L0_Base);
                 const bool u1_ok  = rx_trk.has_layer(sb, SubbandLayer::L1_Mid);
                 const bool has_l2 = rx_trk.has_layer(sb, SubbandLayer::L2_Detail);
-                if (!has_l2 && (cur_active_layers & 4u) != 0u) {
-                    ++missing_l2_cnt;
-                }
+                if (!has_l2) ++missing_l2_cnt; // batches without L2 are already marked by ingest_alf()
                 const bool u2_ok  = cur_ref_excl_l2 || has_l2;
                 if (!u0_ok) ++dirty_l0;
                 if (!u1_ok) ++dirty_l1;
@@ -1820,8 +1826,12 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 // now instead of waiting for the next frame's first packet / the 6.5 ms deadline. Complete frames
                 // never get here (they finalize on their last packet): this only cuts the latency of lossy or
                 // mid-frame-joined frames, e.g. the first frame after a WAIT_ABANDONED takeover (T28).
+                // L0 and FEC travel in AC_VI, but L2 (ON AIR: CS0) and L1 + L2 (Preview: CS1 / CS0) use lower Wi-Fi access
+                // categories and may still be queued in the radio after batch 7. So when L0 is complete, wait for
+                // kQuietGapUpperLayersNs of silence; a frame without its L0 (takeover mid-frame, real loss) goes at once.
                 if (has_cur_frame && cur_b7_expect_mask != 0u &&
-                    (cur_b7_done_mask & cur_b7_expect_mask) == cur_b7_expect_mask) {
+                    (cur_b7_done_mask & cur_b7_expect_mask) == cur_b7_expect_mask &&
+                    ((rx_ns - last_dgram_ns) >= kQuietGapUpperLayersNs || !all_sbs_have(1u))) {
                     finalize_current_frame(rx_ns, 2);
                 }
                 // Stalled-stream guard: a camera sends its batches in order, so while it keeps streaming the next frame's
@@ -1836,6 +1846,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 continue;
             }
 
+            last_dgram_ns = rx_ns;
             for (size_t i = 0u; i < got; ++i) {
                 const uint8_t* ptr = batch[i].data;
                 const size_t   len = batch[i].len;
@@ -1902,7 +1913,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                             impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
                         }
                         // Zero-wait immediate completion: reconstruct & publish the instant all 4080 SBs arrive!
-                        if (has_cur_frame && (ptr[16] & 0x0Fu) == 7u && all_sbs_complete()) {
+                        // Batch 7 is sent last, but L1/L2 may travel in a lower Wi-Fi access category and land behind it.
+                        if (has_cur_frame && cur_b7_expect_mask != 0u && all_sbs_complete()) {
                             finalize_current_frame(mono_qpc_ns(), 0);
                         }
                     } else if (magic == kEwRlcMagicVer && len <= kEwRlcMaxWireBytes) {

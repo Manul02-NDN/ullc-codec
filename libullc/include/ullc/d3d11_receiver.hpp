@@ -150,7 +150,7 @@ struct UllcD3d11ReceiverStats {
     uint64_t alf_decode_fail               = 0ull; // rANS decode rejected the datagram
     uint64_t fin_complete                  = 0ull; // finalized on the frame's last SB (zero-wait)
     uint64_t fin_next_frame                = 0ull; // finalized because the next frame's first packet arrived
-    uint64_t fin_quiet_gap                 = 0ull; // finalized after batch-7 tails + 1 ms of silence
+    uint64_t fin_quiet_gap                 = 0ull; // finalized after batch-7 tails + silence (4 ms when L0 is complete)
     uint64_t fin_deadline                  = 0ull; // finalized by the partial-frame deadline
     uint64_t dirty_sb_no_l0                = 0ull; // dirty SBs missing L0 / L1 / L2 (summed over frames)
     uint64_t dirty_sb_no_l1                = 0ull;

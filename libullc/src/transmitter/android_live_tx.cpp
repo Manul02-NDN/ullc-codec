@@ -500,10 +500,11 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<bool>     auto_tally_bitrate{true};
     std::atomic<uint32_t> desired_width{1920u};
     std::atomic<uint32_t> desired_height{1080u};
-    // Gate M7 thermal guard: the resolution OBS asked for, and whether THERMAL_STATUS_SEVERE forced 720p30.
+    // Gate M7 thermal guard: the resolution OBS asked for, and the guard level (0 = normal, 1 = SEVERE 720p30,
+    // 2 = CRITICAL 720p15 + forced DropL2).
     std::atomic<uint32_t> user_width{1920u};
     std::atomic<uint32_t> user_height{1080u};
-    std::atomic<bool>     thermal_720p30{false};
+    std::atomic<uint32_t> thermal_level{0u};
     std::atomic<uint64_t> thermal_switches{0ull};
     std::atomic<uint8_t>  active_epoch_id{1u};
     std::atomic<bool>     force_anchor_req{false};
@@ -614,6 +615,8 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<uint32_t> active_hold_us{0u};
     std::atomic<uint8_t>  active_tally_on_air{1u};
     std::atomic<uint32_t> cadence_phase{0u};
+    std::atomic<uint32_t> cadence_stride{1u};   // current camera-frame decimation (1 = every frame)
+    std::atomic<uint32_t> sensor_dt_us{16667u}; // EMA of the camera frame period
 
     mutable std::mutex stats_mu;
     AndroidLiveTxStats stats{};
@@ -667,7 +670,7 @@ uint8_t UllcAndroidLiveTransmitter::reconfigure(uint32_t on_air_kbps,
     impl_->user_width.store(user_w, std::memory_order_relaxed);
     impl_->user_height.store(user_h, std::memory_order_relaxed);
     // While the thermal guard holds 720p30, an OBS-side resolution request only updates what is restored later.
-    const bool hot = impl_->thermal_720p30.load(std::memory_order_acquire);
+    const bool hot = impl_->thermal_level.load(std::memory_order_acquire) >= 1u;
     const uint32_t norm_w = hot ? 1280u : user_w;
     const uint32_t norm_h = hot ? 720u : user_h;
     const uint32_t prev_w = impl_->desired_width.exchange(norm_w, std::memory_order_acq_rel);
@@ -705,14 +708,25 @@ uint8_t UllcAndroidLiveTransmitter::bump_epoch_for_lens_switch(float fx_px, floa
 void UllcAndroidLiveTransmitter::set_thermal_status(int android_thermal_status) noexcept {
     const int st = std::clamp(android_thermal_status, 0, 6);
     impl_->thermal_status.store(st, std::memory_order_release);
-    // Gate M7 thermal guard. THERMAL_STATUS_SEVERE (3) and above: 720p30 (zero-reopen 3:2 downscale, every 2nd camera
-    // frame, 1/8 probe). Back to the OBS-requested resolution and 60 fps at THERMAL_STATUS_LIGHT (1) or below; the OS
-    // status already has hysteresis, MODERATE (2) keeps the current mode. Each switch bumps the epoch and forces an
-    // anchor, exactly like an OBS resolution change, so receivers re-ring in one frame.
-    bool want_hot = impl_->thermal_720p30.load(std::memory_order_acquire);
-    if (st >= 3) want_hot = true;
-    else if (st <= 1) want_hot = false;
-    if (want_hot == impl_->thermal_720p30.exchange(want_hot, std::memory_order_acq_rel)) return;
+    // Gate M7 thermal guard, three levels:
+    //   0 normal   : OBS-requested resolution, full cadence;
+    //   1 SEVERE(3): 720p30 (zero-reopen 3:2 downscale), 1/8 probe;
+    //   2 CRITICAL(4+): 720p15, 1/8 probe, forced RefExcludesL2 + DropL2. No codec switch, so the Monitor KMT ring and
+    //     the LVSP session stay up.
+    // CRITICAL -> SEVERE returns to 720p30, LIGHT (1) or below returns to normal; MODERATE (2) never enters the guard and
+    // holds level 1 (the OS status already has hysteresis). A resolution change bumps the epoch and forces an anchor,
+    // exactly like an OBS resolution change, so receivers re-ring in one frame; 1 <-> 2 keeps the epoch and only forces
+    // an anchor.
+    uint32_t cur = impl_->thermal_level.load(std::memory_order_acquire);
+    uint32_t next = cur;
+    do {
+        if (st >= 4) next = 2u;
+        else if (st == 3) next = 1u;
+        else if (st == 2) next = std::min(cur, 1u);
+        else next = 0u;
+        if (next == cur) return;
+    } while (!impl_->thermal_level.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire));
+    const bool want_hot = (next >= 1u);
     impl_->thermal_switches.fetch_add(1u, std::memory_order_relaxed);
     const uint32_t w = want_hot ? 1280u : impl_->user_width.load(std::memory_order_relaxed);
     const uint32_t h = want_hot ? 720u : impl_->user_height.load(std::memory_order_relaxed);
@@ -754,7 +768,10 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->desired_height.store(init_h, std::memory_order_relaxed);
     impl_->user_width.store(init_w, std::memory_order_relaxed);
     impl_->user_height.store(init_h, std::memory_order_relaxed);
-    impl_->thermal_720p30.store(false, std::memory_order_relaxed);
+    impl_->thermal_level.store(0u, std::memory_order_relaxed);
+    impl_->cadence_phase.store(0u, std::memory_order_relaxed);
+    impl_->cadence_stride.store(1u, std::memory_order_relaxed);
+    impl_->sensor_dt_us.store(16667u, std::memory_order_relaxed);
     impl_->active_epoch_id.store(init_ep, std::memory_order_relaxed);
     impl_->force_anchor_req.store(true, std::memory_order_relaxed);
     impl_->epoch_reset_req.store(false, std::memory_order_relaxed);
@@ -1333,7 +1350,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         uint64_t pending_ack_sent_ns = 0ull;
         uint16_t cur_delta_q4 = 64u;
         double smooth_dt_s = 1.0 / 60.0;
-        bool   prev_half_cadence = false;
+        bool   prev_slow_cadence = false;
         double smooth_thermal_scale = 1.0;
         uint64_t prev_enc_start_ns = 0ull;
         uint64_t last_freq_poll_ns = 0ull;
@@ -1654,13 +1671,16 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const double desired_therm_scale = thermal_severe ? 0.70 : 1.00;
             smooth_thermal_scale = 0.90 * smooth_thermal_scale + 0.10 * desired_therm_scale;
             const uint32_t eff_kbps = static_cast<uint32_t>(std::max(3000.0, double(base_kbps) * smooth_thermal_scale));
-            // Preview half cadence: keep the 60 fps per-frame budget (smooth_dt_s doubles to ~33 ms), so the Preview
-            // wire rate halves too; on ProgramOnAir the dt estimate snaps back to one 60 fps period at once.
-            const bool half_cad = (impl_->cfg.preview_half_cadence && !tally_air) ||
-                                  impl_->thermal_720p30.load(std::memory_order_acquire);
-            if (!half_cad && prev_half_cadence) smooth_dt_s = std::min(smooth_dt_s, 1.0 / 60.0);
-            prev_half_cadence = half_cad;
-            const double budget_dt_s = half_cad ? std::max(0.010, 0.5 * smooth_dt_s) : smooth_dt_s;
+            // Reduced cadence (Preview 30 fps, thermal guard 30/15 fps): keep the 60 fps per-frame budget, so the wire
+            // rate falls with the frame rate; on leaving it the dt estimate snaps back to one sensor period at once.
+            const uint32_t therm_level = impl_->thermal_level.load(std::memory_order_acquire);
+            const bool slow_cadence = (impl_->cfg.preview_half_cadence && !tally_air) || therm_level >= 1u;
+            if (!slow_cadence && prev_slow_cadence) {
+                smooth_dt_s = std::clamp(double(impl_->sensor_dt_us.load(std::memory_order_relaxed)) * 1e-6,
+                                         1.0 / 60.0, 0.050);
+            }
+            prev_slow_cadence = slow_cadence;
+            const double budget_dt_s = slow_cadence ? std::min(smooth_dt_s, 1.0 / 60.0) : smooth_dt_s;
             const double target_frame_bytes = (double(eff_kbps) * 1000.0 / 8.0) * budget_dt_s;
 
 #if defined(__ANDROID__)
@@ -1727,7 +1747,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             // Gate M5.2 2.4: When ON AIR and recent CS0 L2 channel is clean (>= 8 frames with 0 lost L2 SBs),
             // disable `ref_excludes_l2` (`false`) so reference bank includes full L2 detail; under Preview or loss, `true`!
             const bool clean_l2_chan = (impl_->consecutive_clean_l2_frames.load(std::memory_order_relaxed) >= 8u);
-            const bool ref_excl_l2   = !(tally_air && clean_l2_chan);
+            // Thermal CRITICAL forces it even ON AIR: DropL2 is only drift-free when references never hold L2.
+            const bool ref_excl_l2   = !(tally_air && clean_l2_chan) || therm_level >= 2u;
 
 #if defined(__ANDROID__)
             int32_t* vk_res_packed = vk.ready ? static_cast<int32_t*>(vk.b_res_in.mapped) : nullptr;
@@ -2151,7 +2172,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
             // `encode_batch_rans4_alf` takes encoder-input flags (kAlfInFlag*), not the wire byte of `pack_alf_flags`:
             // there bit 7 means ProgramOnAir, here it means PreviewOffAir (the wire tally and the FEC tag were inverted).
-            const bool drop_l2 = !tally_air && ref_excl_l2 && impl_->preview_l2_cut.load(std::memory_order_relaxed);
+            const bool drop_l2 = ref_excl_l2 &&
+                                 (therm_level >= 2u ||
+                                  (!tally_air && impl_->preview_l2_cut.load(std::memory_order_relaxed)));
             const uint8_t pkt_flags = static_cast<uint8_t>((is_anchor ? kAlfInFlagAnchor : 0u)
                                                          | (ref_excl_l2 ? kAlfInFlagRefExcludesL2 : 0u)
                                                          | (tally_air ? 0u : kAlfInFlagPreviewOffAir)
@@ -2356,6 +2379,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #endif
     });
 
+    // A phone that is already hot when the session starts must not wait for the next PowerManager status change.
+    set_thermal_status(impl_->thermal_status.load(std::memory_order_acquire));
     return true;
 }
 
@@ -2396,6 +2421,10 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
             if (dt_ms >= 4.0 && dt_ms <= 100.0 && impl_->sensor_dt_ms.size() < 8192u) {
                 impl_->sensor_dt_ms.push_back(dt_ms);
             }
+            if (dt_ms >= 4.0 && dt_ms <= 100.0) {
+                const double ema_us = 0.9 * double(impl_->sensor_dt_us.load(std::memory_order_relaxed)) + 100.0 * dt_ms;
+                impl_->sensor_dt_us.store(static_cast<uint32_t>(ema_us + 0.5), std::memory_order_relaxed);
+            }
         }
         impl_->prev_sensor_sof_ns = frame_ts_ns;
     }
@@ -2405,12 +2434,21 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
         return true;
     }
 
-    // Gate M7 Preview half cadence: drop every 2nd camera frame before any copy while PreviewOffAir. The parity
-    // resets on ProgramOnAir so the first ON AIR frame is never the skipped one.
-    const bool thermal_30 = impl_->thermal_720p30.load(std::memory_order_acquire);
-    if (thermal_30 || (impl_->cfg.preview_half_cadence &&
-                       impl_->active_tally_on_air.load(std::memory_order_acquire) == 0u)) {
-        if ((impl_->cadence_phase.fetch_add(1u, std::memory_order_relaxed) & 1u) != 0u) {
+    // Gate M7 reduced cadence: skip camera frames before any copy. Target 30 fps in PreviewOffAir and at thermal SEVERE,
+    // 15 fps at thermal CRITICAL; the stride follows the real sensor rate, so a 30 fps sensor is never cut to 15 in
+    // Preview. The phase resets at full cadence, so the first ON AIR frame is never the skipped one.
+    const uint32_t therm_level = impl_->thermal_level.load(std::memory_order_acquire);
+    const bool preview_slow = impl_->cfg.preview_half_cadence &&
+                              impl_->active_tally_on_air.load(std::memory_order_acquire) == 0u;
+    uint32_t stride = 1u;
+    if (therm_level >= 1u || preview_slow) {
+        const double period_us = std::max(4000.0, double(impl_->sensor_dt_us.load(std::memory_order_relaxed)));
+        const double target_fps = (therm_level >= 2u) ? 15.0 : 30.0;
+        stride = static_cast<uint32_t>(std::clamp(std::lround(1e6 / (period_us * target_fps)), 1L, 8L));
+    }
+    impl_->cadence_stride.store(stride, std::memory_order_relaxed);
+    if (stride > 1u) {
+        if ((impl_->cadence_phase.fetch_add(1u, std::memory_order_relaxed) % stride) != 0u) {
             std::lock_guard<std::mutex> slk(impl_->stats_mu);
             ++impl_->stats.frames_cadence_skipped;
             return true;
@@ -2636,7 +2674,7 @@ std::string UllcAndroidLiveTransmitter::format_summary() const {
                   "pkts=%llu fec_tx=%llu rx_healed=%u slots=%u/5 exclL2=%u therm=%u stby=%u | "
                   "C(t)=%llu(CS6:%llu) rttP50=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu) | "
                   "rc=%.2f/%.2f l2cut=%u | U0/U1/U2/FEC=%.1f/%.1f/%.1f/%.1f Mbps intra=%.1f%% pvw=%.0f%% cad_skip=%llu | "
-                  "stage prep/flush/vk/quant/tot=%.1f/%.1f/%.1f/%.1f/%.1fms grid=%ux%u therm720p30=%u(sw=%llu)",
+                  "stage prep/flush/vk/quant/tot=%.1f/%.1f/%.1f/%.1f/%.1fms grid=%ux%u cad=1/%u thermal=L%u(sw=%llu)",
                   s.gpu_name.c_str(), s.vulkan_active ? "VK" : "CPU", s.gpu_freq_mhz,
                   unsigned(s.active_width), unsigned(s.active_height), unsigned(s.active_epoch_id),
                   s.sensor_fps, s.last_exposure_ms,
@@ -2666,7 +2704,8 @@ std::string UllcAndroidLiveTransmitter::format_summary() const {
                   static_cast<unsigned long long>(s.frames_cadence_skipped),
                   s.ema_prep_ms, s.ema_flush_ms, s.ema_vk_run_ms, s.ema_quant_ms, s.ema_total_ms,
                   unsigned(s.active_width / 32u), unsigned((s.active_height + 15u) / 16u),
-                  unsigned(impl_->thermal_720p30.load(std::memory_order_relaxed) ? 1u : 0u),
+                  unsigned(impl_->cadence_stride.load(std::memory_order_relaxed)),
+                  unsigned(impl_->thermal_level.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(impl_->thermal_switches.load(std::memory_order_relaxed)));
     return buf;
 }
