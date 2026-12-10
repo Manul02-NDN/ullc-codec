@@ -143,6 +143,23 @@ struct UllcD3d11ReceiverStats {
     uint8_t  effective_tally               = 0u; // 0=PreviewOffAir, 1=ProgramOnAir
     uint64_t last_slot_fnv1a64             = 0ull;
     uint64_t frame_event_signals           = 0ull;
+    // Diagnostics: where a frame's SBs go missing inside the receiver (all cumulative)
+    uint64_t alf_rx_pkts                   = 0ull; // ALF source datagrams reaped from the socket
+    uint64_t alf_late_drops                = 0ull; // ALF of an already-finalized frame (arrived after its finalize)
+    uint64_t alf_epoch_drops               = 0ull; // ALF of an older epoch
+    uint64_t alf_decode_fail               = 0ull; // rANS decode rejected the datagram
+    uint64_t fin_complete                  = 0ull; // finalized on the frame's last SB (zero-wait)
+    uint64_t fin_next_frame                = 0ull; // finalized because the next frame's first packet arrived
+    uint64_t fin_quiet_gap                 = 0ull; // finalized after batch-7 tails + 1 ms of silence
+    uint64_t fin_deadline                  = 0ull; // finalized by the partial-frame deadline
+    uint64_t dirty_sb_no_l0                = 0ull; // dirty SBs missing L0 / L1 / L2 (summed over frames)
+    uint64_t dirty_sb_no_l1                = 0ull;
+    uint64_t dirty_sb_no_l2                = 0ull;
+    double   max_recon_wall_us             = 0.0;  // max RX-thread time spent submitting one frame to the GPU
+    uint64_t gpu_overload_drops            = 0ull; // frames not reconstructed: kMaxGpuInFlight already on the GPU
+    uint32_t gpu_inflight_max              = 0u;   // deepest GPU queue seen
+    double   shader_init_ms                = 0.0;  // wall time to get the 3 compute shaders (cache read or D3DCompile)
+    uint32_t shader_cache_hits             = 0u;   // of those 3, how many came from %LOCALAPPDATA%\LanVid\hlsl_cache
 };
 
 class UllcD3d11ReceiverEngine {
@@ -235,6 +252,14 @@ public:
     static uint64_t query_device_luid(void* id3d11_device_ptr) noexcept;
 
 private:
+    // Async halves of `reconstruct_frame_gpu`: the live RX thread submits a frame, keeps receiving, and publishes the
+    // shared slot once `poll_frame_gpu` reports the GPU finished (the network thread never waits on D3D11).
+    bool submit_frame_gpu(std::span<const QuantizedSuperblock> frame_sbs, const ReferenceSlotBank* slot_bank,
+                          uint32_t cur_slot, uint32_t fallback_slot, uint16_t frame_delta_q4, int32_t batch_height_px,
+                          int32_t eff_y_clean, bool ref_excludes_l2, bool gmc_identity, bool use_single_step,
+                          uint32_t& out_ring);
+    bool poll_frame_gpu(uint32_t ring, bool block, double& out_gpu_us) noexcept;
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

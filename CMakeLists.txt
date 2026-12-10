@@ -280,6 +280,13 @@ if(WIN32 AND ULLC_BUILD_D3D11_RECEIVER)
     target_link_libraries(ullc_test_d3d11_m5 PRIVATE ullc_d3d11_receiver)
     add_test(NAME ullc_test_d3d11_m5 COMMAND ullc_test_d3d11_m5)
   endif()
+
+  # Live receiver probe (no OBS): per-second finalize/drop/dirty-layer diagnostics for LAN cameras
+  add_executable(ullc_rx_probe bench_gpu/host/rx_probe_win.cpp)
+  if(MSVC)
+    target_compile_options(ullc_rx_probe PRIVATE /W4 /WX /wd4324 /permissive-)
+  endif()
+  target_link_libraries(ullc_rx_probe PRIVATE ullc_d3d11_receiver)
 endif()
 
 # ==============================================================================
