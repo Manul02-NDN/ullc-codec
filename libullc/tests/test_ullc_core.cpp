@@ -2809,6 +2809,7 @@ void test_t35_ctrl_kernel_rx_timestamp() {
     ULLC_CHECK(age_ms >= 25.0 && age_ms < 1000.0);                 // the kernel stamp, not the poll time
 #else
     ULLC_CHECK(rx_ns == 0ull); // Winsock: no per-datagram stamp, the caller falls back to its poll time
+    ULLC_CHECK(t_read >= t_send);
 #endif
     close_native_socket(peer);
     std::printf("[PASS] T35: C(t) kernel RX stamp age at read %.2f ms (slept 30 ms), sndbuf=%d B\n", age_ms,
