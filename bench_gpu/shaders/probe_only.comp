@@ -76,7 +76,16 @@ void main() {
     uint frame_phase = (u_dims.w >> 16u) & 7u;
 
     uint sb_idx = wg;
-    if (sub_shift == 2u) {
+    if (u_dims.x == 40u && sub_shift != 0u) {
+        // 720p (40x45 SBs) Row-Stratified grids: 1/4 = 10 of 40 per row (450 WGs), 1/8 = 5 of 40 per row
+        // (225 WGs, Thermal Severe). Every row is sampled, the column phase rotates with (frame_id & 7).
+        uint per_row  = 40u >> sub_shift;
+        uint sby      = wg / per_row;
+        uint col_cell = wg % per_row;
+        uint row_perm = ((sby & 1u) << 1u) ^ ((sby >> 1u) & 1u);
+        uint col_off  = (sub_shift == 2u) ? ((row_perm + frame_phase) & 3u) : (((sby * 3u) + frame_phase) & 7u);
+        sb_idx        = sby * u_dims.x + col_cell * (1u << sub_shift) + col_off;
+    } else if (sub_shift == 2u) {
         // Row-Stratified 15x68 Latin Grid (1020 WGs):
         // Samples EXACTLY 15 of 60 superblocks (25.000%) in EVERY SINGLE ROW sby in [0..67]!
         // Eliminates 30 Hz QP pumping on 1-row/2-row forced-Intra waves and 100 Hz PWM bands.

@@ -69,6 +69,11 @@ struct AndroidLiveTxStats {
     bool     warm_standby           = false;
     bool     ref_excludes_l2_active = true;
     double   avg_gpu_ms             = 0.0;
+    double   ema_prep_ms            = 0.0; // EMA: CPU residual prep into the mapped Vulkan input buffer
+    double   ema_flush_ms           = 0.0; // EMA: vkFlushMappedMemoryRanges of that buffer
+    double   ema_vk_run_ms          = 0.0; // EMA: E-DCT + probe command buffer submit + wait
+    double   ema_quant_ms           = 0.0; // EMA: CPU quantization
+    double   ema_total_ms           = 0.0; // EMA: whole encoder frame
     double   avg_rans_ms            = 0.0;
     double   avg_total_enc_ms       = 0.0;
     double   avg_bitrate_mbps       = 0.0;

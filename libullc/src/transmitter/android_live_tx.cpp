@@ -158,7 +158,8 @@ struct VulkanTxPipe {
     VkCommandPool         cpool          = VK_NULL_HANDLE;
     VkCommandBuffer       cmd_ep_1080_q4 = VK_NULL_HANDLE; // 1080p: 4080 E-DCT + 1/4 Probe (1020 WG, sub_shift=2)
     VkCommandBuffer       cmd_ep_1080_q8 = VK_NULL_HANDLE; // 1080p Thermal Severe: 4080 E-DCT + 1/8 Probe (510 WG, sub_shift=3)
-    VkCommandBuffer       cmd_ep_720     = VK_NULL_HANDLE; // 720p:  1800 E-DCT + Full Probe (1800 WG, sub_shift=0)
+    VkCommandBuffer       cmd_ep_720     = VK_NULL_HANDLE; // 720p:  1800 E-DCT + 1/4 Probe (450 WG, sub_shift=2)
+    VkCommandBuffer       cmd_ep_720_q8  = VK_NULL_HANDLE; // 720p Thermal Severe: 1800 E-DCT + 1/8 Probe (225 WG)
     VkCommandBuffer       cmd_tick       = VK_NULL_HANDLE;
     VkFence               fence          = VK_NULL_HANDLE;
     VkFence               fence_ign      = VK_NULL_HANDLE;
@@ -393,14 +394,15 @@ struct VulkanTxPipe {
                                      VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qfam};
         if (vkCreateCommandPool(dev, &cpci, nullptr, &cpool) != VK_SUCCESS) { shutdown(); return false; }
 
-        VkCommandBuffer cmds[4]{};
+        VkCommandBuffer cmds[5]{};
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool,
-                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 4};
+                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 5};
         if (vkAllocateCommandBuffers(dev, &cbai, cmds) != VK_SUCCESS) { shutdown(); return false; }
         cmd_ep_1080_q4 = cmds[0];
         cmd_ep_1080_q8 = cmds[1];
         cmd_ep_720     = cmds[2];
         cmd_tick       = cmds[3];
+        cmd_ep_720_q8  = cmds[4];
 
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
         if (vkCreateFence(dev, &fci, nullptr, &fence) != VK_SUCCESS) { shutdown(); return false; }
@@ -408,7 +410,9 @@ struct VulkanTxPipe {
 
         record_ep_cmd(cmd_ep_1080_q4, bench::kTotalSb, bench::kTotalSb >> 2u, probe_bytes); // 4080 E-DCT + 1020 Probe (1/4)
         record_ep_cmd(cmd_ep_1080_q8, bench::kTotalSb, bench::kTotalSb >> 3u, probe_bytes); // 4080 E-DCT + 510 Probe  (1/8 Severe)
-        record_ep_cmd(cmd_ep_720,     40u * 45u,       40u * 45u,             probe_bytes); // 1800 E-DCT + 1800 Probe (720p)
+        // Gate M7: 720p uses the row-stratified 40x45 probe grids (was a full 1800-WG probe: 3600 WG per frame).
+        record_ep_cmd(cmd_ep_720,     40u * 45u,       (40u * 45u) >> 2u,     probe_bytes); // 1800 E-DCT + 450 Probe (1/4)
+        record_ep_cmd(cmd_ep_720_q8,  40u * 45u,       (40u * 45u) >> 3u,     probe_bytes); // 1800 E-DCT + 225 Probe (1/8)
 
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
         vkBeginCommandBuffer(cmd_tick, &bi);
@@ -496,6 +500,11 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<bool>     auto_tally_bitrate{true};
     std::atomic<uint32_t> desired_width{1920u};
     std::atomic<uint32_t> desired_height{1080u};
+    // Gate M7 thermal guard: the resolution OBS asked for, and whether THERMAL_STATUS_SEVERE forced 720p30.
+    std::atomic<uint32_t> user_width{1920u};
+    std::atomic<uint32_t> user_height{1080u};
+    std::atomic<bool>     thermal_720p30{false};
+    std::atomic<uint64_t> thermal_switches{0ull};
     std::atomic<uint8_t>  active_epoch_id{1u};
     std::atomic<bool>     force_anchor_req{false};
     std::atomic<bool>     epoch_reset_req{false};
@@ -653,8 +662,14 @@ uint8_t UllcAndroidLiveTransmitter::reconfigure(uint32_t on_air_kbps,
     impl_->last_peer_alive_ns.store(mono_ns(), std::memory_order_release);
     impl_->in_warm_standby.store(false, std::memory_order_release);
 
-    const uint32_t norm_w = (width > 0u && width <= 1280u) ? 1280u : 1920u;
-    const uint32_t norm_h = (norm_w == 1280u || (height > 0u && height <= 720u)) ? 720u : 1080u;
+    const uint32_t user_w = (width > 0u && width <= 1280u) ? 1280u : 1920u;
+    const uint32_t user_h = (user_w == 1280u || (height > 0u && height <= 720u)) ? 720u : 1080u;
+    impl_->user_width.store(user_w, std::memory_order_relaxed);
+    impl_->user_height.store(user_h, std::memory_order_relaxed);
+    // While the thermal guard holds 720p30, an OBS-side resolution request only updates what is restored later.
+    const bool hot = impl_->thermal_720p30.load(std::memory_order_acquire);
+    const uint32_t norm_w = hot ? 1280u : user_w;
+    const uint32_t norm_h = hot ? 720u : user_h;
     const uint32_t prev_w = impl_->desired_width.exchange(norm_w, std::memory_order_acq_rel);
     const uint32_t prev_h = impl_->desired_height.exchange(norm_h, std::memory_order_acq_rel);
 
@@ -688,7 +703,28 @@ uint8_t UllcAndroidLiveTransmitter::bump_epoch_for_lens_switch(float fx_px, floa
 }
 
 void UllcAndroidLiveTransmitter::set_thermal_status(int android_thermal_status) noexcept {
-    impl_->thermal_status.store(std::clamp(android_thermal_status, 0, 6), std::memory_order_release);
+    const int st = std::clamp(android_thermal_status, 0, 6);
+    impl_->thermal_status.store(st, std::memory_order_release);
+    // Gate M7 thermal guard. THERMAL_STATUS_SEVERE (3) and above: 720p30 (zero-reopen 3:2 downscale, every 2nd camera
+    // frame, 1/8 probe). Back to the OBS-requested resolution and 60 fps at THERMAL_STATUS_LIGHT (1) or below; the OS
+    // status already has hysteresis, MODERATE (2) keeps the current mode. Each switch bumps the epoch and forces an
+    // anchor, exactly like an OBS resolution change, so receivers re-ring in one frame.
+    bool want_hot = impl_->thermal_720p30.load(std::memory_order_acquire);
+    if (st >= 3) want_hot = true;
+    else if (st <= 1) want_hot = false;
+    if (want_hot == impl_->thermal_720p30.exchange(want_hot, std::memory_order_acq_rel)) return;
+    impl_->thermal_switches.fetch_add(1u, std::memory_order_relaxed);
+    const uint32_t w = want_hot ? 1280u : impl_->user_width.load(std::memory_order_relaxed);
+    const uint32_t h = want_hot ? 720u : impl_->user_height.load(std::memory_order_relaxed);
+    const uint32_t prev_w = impl_->desired_width.exchange(w, std::memory_order_acq_rel);
+    const uint32_t prev_h = impl_->desired_height.exchange(h, std::memory_order_acq_rel);
+    if (w != prev_w || h != prev_h) {
+        impl_->active_epoch_id.store(next_nonzero_epoch(impl_->active_epoch_id.load(std::memory_order_acquire)),
+                                     std::memory_order_release);
+        impl_->epoch_reset_req.store(true, std::memory_order_release);
+    }
+    impl_->force_anchor_req.store(true, std::memory_order_release);
+    impl_->in_cv.notify_all();
 }
 
 void UllcAndroidLiveTransmitter::notify_lvsp_keepalive() noexcept {
@@ -716,6 +752,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->auto_tally_bitrate.store(cfg.auto_tally_bitrate, std::memory_order_relaxed);
     impl_->desired_width.store(init_w, std::memory_order_relaxed);
     impl_->desired_height.store(init_h, std::memory_order_relaxed);
+    impl_->user_width.store(init_w, std::memory_order_relaxed);
+    impl_->user_height.store(init_h, std::memory_order_relaxed);
+    impl_->thermal_720p30.store(false, std::memory_order_relaxed);
     impl_->active_epoch_id.store(init_ep, std::memory_order_relaxed);
     impl_->force_anchor_req.store(true, std::memory_order_relaxed);
     impl_->epoch_reset_req.store(false, std::memory_order_relaxed);
@@ -1617,7 +1656,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const uint32_t eff_kbps = static_cast<uint32_t>(std::max(3000.0, double(base_kbps) * smooth_thermal_scale));
             // Preview half cadence: keep the 60 fps per-frame budget (smooth_dt_s doubles to ~33 ms), so the Preview
             // wire rate halves too; on ProgramOnAir the dt estimate snaps back to one 60 fps period at once.
-            const bool half_cad = impl_->cfg.preview_half_cadence && !tally_air;
+            const bool half_cad = (impl_->cfg.preview_half_cadence && !tally_air) ||
+                                  impl_->thermal_720p30.load(std::memory_order_acquire);
             if (!half_cad && prev_half_cadence) smooth_dt_s = std::min(smooth_dt_s, 1.0 / 60.0);
             prev_half_cadence = half_cad;
             const double budget_dt_s = half_cad ? std::max(0.010, 0.5 * smooth_dt_s) : smooth_dt_s;
@@ -1852,11 +1892,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             };
 
+            const uint64_t t_prep0 = mono_ns();
             pool.run_3way([&](int wid) {
                 const int y0 = (wid == 0) ? 0 : (wid == 1 ? slice_r1 : slice_r2);
                 const int y1 = (wid == 0) ? slice_r1 : (wid == 1 ? slice_r2 : SB_ROWS);
                 prep_slice(y0, y1);
             });
+            const double prep_ms = double(mono_ns() - t_prep0) * 1e-6;
+            double flush_ms = 0.0, vk_run_ms = 0.0;
             if (use_direct_cam) {
                 {
                     std::lock_guard<std::mutex> lk(impl_->in_mu);
@@ -1870,15 +1913,18 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #if defined(__ANDROID__)
             if (vk.ready) {
                 vk.flush_buf(vk.b_res_in);
+                flush_ms = double(mono_ns() - t_gpu0) * 1e-6;
                 if (is_anchor) cur_delta_q4 = std::max<uint16_t>(cur_delta_q4, 160u);
                 auto grid = build_delta_probe_grid_q4(cur_delta_q4);
                 auto* params = static_cast<bench::ProbeParamsHost*>(vk.b_params.mapped);
-                const uint32_t sub_shift = is_720p ? 0u : (thermal_severe ? 3u : 2u);
+                const uint32_t sub_shift = thermal_severe ? 3u : 2u;
                 const uint32_t probe_w   = 31u | (sub_shift << 8u) | ((fid & 7u) << 16u);
                 bench::fill_probe_params(*params, grid, probe_w, uint32_t(SB_COLS), uint32_t(SB_ROWS));
-                VkCommandBuffer ep_cb = is_720p ? vk.cmd_ep_720
+                VkCommandBuffer ep_cb = is_720p ? (thermal_severe ? vk.cmd_ep_720_q8 : vk.cmd_ep_720)
                                                 : (thermal_severe ? vk.cmd_ep_1080_q8 : vk.cmd_ep_1080_q4);
+                const uint64_t t_vk0 = mono_ns();
                 vk.run_cmd(ep_cb);
+                vk_run_ms = double(mono_ns() - t_vk0) * 1e-6;
                 vk.invalidate_buf(vk.b_stg_probe);
                 vk.invalidate_buf(vk.b_coeff);
 
@@ -2095,11 +2141,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             };
 
+            const uint64_t t_q0 = mono_ns();
             pool.run_3way([&](int wid) {
                 const int y0 = (wid == 0) ? 0 : (wid == 1 ? slice_r1 : slice_r2);
                 const int y1 = (wid == 0) ? slice_r1 : (wid == 1 ? slice_r2 : SB_ROWS);
                 quantize_slice(y0, y1);
             });
+            const double quant_ms = double(mono_ns() - t_q0) * 1e-6;
 
             // `encode_batch_rans4_alf` takes encoder-input flags (kAlfInFlag*), not the wire byte of `pack_alf_flags`:
             // there bit 7 means ProgramOnAir, here it means PreviewOffAir (the wire tally and the FEC tag were inverted).
@@ -2273,6 +2321,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 impl_->stats.last_delta_q4          = cur_delta_q4;
                 impl_->stats.avg_gpu_ms             = sum_gpu_ms / n;
                 impl_->stats.avg_total_enc_ms       = sum_tot_ms / n;
+                // Windowed (EMA, ~20 frames) encoder stage breakdown: CPU prep (residual/E-DCT input copy into the
+                // mapped Vulkan buffer), cache flush of that buffer, Vulkan submit+wait, CPU quantization.
+                auto ema = [](double& a, double v) { a = (a <= 0.0) ? v : (0.95 * a + 0.05 * v); };
+                ema(impl_->stats.ema_prep_ms, prep_ms);
+                ema(impl_->stats.ema_flush_ms, flush_ms);
+                ema(impl_->stats.ema_vk_run_ms, vk_run_ms);
+                ema(impl_->stats.ema_quant_ms, quant_ms);
+                ema(impl_->stats.ema_total_ms, tot_ms);
                 impl_->stats.active_width           = uint32_t(W);
                 impl_->stats.active_height          = uint32_t(VIS_H);
                 impl_->stats.active_epoch_id        = cur_ep;
@@ -2351,8 +2407,9 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
 
     // Gate M7 Preview half cadence: drop every 2nd camera frame before any copy while PreviewOffAir. The parity
     // resets on ProgramOnAir so the first ON AIR frame is never the skipped one.
-    if (impl_->cfg.preview_half_cadence &&
-        impl_->active_tally_on_air.load(std::memory_order_acquire) == 0u) {
+    const bool thermal_30 = impl_->thermal_720p30.load(std::memory_order_acquire);
+    if (thermal_30 || (impl_->cfg.preview_half_cadence &&
+                       impl_->active_tally_on_air.load(std::memory_order_acquire) == 0u)) {
         if ((impl_->cadence_phase.fetch_add(1u, std::memory_order_relaxed) & 1u) != 0u) {
             std::lock_guard<std::mutex> slk(impl_->stats_mu);
             ++impl_->stats.frames_cadence_skipped;
@@ -2578,7 +2635,8 @@ std::string UllcAndroidLiveTransmitter::format_summary() const {
                   "%.1f/%.1f Mbps(tgt=%uk) delta=%u gpu=%.2fms rans=%.2fms tot=%.2fms | "
                   "pkts=%llu fec_tx=%llu rx_healed=%u slots=%u/5 exclL2=%u therm=%u stby=%u | "
                   "C(t)=%llu(CS6:%llu) rttP50=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu) | "
-                  "rc=%.2f/%.2f l2cut=%u | U0/U1/U2/FEC=%.1f/%.1f/%.1f/%.1f Mbps intra=%.1f%% pvw=%.0f%% cad_skip=%llu",
+                  "rc=%.2f/%.2f l2cut=%u | U0/U1/U2/FEC=%.1f/%.1f/%.1f/%.1f Mbps intra=%.1f%% pvw=%.0f%% cad_skip=%llu | "
+                  "stage prep/flush/vk/quant/tot=%.1f/%.1f/%.1f/%.1f/%.1fms grid=%ux%u therm720p30=%u(sw=%llu)",
                   s.gpu_name.c_str(), s.vulkan_active ? "VK" : "CPU", s.gpu_freq_mhz,
                   unsigned(s.active_width), unsigned(s.active_height), unsigned(s.active_epoch_id),
                   s.sensor_fps, s.last_exposure_ms,
@@ -2605,7 +2663,11 @@ std::string UllcAndroidLiveTransmitter::format_summary() const {
                   double(impl_->rc_corr_milli[1].load(std::memory_order_relaxed)) * 1e-3,
                   unsigned(impl_->preview_l2_cut.load(std::memory_order_relaxed) ? 1u : 0u),
                   bd_mbps[0], bd_mbps[1], bd_mbps[2], bd_mbps[3], bd_intra_pct, bd_pvw_pct,
-                  static_cast<unsigned long long>(s.frames_cadence_skipped));
+                  static_cast<unsigned long long>(s.frames_cadence_skipped),
+                  s.ema_prep_ms, s.ema_flush_ms, s.ema_vk_run_ms, s.ema_quant_ms, s.ema_total_ms,
+                  unsigned(s.active_width / 32u), unsigned((s.active_height + 15u) / 16u),
+                  unsigned(impl_->thermal_720p30.load(std::memory_order_relaxed) ? 1u : 0u),
+                  static_cast<unsigned long long>(impl_->thermal_switches.load(std::memory_order_relaxed)));
     return buf;
 }
 
