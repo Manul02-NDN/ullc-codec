@@ -1520,20 +1520,27 @@ int main(int argc, char** argv) {
         }
     });
 
-    // Wait until Secondary sees >= 5 frames published into SHM by the child Primary process
+    // Wait until Secondary sees >= 5 frames published into SHM by the child Primary process. WARP reconstructs one
+    // 1080p frame per 80..150 ms on a 4-vCPU runner while the child, this process and the sender share those cores.
     UllcSharedGpuSlot slot_before{};
-    const uint64_t wait_deadline = mono_ns() + 3'000'000'000ULL;
+    const uint64_t wait_t0 = mono_ns();
+    const uint64_t wait_deadline = wait_t0 + (warp_adapter ? 15'000'000'000ULL : 3'000'000'000ULL);
     while (mono_ns() < wait_deadline) {
         if (secondary_rx.acquire_latest_shared_frame(0ull, slot_before) && slot_before.protocol_frame_id >= 4u) {
             break;
         }
         ::Sleep(2);
     }
-    if (slot_before.frame_seq == 0ull || secondary_rx.stats().is_primary) {
+    const bool sec_claimed = secondary_rx.stats().is_primary;
+    if (slot_before.frame_seq == 0ull || sec_claimed) {
         stop_tx.store(true);
         live_tx.join();
+        DWORD ec = 0; ::GetExitCodeProcess(pi.hProcess, &ec);
         ::TerminateProcess(pi.hProcess, 9);
-        std::fprintf(stderr, "[FAIL] Child Primary did not publish frames or Secondary wrongly claimed Primary!\n");
+        std::fprintf(stderr, "[FAIL] %s after %.0f ms (last frame_seq=%llu fid=%u, child exit code %lu, 259 = running)!\n",
+                     sec_claimed ? "Secondary wrongly claimed Primary" : "Child Primary did not publish frames",
+                     double(mono_ns() - wait_t0) * 1e-6, static_cast<unsigned long long>(slot_before.frame_seq),
+                     unsigned(slot_before.protocol_frame_id), static_cast<unsigned long>(ec));
         return 1;
     }
 
