@@ -2745,6 +2745,76 @@ void test_t34_preview_l2_cut_and_capacity_gate() {
                 t_full, t_cut, l2_full, burst_pkts, double(span) * 1e-6);
 }
 
+// =============================================================================
+// T35: Gate M5.2 — C(t) arrival time comes from the kernel, not from when the TX loop polled
+// =============================================================================
+// The camera's RTT is `C(t) arrival - echoed send time`. Darwin stamps with SO_TIMESTAMP_MONOTONIC (mach time),
+// Linux/Android with SO_TIMESTAMPNS mapped to CLOCK_MONOTONIC; each must match its TX loop's clock. A datagram read
+// 30 ms after it arrived must report an age of ~30 ms; with the poll time instead it would report ~0.
+void test_t35_ctrl_kernel_rx_timestamp() {
+    ensure_winsock_initialized();
+    const NativeSocket peer = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    ULLC_CHECK(peer != kInvalidNativeSocket);
+    sockaddr_in pa{};
+    pa.sin_family      = AF_INET;
+    pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    pa.sin_port        = 0;
+    ULLC_CHECK(::bind(peer, reinterpret_cast<const sockaddr*>(&pa), sizeof(pa)) == 0);
+#if defined(_WIN32)
+    int alen = sizeof(pa);
+#else
+    socklen_t alen = sizeof(pa);
+#endif
+    ULLC_CHECK(::getsockname(peer, reinterpret_cast<sockaddr*>(&pa), &alen) == 0);
+
+    ConnectedDscpTransport tx{};
+    ULLC_CHECK(tx.open_connected("127.0.0.1", ntohs(pa.sin_port), 2 * 1024 * 1024));
+    sockaddr_in ctrl{};
+    ctrl.sin_family      = AF_INET;
+    ctrl.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ctrl.sin_port        = htons(tx.canonical_ctrl_port());
+
+    // The TX loops' own clocks: Darwin `ios_host_time_ns` = mach_absolute_time (CLOCK_UPTIME_RAW; libc++
+    // steady_clock is mach_continuous_time there), Linux/Android `mono_ns` = steady_clock = CLOCK_MONOTONIC.
+    auto steady_now_ns = [] {
+#if defined(__APPLE__)
+        return static_cast<uint64_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+#else
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+    };
+    uint8_t msg[48]{};
+    msg[0] = 0x5Au;
+    const uint64_t t_send = steady_now_ns();
+    ULLC_CHECK(::sendto(peer, reinterpret_cast<const char*>(msg), static_cast<int>(sizeof(msg)), 0,
+                        reinterpret_cast<const sockaddr*>(&ctrl), sizeof(ctrl)) == static_cast<int>(sizeof(msg)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    uint8_t rbuf[128]{};
+    uint8_t dscp = 0u;
+    uint64_t rx_ns = 0ull;
+    size_t n = 0u;
+    for (int i = 0; i < 200 && n == 0u; ++i) {
+        n = tx.try_recv_ctrl(rbuf, sizeof(rbuf), dscp, &rx_ns);
+        if (n == 0u) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const uint64_t t_read = steady_now_ns();
+    ULLC_CHECK(n == sizeof(msg) && rbuf[0] == 0x5Au);
+    double age_ms = -1.0;
+#if defined(__linux__) || defined(__APPLE__)
+    ULLC_CHECK(rx_ns != 0ull);
+    ULLC_CHECK(rx_ns + 1'000'000ULL >= t_send && rx_ns <= t_read); // same clock domain as steady_clock
+    age_ms = double(t_read - rx_ns) * 1e-6;
+    ULLC_CHECK(age_ms >= 25.0 && age_ms < 1000.0);                 // the kernel stamp, not the poll time
+#else
+    ULLC_CHECK(rx_ns == 0ull); // Winsock: no per-datagram stamp, the caller falls back to its poll time
+#endif
+    close_native_socket(peer);
+    std::printf("[PASS] T35: C(t) kernel RX stamp age at read %.2f ms (slept 30 ms), sndbuf=%d B\n", age_ms,
+                tx.actual_sndbuf_bytes());
+}
+
 int main() {
     test_edct8x8_roundtrip_and_parseval();
     test_dequant_v122_mmse_and_chroma_scaling();
@@ -2778,6 +2848,7 @@ int main() {
     test_t31_awdl_60frame_blackout_clean_slot_pinning_and_darwin_wmm();
     test_t33_multicam_sync_delay_ring();
     test_t34_preview_l2_cut_and_capacity_gate();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5, GATE M5.2, GATE M6 & GATE M6.1 (T01..T34) TESTS PASSED\n");
+    test_t35_ctrl_kernel_rx_timestamp();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5, GATE M5.2, GATE M6 & GATE M6.1 (T01..T35) TESTS PASSED\n");
     return 0;
 }

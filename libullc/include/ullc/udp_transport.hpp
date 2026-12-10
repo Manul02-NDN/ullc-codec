@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <span>
 #include <thread>
 #include <vector>
@@ -726,8 +727,10 @@ public:
     //   - Polls `fds_[3]` (`canonical_ctrl_fd()`, `CS6 / VO`) first.
     //   - On 4-socket Darwin (`__APPLE__`), also non-blockingly polls `fds_[2]` (`fd_cs4`, `CS4 / VI`) so
     //     signalless receivers locking onto `U0_Base` source port deliver `C(t)` with 100% reliability!
-    //   - `out_rx_host_ns` (Darwin): kernel arrival time from `SO_TIMESTAMP_MONOTONIC`, i.e. `mach_absolute_time` in ns —
-    //     the same clock domain as `CMClockGetHostTimeClock`, so RTT does not include how late the TX loop polled.
+    //   - `out_rx_host_ns`: kernel arrival time, so RTT does not include how late the TX loop polled. Darwin:
+    //     `SO_TIMESTAMP_MONOTONIC`, i.e. `mach_absolute_time` in ns (the clock domain of `CMClockGetHostTimeClock`).
+    //     Linux/Android: `SO_TIMESTAMPNS` (CLOCK_REALTIME) mapped to CLOCK_MONOTONIC (`std::chrono::steady_clock`)
+    //     by the age of the stamp. 0 if the kernel gave no stamp.
     size_t try_recv_ctrl(uint8_t* out_buf, size_t cap, uint8_t& out_rx_dscp, uint64_t* out_rx_host_ns = nullptr) noexcept {
         out_rx_dscp = 0u;
         if (out_rx_host_ns) *out_rx_host_ns = 0ull;
@@ -770,6 +773,14 @@ public:
                     uint64_t ticks = 0ull;
                     std::memcpy(&ticks, CMSG_DATA(cm), sizeof(ticks));
                     *out_rx_host_ns = mach_ticks_to_ns(ticks);
+                }
+#endif
+#if defined(__linux__) && defined(SCM_TIMESTAMPNS)
+                if (out_rx_host_ns && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_TIMESTAMPNS &&
+                    cm->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
+                    timespec ts{};
+                    std::memcpy(&ts, CMSG_DATA(cm), sizeof(ts));
+                    *out_rx_host_ns = linux_realtime_stamp_to_mono_ns(ts);
                 }
 #endif
             }
@@ -885,6 +896,9 @@ private:
 #if defined(__APPLE__) && defined(SO_TIMESTAMP_MONOTONIC)
         (void)::setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP_MONOTONIC, &one, sizeof(one));
 #endif
+#if defined(__linux__) && defined(SO_TIMESTAMPNS)
+        (void)::setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof(one));
+#endif
 #else
         (void)fd;
 #endif
@@ -899,6 +913,23 @@ private:
         }();
         if (tb.denom == 0u) return ticks;
         return static_cast<uint64_t>((static_cast<unsigned __int128>(ticks) * tb.numer) / tb.denom);
+    }
+#endif
+
+#if defined(__linux__)
+    // CLOCK_REALTIME kernel stamp -> CLOCK_MONOTONIC: subtract the stamp's age (now_real - stamp) from now_mono.
+    // An NTP step between the stamp and now shows up as an implausible age and yields 0 (caller uses its poll time).
+    static uint64_t linux_realtime_stamp_to_mono_ns(const timespec& ts) noexcept {
+        timespec now_real{}, now_mono{};
+        if (::clock_gettime(CLOCK_REALTIME, &now_real) != 0 || ::clock_gettime(CLOCK_MONOTONIC, &now_mono) != 0) {
+            return 0ull;
+        }
+        const int64_t stamp_ns = int64_t(ts.tv_sec) * 1'000'000'000LL + int64_t(ts.tv_nsec);
+        const int64_t real_ns  = int64_t(now_real.tv_sec) * 1'000'000'000LL + int64_t(now_real.tv_nsec);
+        const int64_t mono_ns  = int64_t(now_mono.tv_sec) * 1'000'000'000LL + int64_t(now_mono.tv_nsec);
+        const int64_t age_ns   = real_ns - stamp_ns;
+        if (stamp_ns <= 0 || age_ns < 0 || age_ns >= 1'000'000'000LL || age_ns > mono_ns) return 0ull;
+        return static_cast<uint64_t>(mono_ns - age_ns);
     }
 #endif
 

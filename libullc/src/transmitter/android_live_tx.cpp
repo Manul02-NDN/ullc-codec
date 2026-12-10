@@ -575,6 +575,8 @@ struct UllcAndroidLiveTransmitter::Impl {
         uint16_t                                          delta_q4      = 160u;
         int16_t                                           eff_y_clean   = -1;
         uint8_t                                           pkt_flags     = 0u;
+        uint8_t                                           tally_air     = 0u;
+        uint32_t                                          target_frame_bytes = 0u; // tally/thermal target before rc_corr
         uint64_t                                          capture_ts_ns = 0ull;
         uint64_t                                          tx_slot_hash  = 0ull;
         std::shared_ptr<std::vector<QuantizedSuperblock>> sbs_ptr;
@@ -584,6 +586,12 @@ struct UllcAndroidLiveTransmitter::Impl {
     bool                                              tx_has_job = false;
     EncodedFrameJob                                   tx_job{};
     std::shared_ptr<std::vector<QuantizedSuperblock>> recycle_sbs_ptr;
+
+    // Wire-rate control (Gate M5.2 #3, same loop as the Darwin TX): the TX thread measures what really leaves the socket
+    // per frame (source + EW-RLC repairs + headers) per tally state and publishes a solver-budget correction (x1000);
+    // the encoder thread scales its rANS target by it and drops L2 in Preview while the solver sits at LUT[Delta=768].
+    std::atomic<uint32_t> rc_corr_milli[2]{1000u, 1000u}; // [0] Preview, [1] Program
+    std::atomic<bool>     preview_l2_cut{false};
 
     std::mutex                hash_mu;
     std::array<uint32_t, 128> hash_fid{};
@@ -707,6 +715,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->consecutive_clean_l2_frames.store(16u, std::memory_order_relaxed);
     impl_->active_tally_on_air.store(cfg.initial_tally_on_air ? 1u : 0u, std::memory_order_relaxed);
     impl_->active_hold_us.store(0u, std::memory_order_relaxed);
+    impl_->rc_corr_milli[0].store(1000u, std::memory_order_relaxed);
+    impl_->rc_corr_milli[1].store(1000u, std::memory_order_relaxed);
+    impl_->preview_l2_cut.store(false, std::memory_order_relaxed);
 
     {
         std::lock_guard<std::mutex> lk(impl_->stats_mu);
@@ -801,7 +812,10 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->tx_thread = std::thread([this]() {
         pin_to_perf_cluster(true);
         ConnectedDscpTransport tx{};
-        const bool opened = tx.open_connected(impl_->cfg.dst_ipv4.c_str(), impl_->cfg.dst_port);
+        // 2 MB SO_SNDBUF: a full 35 Mbit/s anchor frame + repairs never hits EAGAIN mid-batch (Linux caps it at
+        // net.core.wmem_max; the capacity gate below keeps the real queue short either way).
+        static constexpr int kTxSndBufBytes = 2 * 1024 * 1024;
+        const bool opened = tx.open_connected(impl_->cfg.dst_ipv4.c_str(), impl_->cfg.dst_port, kTxSndBufBytes);
         if (!opened) {
             impl_->tx_socket_init_done.store(true, std::memory_order_release);
 #if defined(__ANDROID__)
@@ -819,6 +833,19 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         impl_->tx_socket_init_done.store(true, std::memory_order_release);
 
         EwRlcEncoder fec_enc{};
+        // Preview parity profile (Darwin TX parity): EW-RLC emits ~15 repairs per frame regardless of rate, ~25% of
+        // 35 Mbit/s but ~70% of 12 Mbit/s. U0 stays covered by W_01 + the tail flush (Invariant 2 kept).
+        EwRlcConfig preview_fec_cfg{};
+        preview_fec_cfg.u0_parities_per_batch   = 0u;
+        preview_fec_cfg.u01_period_batches      = 4u;
+        preview_fec_cfg.tail_flush_u0_parities  = 1u;
+        preview_fec_cfg.tail_flush_u01_parities = 1u;
+        uint8_t  fec_profile_air = 0xFFu;
+        double   rc_corr[2]      = {1.0, 1.0};
+        double   rc_wire_ema[2]  = {0.0, 0.0};
+        uint32_t dq4_sat_frames  = 0u;
+        bool     l2_cut          = false;
+        CapacityPacedTxQueue pacer(160'000'000ULL);
         std::vector<AlfPacket> batch_pkts[8];
         std::vector<EwRlcRepairPacket> reps;
         reps.reserve(16u);
@@ -904,8 +931,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
 
-        auto handle_rx_feedback = [&](const UllcCtrlFeedbackWire& fb, uint8_t rx_dscp) {
-            const uint64_t now_rx = mono_ns();
+        auto handle_rx_feedback = [&](const UllcCtrlFeedbackWire& fb, uint8_t rx_dscp, uint64_t rx_kernel_ns) {
+            // Kernel arrival stamp (CLOCK_MONOTONIC, same clock as the echoed `t_send_ns`), else the poll time.
+            const uint64_t now_poll = mono_ns();
+            const uint64_t now_rx   = (rx_kernel_ns != 0ull && rx_kernel_ns <= now_poll &&
+                                       (now_poll - rx_kernel_ns) < 1'000'000'000ULL)
+                                          ? rx_kernel_ns
+                                          : now_poll;
             impl_->last_peer_alive_ns.store(now_rx, std::memory_order_release);
             if (impl_->in_warm_standby.exchange(false, std::memory_order_acq_rel)) {
                 impl_->force_anchor_req.store(true, std::memory_order_release);
@@ -983,6 +1015,37 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
         };
 
+        // Drain to EAGAIN: a backlog of C(t) (several cameras, urgent tally bursts) must never age in the socket.
+        auto poll_feedback_ct = [&]() {
+            for (int poll = 0; poll < 1024; ++poll) {
+                uint8_t  rx_dscp      = 0u;
+                uint64_t rx_kernel_ns = 0ull;
+                const size_t n = tx.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp, &rx_kernel_ns);
+                if (n == 0u) break;
+                UllcCtrlFeedbackWire fb{};
+                if (parse_ctrl_feedback(cbuf, n, fb)) {
+                    handle_rx_feedback(fb, rx_dscp, rx_kernel_ns);
+                }
+            }
+        };
+
+        // Mandatory capacity pacing: every ALF datagram and repair passes the token-bucket gate (~8x the target rate,
+        // bursts of a quarter quantum), so a frame leaves as an even ~2 ms stream instead of a line-rate burst.
+        auto paced_send = [&](const uint8_t* d, size_t n, uint8_t dscp) {
+            for (;;) {
+                const int64_t w = pacer.gate_wait_ns(n, static_cast<int64_t>(mono_ns()));
+                if (w <= 0) break;
+                if (w > 200'000) std::this_thread::sleep_for(std::chrono::nanoseconds(w - 100'000));
+                else std::this_thread::yield();
+            }
+            const auto sr = tx.send_one(d, n, dscp);
+            pacer.gate_consume(n);
+            if (sr == CapacityPacedTxQueue::SendResult::WouldBlock) {
+                std::this_thread::sleep_for(std::chrono::microseconds(150));
+                (void)tx.send_one(d, n, dscp);
+            }
+        };
+
         while (impl_->running.load(std::memory_order_acquire)) {
             Impl::EncodedFrameJob job{};
             {
@@ -991,15 +1054,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     return impl_->tx_has_job || !impl_->running.load(std::memory_order_acquire);
                 });
                 if (!impl_->tx_has_job) {
-                    for (int poll = 0; poll < 8; ++poll) {
-                        uint8_t rx_dscp = 0u;
-                        const size_t n = tx.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp);
-                        if (n == 0u) break;
-                        UllcCtrlFeedbackWire fb{};
-                        if (parse_ctrl_feedback(cbuf, n, fb)) {
-                            handle_rx_feedback(fb, rx_dscp);
-                        }
-                    }
+                    poll_feedback_ct();
                     // Warm Standby lightweight 80 ms beacon so PC responds with C(t) within < 20 ms upon reconnection!
                     const uint64_t now_idle = mono_ns();
                     if (impl_->in_warm_standby.load(std::memory_order_acquire) &&
@@ -1066,6 +1121,17 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 (elapsed_s <= double(impl_->cfg.loss_end_sec));
 
             uint64_t frame_pkts = 0ull, frame_reps = 0ull, frame_inj_drop = 0ull, frame_bytes = 0ull;
+            if (fec_profile_air != job.tally_air) {
+                fec_enc.set_config((job.tally_air != 0u) ? EwRlcConfig{} : preview_fec_cfg);
+                fec_profile_air = job.tally_air;
+                dq4_sat_frames  = 0u;
+                l2_cut          = false;
+                impl_->preview_l2_cut.store(false, std::memory_order_relaxed);
+            }
+            if (job.target_frame_bytes != 0u) {
+                const uint64_t tgt_bps = uint64_t(job.target_frame_bytes) * 8ull * 60ull;
+                pacer.set_estimated_capacity_bps(std::clamp<uint64_t>(tgt_bps * 8ull, 160'000'000ULL, 400'000'000ULL));
+            }
             fec_enc.reset_frame(job.frame_id);
             for (uint8_t b = 0u; b < 8u; ++b) {
                 if (b == 4u) {
@@ -1088,24 +1154,38 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             continue;
                         }
                     }
-                    (void)tx.send_one(p.bytes.data(), p.size, dscp);
+                    paced_send(p.bytes.data(), p.size, dscp);
                     ++frame_pkts;
                     frame_bytes += p.size + 42u;
                 }
                 for (const auto& r : reps) {
-                    (void)tx.send_one(r.bytes.data(), r.size, 32u);
+                    paced_send(r.bytes.data(), r.size, 32u); // Proactive FEC -> CS4
                     ++frame_reps;
                     frame_bytes += r.size + 42u;
                 }
             }
 
-            for (int poll = 0; poll < 16; ++poll) {
-                uint8_t rx_dscp = 0u;
-                const size_t n = tx.try_recv_ctrl(cbuf, sizeof(cbuf), rx_dscp);
-                if (n == 0u) break;
-                UllcCtrlFeedbackWire fb{};
-                if (parse_ctrl_feedback(cbuf, n, fb)) {
-                    handle_rx_feedback(fb, rx_dscp);
+            poll_feedback_ct();
+
+            // Closed wire-rate loop (Darwin TX parity): EMA of the real wire bytes per frame vs this tally state's
+            // target. Integral step ~0.03/frame (~0.5 s), frozen while the solver is pinned at a LUT end.
+            if (job.target_frame_bytes != 0u && frame_bytes > 0ull) {
+                const int rc_idx = (job.tally_air != 0u) ? 1 : 0;
+                double& ema = rc_wire_ema[rc_idx];
+                ema = (ema <= 0.0) ? double(frame_bytes) : (0.9 * ema + 0.1 * double(frame_bytes));
+                const double ratio = double(job.target_frame_bytes) / std::max(1.0, ema);
+                const bool pinned_hi = (job.delta_q4 >= 760u) && (ratio < 1.0);
+                const bool pinned_lo = (job.delta_q4 <= 16u) && (ratio > 1.0);
+                if (!pinned_hi && !pinned_lo) {
+                    rc_corr[rc_idx] = std::clamp(rc_corr[rc_idx] * std::pow(ratio, 0.03), 0.3, 2.0);
+                    impl_->rc_corr_milli[rc_idx].store(static_cast<uint32_t>(rc_corr[rc_idx] * 1000.0 + 0.5),
+                                                       std::memory_order_relaxed);
+                }
+                if (job.tally_air == 0u) {
+                    dq4_sat_frames = (job.delta_q4 >= 760u) ? (dq4_sat_frames + 1u) : 0u;
+                    if (dq4_sat_frames >= 3u) l2_cut = true;
+                    else if (job.delta_q4 <= 384u) l2_cut = false;
+                    impl_->preview_l2_cut.store(l2_cut, std::memory_order_relaxed);
                 }
             }
 
@@ -1782,7 +1862,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     probe_all_bits[p]  = static_cast<uint32_t>(std::clamp<uint64_t>(all_b, 1ull, 0xFFFFFFFFull));
                     probe_u0u1_bits[p] = static_cast<uint32_t>(std::clamp<uint64_t>(u01_b, 1ull, 0xFFFFFFFFull));
                 }
-                const uint32_t target_total_bits    = static_cast<uint32_t>(std::max(10000.0, target_frame_bytes * 8.0 * 0.82));
+                const double rc_corr_enc = double(impl_->rc_corr_milli[tally_air ? 1 : 0].load(std::memory_order_relaxed)) * 1e-3;
+                const uint32_t target_total_bits    = static_cast<uint32_t>(
+                    std::max(10000.0, target_frame_bytes * rc_corr_enc * 8.0 * 0.82));
                 const uint32_t target_reliable_bits = static_cast<uint32_t>(double(target_total_bits) * 0.72);
                 const auto dual = solve_frame_delta_nonref_aware_q4(
                     grid, probe_all_bits, probe_u0u1_bits, target_reliable_bits, target_total_bits, ref_excl_l2);
@@ -1987,7 +2069,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 quantize_slice(y0, y1);
             });
 
-            const uint8_t pkt_flags = pack_alf_flags(is_anchor, SubbandLayer::L0_Base, 7u, ref_excl_l2, tally_air);
+            // `encode_batch_rans4_alf` takes encoder-input flags (kAlfInFlag*), not the wire byte of `pack_alf_flags`:
+            // there bit 7 means ProgramOnAir, here it means PreviewOffAir (the wire tally and the FEC tag were inverted).
+            const bool drop_l2 = !tally_air && ref_excl_l2 && impl_->preview_l2_cut.load(std::memory_order_relaxed);
+            const uint8_t pkt_flags = static_cast<uint8_t>((is_anchor ? kAlfInFlagAnchor : 0u)
+                                                         | (ref_excl_l2 ? kAlfInFlagRefExcludesL2 : 0u)
+                                                         | (tally_air ? 0u : kAlfInFlagPreviewOffAir)
+                                                         | (drop_l2 ? kAlfInFlagDropL2 : 0u));
             {
                 Impl::EncodedFrameJob out_job{};
                 out_job.frame_id      = fid;
@@ -1997,6 +2085,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 out_job.delta_q4      = cur_delta_q4;
                 out_job.eff_y_clean   = static_cast<int16_t>(eff_y_clean);
                 out_job.pkt_flags     = pkt_flags;
+                out_job.tally_air     = tally_air ? 1u : 0u;
+                out_job.target_frame_bytes = static_cast<uint32_t>(std::clamp(target_frame_bytes, 0.0, 4.0e6));
                 out_job.capture_ts_ns = static_cast<uint64_t>(cap_ts);
                 out_job.sbs_ptr       = sbs_ptr;
 
