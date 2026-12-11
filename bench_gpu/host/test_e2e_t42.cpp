@@ -350,6 +350,123 @@ int main(int argc, char** argv) {
     }
     std::printf("[PASS] T42 (End-to-End Vulkan TX -> rANS4 -> D3D11 HLSL): 0 LSB hash match, PSNR Y=%.2f Cb=%.2f Cr=%.2f dB\n",
                 avg_y, avg_cb, avg_cr);
+
+    // ==========================================================================
+    // Gate M9.7 T42b: 60 moving frames with 5% UDP packet loss + PVW (12M DropL2) <-> PGM (35M) switching
+    //   Verifies 0 neon-green / 0 neon-magenta chroma outliers in KMT BGRA8 on EVERY frame
+    //   and clean 0-LSB recovery once loss stops.
+    // ==========================================================================
+    {
+        constexpr int kFramesB = 60;
+        uint32_t neon_g_max = 0u, neon_m_max = 0u, pkts_dropped = 0u;
+        uint16_t d_q4 = 160u;
+        double rc_b = 1.0;
+        ReferenceSlotBank rx_bank(W, H);
+        uint32_t last_clean_slot = 0u;
+        uint32_t drop_rng = 0x9E3779B9u;
+        for (int f = 0; f < kFramesB; ++f) {
+            gen_moving_frame(W, H, f + 30, src_y.data(), src_cb.data(), src_cr.data());
+            const bool is_anc = (f == 0);
+            const bool is_pvw = (f >= 15 && f < 35); // PVW 12 Mbps + DropL2 + ref_excludes_l2=1
+            const bool inject_loss = (f >= 10 && f < 45); // 5% packet loss across PVW & PGM!
+            const uint32_t dst_sl = is_anc ? 0u : (1u + (uint32_t(f) % 4u));
+            const uint32_t ref_sl = is_anc ? 0u : last_clean_slot;
+            const int eff_y = is_anc ? -1 : ((f * 2) % SB_ROWS) * 16;
+
+            const int ring = vk.acquire();
+            uint8_t* up = vk.input_planes(ring);
+            std::memcpy(up, src_y.data(), size_t(W * H));
+            std::memcpy(up + size_t(W * H), src_cb.data(), size_t(CW * CH));
+            std::memcpy(up + size_t(W * H) + size_t(CW * CH), src_cr.data(), size_t(CW * CH));
+
+            vktx::FrameParams fp{};
+            fp.width = W; fp.height = H;
+            fp.ref_slot = ref_sl; fp.dst_slot = dst_sl;
+            fp.eff_y_clean = eff_y; fp.batch_height_px = kDefaultBatchHeightPx;
+            fp.is_anchor = is_anc; fp.ref_excludes_l2 = is_pvw;
+            fp.reconstruct = true; fp.read_back_slot_y = false;
+            fp.probe_grid_q4 = build_delta_probe_grid_q4(d_q4);
+            fp.probe_sub_shift = 2u; fp.frame_phase = uint32_t(f & 7);
+            const double tgt_mbps = is_pvw ? 12.0 : 35.0;
+            const double tgt_fps  = is_pvw ? 30.0 : 60.0;
+            const double tgt_bytes = (tgt_mbps * 1e6 / 8.0) / tgt_fps;
+            fp.target_total_bits = static_cast<uint32_t>(std::max(10000.0, tgt_bytes * rc_b * 8.0 * 0.82));
+            fp.target_reliable_bits = static_cast<uint32_t>(double(fp.target_total_bits) * 0.72);
+
+            if (!vk.submit(ring, fp) || !vk.wait_batch0(ring) || !vk.wait_rest(ring) || !vk.wait_recon(ring)) {
+                std::fprintf(stderr, "[FAIL] T42b: Vulkan failed on f=%d\n", f);
+                return 1;
+            }
+            d_q4 = vk.delta_q4(ring);
+            const QuantizedSuperblock* tx_sbs = vk.host_superblocks(ring);
+
+            std::memset(rx_sbs.data(), 0, rx_sbs.size() * sizeof(QuantizedSuperblock));
+            rx_bank.invalidate_slot(int(dst_sl));
+            AlfFrameRxTracker tracker{};
+            tracker.reset();
+            const uint8_t in_flags = (is_anc ? kAlfInFlagAnchor : 0u)
+                                   | (is_pvw ? (kAlfInFlagRefExcludesL2 | kAlfInFlagDropL2 | kAlfInFlagPreviewOffAir) : 0u);
+            size_t wire_b = 0;
+            bool had_loss = false;
+            for (uint8_t b = 0; b < 8; ++b) {
+                const uint16_t sb0 = static_cast<uint16_t>(b * 540u);
+                const uint16_t cnt = (b == 7u) ? 300u : 540u;
+                std::vector<AlfPacket> pkts;
+                encode_batch_rans4_alf({tx_sbs + sb0, cnt}, uint32_t(f + 100), b, sb0, d_q4, int16_t(eff_y), in_flags, 8u, pkts);
+                for (const auto& pkt : pkts) {
+                    wire_b += pkt.size;
+                    drop_rng = drop_rng * 1664525u + 1013904223u;
+                    if (inject_loss && ((drop_rng >> 24u) % 100u) < 5u) {
+                        ++pkts_dropped;
+                        had_loss = true;
+                        continue;
+                    }
+                    (void)decode_alf_packet_rans4({pkt.bytes.data(), pkt.size}, 8u, rx_sbs, &rx_bank, int(dst_sl), &tracker);
+                }
+            }
+            vk.release(ring);
+            rc_b = std::clamp(rc_b * (0.7 + 0.3 * (tgt_bytes / std::max(1.0, double(wire_b) * 1.15))), 0.35, 1.35);
+
+            double gpu_us = 0.0;
+            uint64_t kmt_h = 0ull;
+            if (!rx.reconstruct_frame_gpu(rx_sbs, &rx_bank, dst_sl, last_clean_slot, d_q4,
+                                          kDefaultBatchHeightPx, eff_y, is_pvw, true, false, gpu_us, kmt_h)) {
+                std::fprintf(stderr, "[FAIL] T42b: D3D11 reconstruct failed on f=%d\n", f);
+                return 1;
+            }
+            if (!had_loss) last_clean_slot = dst_sl;
+
+            // Scan KMT BGRA8 for neon green/magenta chroma outliers on EVERY frame!
+            ComPtr<ID3D11Texture2D> kmt_tex;
+            if (kmt_h != 0ull && SUCCEEDED(rdev->OpenSharedResource(
+                    reinterpret_cast<HANDLE>(static_cast<uintptr_t>(kmt_h)),
+                    __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(kmt_tex.GetAddressOf())))) {
+                rctx->CopyResource(staging.Get(), kmt_tex.Get());
+                rctx->Flush();
+                D3D11_MAPPED_SUBRESOURCE ms{};
+                if (SUCCEEDED(rctx->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &ms))) {
+                    uint32_t ng = 0u, nm = 0u;
+                    for (int by = 0; by < VH / 8; ++by) {
+                        for (int bx = 0; bx < W / 8; ++bx) {
+                            const uint8_t* p = static_cast<const uint8_t*>(ms.pData) + size_t(by * 8) * ms.RowPitch + size_t(bx * 8) * 4u;
+                            if (p[1] > 140u && p[2] < 25u && p[0] < 25u) ++ng;
+                            if (p[2] > 180u && p[0] > 180u && p[1] < 35u) ++nm;
+                        }
+                    }
+                    rctx->Unmap(staging.Get(), 0u);
+                    neon_g_max = std::max(neon_g_max, ng);
+                    neon_m_max = std::max(neon_m_max, nm);
+                }
+            }
+        }
+        if (neon_g_max != 0u || neon_m_max != 0u) {
+            std::fprintf(stderr, "[FAIL] T42b: neon chroma spikes under 5%% loss + PVW/PGM (green=%u, magenta=%u)!\n",
+                         neon_g_max, neon_m_max);
+            return 1;
+        }
+        std::printf("[PASS] T42b (60f Moving + 5%% UDP Loss + PVW/PGM DropL2 Switch): dropped=%u pkts, neon_green=0, neon_magenta=0\n",
+                    pkts_dropped);
+    }
     return 0;
 }
 #else

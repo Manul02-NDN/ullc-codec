@@ -1,19 +1,20 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "tx_common.glsl"
-// Gate M9.6 k1a: Anti-aliased 3-stage Motion Estimation (Coarse +-48x+-16 -> Fine +-3 -> QPel +-2)
-//   using coalesced shared-memory 16x16 luma cache (s_cur[64] = 256 px), 32-pt staggered coarse SAD,
-//   64-pt dense (2x2 grid) fine & qpel SAD, noise-aware Zero-MV gate, Chroma-aware Intra/Inter decision,
-//   and 2-row Rolling Refresh (<= 0.56 s full sweep @ 60 fps, low U0 overhead).
-// Writes finalized MVs into qsb[q+0..1] and Intra/ref_slot into qsb[q+2] BEFORE k1_residual runs,
-// guaranteeing 0 race and 0 LSB bit-exactness with k7a_recon, D3D11 HLSL, and rans4 Intra zero-MV decode!
+// Gate M9.7 k1a: Fast Parallel Anti-Aliased 3-stage Motion Estimation (Coarse +-42x+-12 -> Fine +-3 -> QPel +-2)
+//   - Coalesced shared-memory 16x16 luma cache (s_cur_u32[64] = 256 px, 1 load/thread)
+//   - Noise-aware Zero-MV early exit (64-pt parallel SAD <= 192 -> instant (0,0))
+//   - Stage 1: 64-pt gap-free coarse grid (step 6 px) on 16 staggered anti-aliased samples (16 loads/thread)
+//   - Stage 2 & 3: 4-way quadrant-parallel 64-pt dense SAD (36..40 threads active, ONLY 16 loads/thread -> 4x faster on Mali!)
+//   - Conservative occlusion-only Intra + 2-row Rolling Refresh (prevents 25% Intra explosion on neutral rooms!)
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 4, std430) readonly buffer Cur   { uint cur[]; };
 layout(set = 0, binding = 5, std430) readonly buffer Slots { uint slots[]; };
 layout(set = 0, binding = 6, std430) buffer Qsb            { uint qsb[]; };
 
 shared uint s_best[64];
-shared uint s_cur_u32[64]; // Full 16x16 current luma block (64 uint32 = 256 bytes, 1 coalesced load/thread!)
+shared uint s_cur_u32[64];
+shared uint s_cand_sad[16];
 shared uint s_zero_sad;
 shared uint s_cost_y;
 shared uint s_cost_ia_y;
@@ -49,7 +50,7 @@ int load_ref_uv(uint ref_base, int W, int H, int pl, int x, int y) {
     return int((slots[o >> 2u] >> ((o & 3u) * 8u)) & 0xFFu);
 }
 
-// Penalty scaled to 64-sample SAD (prevents noisy false MVs while allowing real motion)
+// Penalty scaled to 64-sample SAD
 uint mv_pen64(int vx_qpel, int vy_qpel) {
     if (vx_qpel == 0 && vy_qpel == 0) return 0u;
     uint sub = (((vx_qpel | vy_qpel) & 3) != 0) ? 24u : 0u;
@@ -78,9 +79,9 @@ void main() {
     int y0_sb = sby * 16;
     bool wave = (pc.flags & kFlagAnchor) != 0u;
     if (!wave && pc.eff_y_clean >= 0) {
-        // 2-row Rolling Refresh sweep: clears residual drift within <= 0.56 s @ 60 fps without starving U0 bitrate
+        // 2-row Rolling Refresh sweep (68 / 2 = 34 frames = 0.56 s @ 60 fps, 2.9% U0 overhead)
         int d = (y0_sb - pc.eff_y_clean + H) % H;
-        wave = (d < 32); // 2 SB rows * 16 px = 32 px
+        wave = (d < 32);
     }
     if (wave) {
         if (tid == 0u) {
@@ -97,32 +98,30 @@ void main() {
         int bx0 = sbx * 32 + sub * 16;
         int by0 = sby * 16;
 
-        // 1 coalesced uint32 load per thread -> full 16x16 current block in shared memory!
+        // 1 coalesced uint32 load/thread -> full 16x16 current luma block in shared memory
         int lr = int(tid >> 2u);
         int lc4 = int(tid & 3u) * 4;
-        uint cur_off = uint((by0 + lr) * W + (bx0 + lc4));
-        s_cur_u32[tid] = cur[cur_off >> 2u];
+        s_cur_u32[tid] = cur[uint((by0 + lr) * W + (bx0 + lc4)) >> 2u];
         if (tid == 0u) s_zero_sad = 0u;
         barrier();
 
-        // Compute dense 64-sample (2x2 grid) SAD at (0,0) in 1 parallel wave across all 64 threads!
+        // Dense 64-sample (2x2 grid) SAD at (0,0) in 1 parallel wave across all 64 threads
         {
             int r2 = int(tid >> 3u) * 2;
             int c2 = int(tid & 7u) * 2;
-            int cv = cur_s(c2, r2);
             int rv0 = load_ref_y(ref_base, W, H, bx0 + c2, by0 + r2);
-            atomicAdd(s_zero_sad, uint(abs(cv - rv0)));
+            atomicAdd(s_zero_sad, uint(abs(cur_s(c2, r2) - rv0)));
         }
         barrier();
 
-        // Static / sensor-noise fast path: avg diff <= 3.0 luma levels over 64 samples -> (0,0) MV immediately!
+        // Static / sensor-noise fast path: avg diff <= 3.0 luma levels -> instant (0,0) MV
         if (s_zero_sad <= 192u) {
             final_vx[sub] = 0;
             final_vy[sub] = 0;
             continue;
         }
 
-        // Stage 1: 64-point coarse search (+-48 x +-16 px) on 32 staggered anti-aliased samples (8 rows x 4 staggered cols)
+        // Stage 1: 64-point gap-free coarse search (step 6 px) on 16 staggered anti-aliased samples (only 16 loads/thread!)
         int cdx, cdy;
         if ((tid & 15u) < 15u) {
             cdx = kCoarseDx[tid & 15u];
@@ -133,14 +132,16 @@ void main() {
             cdy = 12;
         }
         uint csad = 0u;
-        for (int r = 0; r < 16; r += 2) {
-            int stag = (r & 2); // 0 on r=0,4,8,12; 2 on r=2,6,10,14 (breaks vertical & diagonal stripe aliasing!)
-            for (int c = stag; c < 16; c += 4) {
+        for (int i = 0; i < 4; ++i) {
+            int r = i * 4 + ((i & 1) * 2); // rows 0, 6, 8, 14 (non-uniform breaks vertical/diagonal aliasing!)
+            int stag = (i & 1) * 2;
+            for (int j = 0; j < 4; ++j) {
+                int c = j * 4 + stag;
                 int rv = load_ref_y(ref_base, W, H, bx0 + c + cdx, by0 + r + cdy);
                 csad += uint(abs(cur_s(c, r) - rv));
             }
         }
-        uint ccost = (csad << 1u) + mv_pen64(cdx * 4, cdy * 4);
+        uint ccost = (csad << 2u) + mv_pen64(cdx * 4, cdy * 4);
         uint cwin = reduce_min64(tid, (ccost << 6u) | tid);
         uint ctid = cwin & 63u;
         int best_cx, best_cy;
@@ -153,22 +154,33 @@ void main() {
             best_cy = 12;
         }
 
-        // Stage 2: 2-step fine full-pel search (9-pt stride-2 +-2, then 9-pt stride-1 +-1 -> covers +-3x+-3)
-        //          evaluated on 64 dense (2x2 grid) pixels!
+        // Stage 2: 2-step fine full-pel search (9 candidates x 4 parallel quadrants = 36 threads, ONLY 16 loads/thread!)
         int best_fx = best_cx, best_fy = best_cy;
         for (int step = 2; step >= 1; --step) {
+            if (tid < 9u) s_cand_sad[tid] = 0u;
+            barrier();
+            if (tid < 36u) {
+                uint cand = tid >> 2u;
+                uint quad = tid & 3u;
+                int fdx = best_fx + (int(cand % 3u) - 1) * step;
+                int fdy = best_fy + (int(cand / 3u) - 1) * step;
+                int r0 = int(quad >> 1u) * 8;
+                int c0 = int(quad & 1u) * 8;
+                uint qs = 0u;
+                for (int dr = 0; dr < 8; dr += 2) {
+                    for (int dc = 0; dc < 8; dc += 2) {
+                        int rv = load_ref_y(ref_base, W, H, bx0 + c0 + dc + fdx, by0 + r0 + dr + fdy);
+                        qs += uint(abs(cur_s(c0 + dc, r0 + dr) - rv));
+                    }
+                }
+                atomicAdd(s_cand_sad[cand], qs);
+            }
+            barrier();
             uint fpack = 0xFFFFFFFFu;
             if (tid < 9u) {
                 int fdx = best_fx + (int(tid % 3u) - 1) * step;
                 int fdy = best_fy + (int(tid / 3u) - 1) * step;
-                uint fsad = 0u;
-                for (int r = 0; r < 16; r += 2) {
-                    for (int c = 0; c < 16; c += 2) {
-                        int rv = load_ref_y(ref_base, W, H, bx0 + c + fdx, by0 + r + fdy);
-                        fsad += uint(abs(cur_s(c, r) - rv));
-                    }
-                }
-                uint fcost = fsad + mv_pen64(fdx * 4, fdy * 4);
+                uint fcost = s_cand_sad[tid] + mv_pen64(fdx * 4, fdy * 4);
                 fpack = (fcost << 6u) | tid;
             }
             uint fwin = reduce_min64(tid, fpack);
@@ -177,28 +189,32 @@ void main() {
             best_fy += (int(ftid / 3u) - 1) * step;
         }
 
-        // Stage 3: 2-step fractional refinement (9-pt half-pel +-2 qpel, then 9-pt qpel +-1) + (0,0) check
-        //          evaluated on 64 dense (2x2 grid) pixels!
+        // Stage 3: 2-step fractional refinement (9 candidates + (0,0) = 10 cands x 4 quadrants = 40 threads, 16 samples/thread!)
         int best_qx = clamp(best_fx * 4, -252, 252);
         int best_qy = clamp(best_fy * 4, -252, 252);
         for (int qstep = 2; qstep >= 1; --qstep) {
-            uint qpack = 0xFFFFFFFFu;
-            if (tid < 10u) {
+            if (tid < 10u) s_cand_sad[tid] = 0u;
+            barrier();
+            if (tid < 40u) {
+                uint cand = tid >> 2u;
+                uint quad = tid & 3u;
                 int vx_q, vy_q;
-                if (tid == 9u) {
+                if (cand == 9u) {
                     vx_q = 0; vy_q = 0;
                 } else {
-                    vx_q = clamp(best_qx + (int(tid % 3u) - 1) * qstep, -252, 252);
-                    vy_q = clamp(best_qy + (int(tid / 3u) - 1) * qstep, -252, 252);
+                    vx_q = clamp(best_qx + (int(cand % 3u) - 1) * qstep, -252, 252);
+                    vy_q = clamp(best_qy + (int(cand / 3u) - 1) * qstep, -252, 252);
                 }
                 int ix = vx_q >> 2, iy = vy_q >> 2;
                 int fx = vx_q & 3,  fy = vy_q & 3;
                 int w00 = (4 - fx) * (4 - fy), w10 = fx * (4 - fy);
                 int w01 = (4 - fx) * fy,       w11 = fx * fy;
-                uint qsad = 0u;
-                for (int r = 0; r < 16; r += 2) {
-                    for (int c = 0; c < 16; c += 2) {
-                        int rx = bx0 + c + ix, ry = by0 + r + iy;
+                int r0 = int(quad >> 1u) * 8;
+                int c0 = int(quad & 1u) * 8;
+                uint qs = 0u;
+                for (int dr = 0; dr < 8; dr += 2) {
+                    for (int dc = 0; dc < 8; dc += 2) {
+                        int rx = bx0 + c0 + dc + ix, ry = by0 + r0 + dr + iy;
                         int p;
                         if (fx == 0 && fy == 0) {
                             p = load_ref_y(ref_base, W, H, rx, ry);
@@ -208,10 +224,17 @@ void main() {
                                + w01 * load_ref_y(ref_base, W, H, rx,     ry + 1)
                                + w11 * load_ref_y(ref_base, W, H, rx + 1, ry + 1) + 8) >> 4;
                         }
-                        qsad += uint(abs(cur_s(c, r) - p));
+                        qs += uint(abs(cur_s(c0 + dc, r0 + dr) - p));
                     }
                 }
-                uint qcost = qsad + mv_pen64(vx_q, vy_q);
+                atomicAdd(s_cand_sad[cand], qs);
+            }
+            barrier();
+            uint qpack = 0xFFFFFFFFu;
+            if (tid < 10u) {
+                int vx_q = (tid == 9u) ? 0 : clamp(best_qx + (int(tid % 3u) - 1) * qstep, -252, 252);
+                int vy_q = (tid == 9u) ? 0 : clamp(best_qy + (int(tid / 3u) - 1) * qstep, -252, 252);
+                uint qcost = s_cand_sad[tid] + mv_pen64(vx_q, vy_q);
                 qpack = (qcost << 6u) | tid;
             }
             uint qwin = reduce_min64(tid, qpack);
@@ -227,7 +250,7 @@ void main() {
         final_vy[sub] = best_qy;
     }
 
-    // Chroma-aware Intra vs Inter decision using the found MVs!
+    // Conservative occlusion-only Intra decision (prevents 25% Intra explosion on neutral indoor scenes!)
     if (tid == 0u) {
         s_cost_y = 0u; s_cost_ia_y = 0u;
         s_cost_uv = 0u; s_cost_ia_uv = 0u;
@@ -245,7 +268,7 @@ void main() {
         atomicAdd(s_cost_y, uint(abs(cv - rv)));
         atomicAdd(s_cost_ia_y, uint(abs(cv - 128)));
     } else {
-        uint ut = tid - 32u; // 32 threads: 16 Cb + 16 Cr sample points
+        uint ut = tid - 32u;
         int pl = int(ut >> 4u);
         int ux = int(ut & 3u) * 4;
         int uy = int((ut >> 2u) & 3u) * 2;
@@ -260,7 +283,8 @@ void main() {
 
     uint inter_tot = s_cost_y + 2u * s_cost_uv;
     uint intra_tot = s_cost_ia_y + 2u * s_cost_ia_uv;
-    bool intra = (inter_tot > intra_tot + 64u) || (s_cost_uv > s_cost_ia_uv + 64u);
+    // Only force Intra on true scene-cut / heavy occlusion (>1.25x worse than Intra AND significant energy)
+    bool intra = (inter_tot > intra_tot + 384u) && (inter_tot * 4u > intra_tot * 5u);
 
     if (tid == 0u) {
         if (intra) {

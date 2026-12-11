@@ -1186,6 +1186,7 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
     VkCommandBuffer b = r.cb[1];
     m.begin(b);
     if (!p.recon_only && b0 < total) {
+        m.barrier_compute(b); // explicit compute barrier before kQuant(b1..b7) on ARM Mali
         pc.sb_offset = b0;
         pc.sb_count = total - b0;
         m.bind(b, r, pc);
@@ -1199,6 +1200,7 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
     VkCommandBuffer c = r.cb[2];
     if (recon) {
         m.begin(c);
+        m.barrier_compute(c); // explicit compute barrier before kRecon reads qsb/slots on ARM Mali
         m.bind(c, r, pc);
         m.dispatch(c, Impl::kRecon, total, 1u);
         m.barrier_compute(c);
