@@ -1597,18 +1597,32 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             uint16_t clean_cnt = 0u;
             uint16_t missing_l2_cnt = 0u;
             uint32_t dirty_l0 = 0u, dirty_l1 = 0u, dirty_l2 = 0u;
+            // Strict U0-gate + Genealogical Slot Invariant (Gate M9.8):
+            // 1) If U0 is missing for any SB, zero its residual/metadata so U1/U2 never paint colored squares.
+            // 2) An Inter frame may commit to VRAM `dst_slot` and be ACKed in C(t) ONLY IF:
+            //    (a) 100% of SBs are clean, AND (b) every non-intra SB references a genuinely clean valid slot!
+            bool ref_chain_valid = true;
             for (uint32_t sb = 0u; sb < total_sb; ++sb) {
                 const bool u0_ok  = rx_trk.has_layer(sb, SubbandLayer::L0_Base);
                 const bool u1_ok  = rx_trk.has_layer(sb, SubbandLayer::L1_Mid);
                 const bool has_l2 = rx_trk.has_layer(sb, SubbandLayer::L2_Detail);
                 if (!has_l2) ++missing_l2_cnt; // batches without L2 are already marked by ingest_alf()
                 const bool u2_ok  = cur_ref_excl_l2 || has_l2;
-                if (!u0_ok) ++dirty_l0;
+                if (!u0_ok) {
+                    ++dirty_l0;
+                    cur_sbs[sb].is_intra = 0u;
+                    std::memset(cur_sbs[sb].mv_diff_qpel, 0, sizeof(cur_sbs[sb].mv_diff_qpel));
+                    std::memset(cur_sbs[sb].q, 0, sizeof(cur_sbs[sb].q));
+                }
                 if (!u1_ok) ++dirty_l1;
                 if (!u2_ok) ++dirty_l2;
                 if (u0_ok && u1_ok && u2_ok) {
                     slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::CleanConfirmed);
                     ++clean_cnt;
+                    if (!cur_is_anchor && !cur_sbs[sb].is_intra) {
+                        const uint8_t rsl = cur_sbs[sb].ref_slot;
+                        if (rsl >= 5u || !slot_is_clean[rsl]) ref_chain_valid = false;
+                    }
                 } else {
                     slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::Dirty);
                 }
@@ -1643,21 +1657,23 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 return;
             }
             const bool frame_fully_clean = (clean_cnt == total_sb);
+            const bool can_commit_slot   = frame_fully_clean && (cur_is_anchor || ref_chain_valid);
             const int32_t batch_h_px = (impl_->visible_height_ <= 720u) ? 96 : kDefaultBatchHeightPx;
             const uint64_t recon_t0 = mono_qpc_ns();
             uint32_t out_ring = 0u;
-            // Gate M9.5: skip_slot_writeback = !frame_fully_clean so partial frames NEVER corrupt VRAM reference slots!
+            // Gate M9.8: skip_slot_writeback = !can_commit_slot so partial frames OR frames referencing an
+            // unconfirmed/invalidated ref_slot NEVER overwrite VRAM reference slots or get ACKed as clean!
             const bool sub_ok = submit_frame_gpu(cur_sbs, &slot_bank, dst_slot, prev_clean_slot,
                                                  cur_delta_q4, batch_h_px, cur_eff_y_clean,
                                                  cur_ref_excl_l2, true, false, out_ring,
-                                                 !frame_fully_clean, slot_is_clean.data());
+                                                 !can_commit_slot, slot_is_clean.data());
             {
                 const double wall_us = static_cast<double>(mono_qpc_ns() - recon_t0) * 1e-3;
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                 impl_->stats_.max_recon_wall_us = std::max(impl_->stats_.max_recon_wall_us, wall_us);
             }
             if (sub_ok) {
-                if (frame_fully_clean) {
+                if (can_commit_slot) {
                     if (cur_is_anchor && dst_slot == 0u) {
                         slot_is_clean = {true, false, false, false, false};
                     } else {
@@ -1665,15 +1681,17 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     }
                     prev_clean_slot = dst_slot;
                 }
+                // Note: when !can_commit_slot, skip_slot_writeback=true leaves VRAM RX.slot[dst_slot] untouched,
+                // so slot_is_clean[dst_slot] remains unchanged and pf.clean_cnt=0 ensures no false ACK is sent.
                 if (cur_b0_rx_ns != 0ull && now_ns >= cur_b0_rx_ns && qdel_samples_us.size() < 256u) {
                     qdel_samples_us.push_back(static_cast<uint32_t>((now_ns - cur_b0_rx_ns) / 1000ULL));
                 }
                 PendingGpuFrame pf{};
                 pf.ring = out_ring; pf.frame_id = cur_frame_id; pf.dst_slot = dst_slot;
-                pf.ack_slot = frame_fully_clean ? dst_slot : prev_clean_slot;
+                pf.ack_slot = can_commit_slot ? dst_slot : prev_clean_slot;
                 pf.total_sb = total_sb;
                 pf.width = impl_->width_; pf.vis_h = impl_->visible_height_; pf.ring_gen = cur_ring_gen;
-                pf.clean_cnt = clean_cnt; pf.missing_l2 = missing_l2_cnt; pf.hold = eff_hold;
+                pf.clean_cnt = can_commit_slot ? clean_cnt : 0u; pf.missing_l2 = missing_l2_cnt; pf.hold = eff_hold;
                 pf.echo_ns = eff_echo; pf.echo_rx_ns = eff_echo_rx; pf.b0_rx_ns = cur_b0_rx_ns;
                 pf.anchor = cur_is_anchor; pf.ref_excl_l2 = cur_ref_excl_l2; pf.epoch = cur_epoch_id;
                 gpu_pending.push_back(pf);

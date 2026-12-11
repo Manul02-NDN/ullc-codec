@@ -2,14 +2,19 @@
 #extension GL_GOOGLE_include_directive : require
 #include "tx_common.glsl"
 // k6a / k6b: deadzone quantization with LUT[delta*] steps; an L1/L2 group whose only non-zero level is a single +-1 is
-// dropped (same integer rule as the former NEON quantizer). Writes QuantizedSuperblock::q in place for rANS4.
+// dropped (same integer rule as the former NEON quantizer).
+// Gate M9.8: In deep dark shadow blocks (mean_Y < 36) at coarse quantization (delta_q4 > 220), widens the deadzone
+// strictly for high-frequency chroma AC groups (g >= 17, L1/L2 chroma) to suppress ISO noise q_uv=+-1 color flashes
+// on black monitors/shadows (100% encoder-side, 0 LSB normative decoder compatible).
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 1, std430) readonly buffer Coeff { uint coeff[]; };
-layout(set = 0, binding = 6, std430) buffer Qsb { uint qsb[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Cur   { uint cur[]; };
+layout(set = 0, binding = 6, std430) buffer Qsb            { uint qsb[]; };
 layout(set = 0, binding = 7, std430) readonly buffer State { uint st[]; };
 
 shared uint s_q[384];
 shared uint s_sum[24];
+shared uint s_sum_y;
 
 uint group_layer(uint g) {
     return (g < 16u) ? ((g < 2u) ? 0u : ((g < 8u) ? 1u : 2u)) : ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u));
@@ -21,7 +26,21 @@ void main() {
     if (sb >= pc.sb_cols * pc.sb_rows) return;
     uint tid = gl_LocalInvocationID.x;
     if (tid < 24u) s_sum[tid] = 0u;
+    if (tid == 0u) s_sum_y = 0u;
     barrier();
+
+    // Sample 256 luma pixels of this 32x16 superblock (64 coalesced uint32 loads -> 4 px/thread) for dark-block detection
+    {
+        uint sbx = sb % pc.sb_cols, sby = sb / pc.sb_cols;
+        uint row = (tid >> 3u) * 2u;
+        uint col4 = (tid & 7u) * 4u;
+        uint w = cur[((sby * 16u + row) * pc.width + sbx * 32u + col4) >> 2u];
+        uint s4 = (w & 0xFFu) + ((w >> 8u) & 0xFFu) + ((w >> 16u) & 0xFFu) + (w >> 24u);
+        atomicAdd(s_sum_y, s4);
+    }
+    barrier();
+
+    bool dark_coarse = ((s_sum_y >> 8u) < 36u) && (st[0] > 220u);
 
     const uint xi[3] = uint[3](17039u, 14418u, 12452u);
     for (uint k = 0u; k < 6u; ++k) {
@@ -29,11 +48,12 @@ void main() {
         uint g = idx >> 4u, lay = group_layer(g);
         uint inv = (g >= 16u) ? st[kStLut + 4u + lay]
                               : ((g == 0u && (idx & 15u) < 4u) ? st[kStLut + 3u] : st[kStLut + lay]);
+        uint xi_eff = (dark_coarse && g >= 17u) ? 7864u : xi[lay];
         uint p = coeff[sb * 384u + idx];
         int c0 = lo16(p), c1 = hi16(p);
         uint m0 = uint(abs(c0)), m1 = uint(abs(c1));
-        uint a0 = (m0 == 0u) ? 0u : min((m0 * inv + xi[lay]) >> 16u, 32767u);
-        uint a1 = (m1 == 0u) ? 0u : min((m1 * inv + xi[lay]) >> 16u, 32767u);
+        uint a0 = (m0 == 0u) ? 0u : min((m0 * inv + xi_eff) >> 16u, 32767u);
+        uint a1 = (m1 == 0u) ? 0u : min((m1 * inv + xi_eff) >> 16u, 32767u);
         s_q[idx] = pack16((c0 < 0) ? -int(a0) : int(a0), (c1 < 0) ? -int(a1) : int(a1));
         if (a0 + a1 != 0u) atomicAdd(s_sum[g], a0 + a1);
     }
