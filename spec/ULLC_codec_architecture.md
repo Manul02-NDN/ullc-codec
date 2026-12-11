@@ -357,7 +357,7 @@ All numbers: `iPhone 13 mini` (`Apple A15 GPU`, `simdWidth = 32`, `Apple7`), rea
    - Its sensor noise at night ISO leaves `L0 + L1` alone at `~25 Mbit/s`.
    - Correction from Gate M7 (section 12): noise was not the only cause. In this run the phone predicted from a single reference slot (`slots = 1/5` in 73 of 112 log lines), because early acks were dropped.
    - Gate M7 also halves the Preview cadence instead of raising `Δ`.
-   - Its `3.7 %` partial frames were put down to the radio here. Gate M7 found a receiver fault that produces exactly this pattern.
+   - Its `3.7 %` partial frames were put down to the radio here. Gate M7 found a receiver fault that produces exactly this pattern; with it fixed, the M7.1 run measured `0.13 %`.
 4. **Galaxy S21.** Its public Camera2 API tops out at `30 fps`. The app now picks the fastest fixed range (`[30, 30]` rather than `[8, 30]`), so a dark room no longer drops it to `25 fps`.
 5. **Pixel 3 (`Adreno 630`).**
    - At 1080p60 it encodes in `~110 ms` per frame and hits thermal `4`.
@@ -384,9 +384,9 @@ Running it a second time changes nothing. The installer runs it on install and w
 | `Radeon RX 570` | `13.1..14.5 ms` | `18.9..26.0 ms` | `34..40 ms` |
 | `GeForce GTX 1070 Ti` | `27.5..38.1 ms` | `14.8..25.0 ms` | `51.2..52.9 ms` |
 
-## 12. Gate M7: Android Preview Rate, Thermal Guard, LVSP Counters & Control Run
+## 12. Gate M7.1: Android Preview Rate, Thermal Guard, Seamless Audio & Four-Camera Control Run
 
-**Status: open.** The control run below covers 2 of the 4 cameras (Galaxy S21, Pixel 3). The Pixel 8 Pro and the iPhone 13 mini were away from the studio. Gate M7 closes after the 4-camera run; until then their numbers, the `53–60 Mbit/s` four-camera total and the `3.7 %` partial frames of the Pixel 8 Pro are not re-measured.
+**Status: closed** by a six-minute run with all 4 phones into OBS + LanVid Monitor on the RX 570. Three figures miss their target and are listed at the end.
 
 **What changed.**
 
@@ -398,32 +398,57 @@ Running it a second time changes nothing. The installer runs it on install and w
 | Receiver: completion | A frame is complete when every superblock has all its layers. The old check used the layer mask of the last packet for the whole frame, so a frame could close before its L2 arrived (test `T39`) |
 | Receiver: quiet gap | If L0 is complete, wait `4 ms` of silence before closing, because Preview sends L1 as `AC_BK` and it lands last |
 | Android TX: early acks | The receiver acks a frame within a few ms, often before the phone has finished its own CPU reconstruction. That ack was dropped, and the encoder went on predicting from the last anchor. It is now applied when the reconstruction lands |
-| LVSP counters | The plugin logs, every 10 s per ULLC source: microphone packets, PCM handed to OBS, jitter buffer, peak, intercom packets in and out |
+| LVSP counters | The plugin logs, every 10 s per ULLC source: microphone packets, PCM handed to OBS, jitter buffer, peak, intercom packets in and out, longest pause between microphone packets |
+| Android intercom | Opening the intercom no longer changes the audio mode or opens a second recorder. Its output is opened once, playing silence, before the camera microphone starts; the intercom takes a copy of the same microphone stream |
+| Receiver: iPhone audio | The hub accepted PCM16 microphones only. The iPhone sends Float32, so it was silent in OBS. Both formats now work |
 
 **Early-ack fix, bench on the S21** (720p30 Preview, about `4.2 Mbit/s` both times): `Δ` fell from about `200` to `42`, clean slots rose from `2/5` to `5/5`, reference-slot hash drift `0` in 32 checks.
 
-**Run №2 vs Gate M7.** The thermal guard did not exist in run №2, so the bit rates are not like for like: in M7 the S21 spent all but the first 25 s of the run at 720p.
+**Run №2 vs Gate M7.1.** Run №2 had no thermal guard, so the Galaxy S21 and Pixel 3 bit rates are not like for like. In this run the S21 was at `SEVERE` (720p30) from the start, because it was warm; the Pixel 3 went to `SEVERE` after about 1.5 min and to `CRITICAL` after about 3 min. Bit rates are what left the phone; partial frames cover both OBS sessions.
 
-| | Galaxy S21, run №2 | Galaxy S21, M7 | Pixel 3, run №2 | Pixel 3, M7 |
-|---|---|---|---|---|
-| Normal, PGM | 1080p 29.8 fps, 25.2 Mbit/s | 1080p 29.9 fps, 34.3 Mbit/s | 720p ~20 fps, 17.4 Mbit/s | 720p 31.9 fps, 35.4 Mbit/s |
-| Normal, PVW | 15.1 Mbit/s | not reached | 6.5 Mbit/s | 29.8 fps, 6.0 Mbit/s |
-| `SEVERE`, PGM / PVW | — | 30 fps, 12.2 / 4.2 Mbit/s | — | 27 fps, 11.3 / 3.8 Mbit/s |
-| `CRITICAL`, PGM / PVW | — | 15 fps, 6.1 / 2.0 Mbit/s | — | 14 fps, 5.8 / 2.0 Mbit/s |
-| Partial frames | 302 / 4 047 (`7.5 %`) | **3 / 6 317** (`0.05 %`) | 0 / 2 415 | **0** / 4 576 |
-| Clean slots at 1080p / 720p | mostly `1..3/5` | **5/5** | 5/5 | 5/5 |
-| RTT P50 | 3.74..5.42 ms | 3.85..4.13 ms | 1.94..2.19 ms | 1.30..2.23 ms |
-| RTT P95 | not logged | 9.2..9.8 ms | not logged | 3.5..6.1 ms |
-| C(t) with DSCP 48 | 100 % | 100 % | 100 % | 100 % |
+| | Run №2 | Gate M7.1 |
+|---|---|---|
+| **iPhone 13 mini**, 1080p60, PGM / PVW | 34.8 / 11.6 Mbit/s | 34.9 / **6.1** Mbit/s |
+| partial frames | 70 / 12 933 (`0.5 %`) | 5 / 13 739 (**`0.04 %`**) |
+| RTT P50 | 2.25..2.84 ms | 2.29..3.13 ms |
+| clean slots, IDR | 3..4/5, 0 | 4..5/5 (2/5 in the first lines), 0 |
+| **Pixel 8 Pro**, 1080p60, PGM / PVW | 34.2 / 26.0 Mbit/s | 34.7 / **10.2** Mbit/s |
+| partial frames | 473 / 12 707 (`3.7 %`) | 15 / 11 343 (**`0.13 %`**) |
+| RTT P50 | 3.25..4.89 ms | 4.31..4.56 ms |
+| clean slots | mostly 1/5 | **5/5** |
+| **Galaxy S21**, PGM / PVW | 1080p30: 25.2 / 15.1 Mbit/s | 720p30 (`SEVERE`): 12.2 / 4.3 Mbit/s |
+| partial frames | 302 / 4 047 (`7.5 %`) | 83 / 10 193 (`0.8 %`) |
+| RTT P50 | 3.74..5.42 ms | 4.00..4.59 ms |
+| clean slots | mostly 1..3/5 | **5/5** |
+| **Pixel 3**, 720p, normal, PGM / PVW | 17.4 / 6.5 Mbit/s | 35.6 / 6.0 Mbit/s |
+| `SEVERE` / `CRITICAL`, PGM | — | 11.0 / 6.2 Mbit/s |
+| partial frames | 0 / 2 415 | 1 / 7 262 |
+| RTT P50 | 1.94..2.19 ms | 1.58..1.87 ms |
+| clean slots | 5/5 | 4..5/5 |
+| C(t) with DSCP 48, all phones | 100 % | 100 % |
+| Realtek 2.5GbE inbound, 4 cameras | 74..85 Mbit/s | **54.9..62.3** with the iPhone or Pixel 8 Pro in PGM; 33.5..64.3 over all steps |
+| RX 570 load, OBS + Monitor | 13..17 % | **10.4..11.7 %** |
 
-- **Two cameras on the wire:** `13.5..42.8 Mbit/s` inbound on the Realtek NIC, depending on the thermal level and on who is in PGM. RX 570 load `8.7 %` with OBS and Monitor.
-- **Failover:** OBS closed, Monitor took over once, OBS came back.
-- **Thermal guard on real heat:** the Pixel 3 reached `CRITICAL` 1 min 53 s into the run, the S21 after 3 min 15 s. The way back to normal was tested with injected statuses on the S21 only.
+- **PGM rotation:** 16 cuts, every camera in PGM four times, the other three in Preview.
+- **Failover:** OBS closed, Monitor took over once (`6.1 Mbit/s` while alone), OBS came back.
+- **Sensitivity to motion and heat:** an earlier run the same evening, with the Pixel 8 Pro being moved and the S21 at 1080p, gave `17 Mbit/s` Pixel 8 Pro Preview, `1.0 %` partial frames and `48..83 Mbit/s` on the NIC. The figures above are for phones that stand still.
 
-**Microphone and intercom next to the video (both phones, whole run).**
-- Microphone: about `2 000` packets and `10.0 s` of PCM in each 10 s window.
-- Intercom: `500` packets per 10 s from a talking phone, about `465` per 10 s to the phones while the director holds PTT.
-- The microphones carry sound, also while the intercom is open. Checked with the phone's vibration motor: peak `-21 dBFS` on the Pixel 3, `-40 dBFS` on the S21. In a silent room the S21 voice filter outputs digital zero.
-- **Open issue:** switching the intercom on interrupts the camera microphone once, for about `1.6 s` on the Pixel 3 and `0.2 s` on the S21. Android reroutes the audio when the app enters `MODE_IN_COMMUNICATION`.
+**Microphone and intercom next to the video.** Intercom switched on and off twice on the three Android phones, in the air, with 4 cameras streaming.
+
+| | Before | Gate M7.1 |
+|---|---|---|
+| Longest pause in the phone's microphone reads | 200..1 600 ms | **<= 34 ms**, the same as with the intercom closed |
+| Longest pause between microphone packets at the PC, 10 s windows with a switch | 200..1 600 ms | **27..41 ms** |
+| PCM handed to OBS per 10 s | 10.0 s, minus the dropout | 10.0 s |
+| iPhone microphone in OBS | silent | peak `-29..-44 dBFS` |
+
+The PC figure has about `4 ms` of measuring resolution. One pause of `83 ms` (Pixel 3) came with no intercom switch, so it belongs to the network.
+
+**Missed targets.**
+- Pixel 8 Pro Preview: `10.2 Mbit/s` against `6..9`. The solver is at `Δ = 768` with L2 cut, so there is nothing left to cut at 30 fps.
+- Microphone pause: `27..41 ms` at the PC against `20..30 ms`. The phones read the microphone in bursts of up to 34 ms, with or without the intercom.
+- Galaxy S21 partial frames: `0.8 %`. Not investigated; the `< 0.2 %` target was set for the Pixel 8 Pro.
+
+**Not tested:** echo cancellation in the new intercom path (the app no longer enters `MODE_IN_COMMUNICATION`), and intercom switching on the iPhone.
 
 **Deferred to Gate M8:** HEVC fallback at `CRITICAL`, zero-copy `AHardwareBuffer`, quantization on the Vulkan GPU.
