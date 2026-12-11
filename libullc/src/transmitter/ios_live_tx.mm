@@ -369,9 +369,12 @@ struct UllcIosLiveTransmitter::Impl {
     ReferenceSlotBank         slot_bank{1920, 1088};
     int                       rr_cursor = -1;
     std::array<int64_t, kReferenceSlotCount>  slot_pts_ns{};
+    std::array<uint16_t, kReferenceSlotCount> tx_slot_tag16{};
     std::array<uint64_t, 128> hash_fid{};
     std::array<uint64_t, 128> hash_val{};
-    uint64_t                  last_ctrl_rx_ns = 0ull;
+    uint64_t                  last_ctrl_rx_ns       = 0ull;
+    uint64_t                  last_clean_ack_ns     = 0ull;
+    uint64_t                  last_forced_anchor_ns = 0ull;
 
     // Stats & telemetry
     mutable std::mutex        stats_mu;
@@ -723,9 +726,12 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         impl_->slot_bank   = ReferenceSlotBank(int(init_w), (init_h == 720u) ? 720 : 1088);
         impl_->rr_cursor   = -1;
         impl_->slot_pts_ns.fill(0);
+        impl_->tx_slot_tag16.fill(0u);
         impl_->hash_fid.fill(0ull);
         impl_->hash_val.fill(0ull);
-        impl_->last_ctrl_rx_ns = 0ull;
+        impl_->last_ctrl_rx_ns       = 0ull;
+        impl_->last_clean_ack_ns     = now_ns;
+        impl_->last_forced_anchor_ns = now_ns;
     }
     {
         std::lock_guard<std::mutex> slk(impl_->stats_mu);
@@ -817,7 +823,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         init_done.store(true, std::memory_order_release);
 
         auto send_ulhi_beacon = [&](uint16_t hold_us, uint8_t slot_byte, uint8_t fid_lsb, uint64_t ts_ns) {
-            uint8_t hello[20]{};
+            uint8_t hello[30]{};
             hello[0]  = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u; // "ULHI"
             hello[4]  = uint8_t(impl_->cfg.stream_id);
             hello[5]  = uint8_t(impl_->cfg.stream_id >> 8u);
@@ -828,6 +834,15 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             hello[10] = slot_byte;
             hello[11] = fid_lsb;
             for (int k = 0; k < 8; ++k) hello[12 + k] = uint8_t(ts_ns >> (k * 8));
+            // Gate M9.9 V2 10-byte tail: advertise tx_slot_tag16[0..4] for 100%-lost frame detection on RX!
+            {
+                std::lock_guard<std::mutex> blk(impl_->bank_mu);
+                for (size_t s = 0u; s < size_t(kReferenceSlotCount); ++s) {
+                    const uint16_t h16 = impl_->tx_slot_tag16[s];
+                    hello[20u + s * 2u + 0u] = static_cast<uint8_t>(h16 & 0xFFu);
+                    hello[20u + s * 2u + 1u] = static_cast<uint8_t>((h16 >> 8u) & 0xFFu);
+                }
+            }
             // Send on both `fd_cs6` (`VO`) and `fd_cs4` (`VI`) so receiver sees `canonical_ctrl_port` + `dst_slot` immediately!
             (void)tx.send_one(hello, sizeof(hello), 48u);
             (void)tx.send_one(hello, sizeof(hello), 32u);
@@ -930,18 +945,41 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                     }
                     impl_->last_ctrl_rx_ns = now_rx;
 
-                    if (fb.clean_sb_count >= exp_sbs && fb.acked_slot < kReferenceSlotCount && fb.acked_frame_id != 0u) {
+                    if (fb.has_v2_slot_hashes) {
+                        for (int s = 0; s < kReferenceSlotCount; ++s) {
+                            const bool rx_ok = ((fb.ack_slot_mask & (1u << s)) != 0u) && (fb.rx_slot_hash16[size_t(s)] != 0u);
+                            const uint16_t my_tag = impl_->tx_slot_tag16[size_t(s)];
+                            if (rx_ok && my_tag != 0u && fb.rx_slot_hash16[size_t(s)] == my_tag) {
+                                if (!impl_->slot_bank.is_slot_fully_clean_confirmed(s)) {
+                                    impl_->last_clean_ack_ns = now_rx;
+                                }
+                                (void)impl_->slot_bank.confirm_slot_ack(
+                                    s, impl_->slot_bank.slot_frame_id(s), {}, fb.rx_slot_hash16[size_t(s)], true);
+                            } else if (!rx_ok && impl_->slot_bank.is_slot_fully_clean_confirmed(s) &&
+                                       (fb.ack_slot_mask == 0u || fb.acked_frame_id >= impl_->slot_bank.slot_frame_id(s))) {
+                                impl_->slot_bank.invalidate_slot(s);
+                                impl_->tx_slot_tag16[size_t(s)] = 0u;
+                            }
+                        }
+                        if ((fb.ack_slot_mask == 0u || impl_->slot_bank.pinned_clean_slot() < 0) &&
+                            now_rx > impl_->last_forced_anchor_ns &&
+                            (now_rx - impl_->last_forced_anchor_ns) > 45'000'000ULL) {
+                            impl_->last_forced_anchor_ns = now_rx;
+                            impl_->force_anchor_req.store(true, std::memory_order_release);
+                        }
+                    } else if (fb.clean_sb_count >= exp_sbs && fb.acked_slot < kReferenceSlotCount && fb.acked_frame_id != 0u) {
                         const bool check_h16 = impl_->cfg.audit_slot_hash && (fb.rx_slot_fnv1a64 != 0ull);
                         const uint16_t rx_h16 = ReferenceSlotBank::fold_fnv1a_hash16(fb.rx_slot_fnv1a64);
-                        (void)impl_->slot_bank.confirm_slot_ack(
-                            int(fb.acked_slot), fb.acked_frame_id, {}, rx_h16, check_h16);
+                        if (impl_->slot_bank.confirm_slot_ack(int(fb.acked_slot), fb.acked_frame_id, {}, rx_h16, check_h16)) {
+                            impl_->last_clean_ack_ns = now_rx;
+                        }
+                    }
 
-                        if (check_h16) {
-                            const size_t h_idx = fb.acked_frame_id & 127u;
-                            if (impl_->hash_fid[h_idx] == fb.acked_frame_id && impl_->hash_val[h_idx] != 0ull) {
-                                hash_checked = true;
-                                hash_ok      = (impl_->hash_val[h_idx] == fb.rx_slot_fnv1a64);
-                            }
+                    if (impl_->cfg.audit_slot_hash && fb.clean_sb_count >= exp_sbs && fb.rx_slot_fnv1a64 != 0ull) {
+                        const size_t h_idx = fb.acked_frame_id & 127u;
+                        if (impl_->hash_fid[h_idx] == fb.acked_frame_id && impl_->hash_val[h_idx] != 0ull) {
+                            hash_checked = true;
+                            hash_ok      = (impl_->hash_val[h_idx] == fb.rx_slot_fnv1a64);
                         }
                     }
                     clean_slots = static_cast<uint8_t>(impl_->slot_bank.count_clean_confirmed_slots());
@@ -1027,6 +1065,9 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 impl_->slot_bank = ReferenceSlotBank(int(cur_w), (cur_h == 720u) ? 720 : 1088);
                 impl_->rr_cursor = -1;
                 impl_->slot_pts_ns.fill(0);
+                impl_->tx_slot_tag16.fill(0u);
+                impl_->last_clean_ack_ns     = t_metal_start_ns;
+                impl_->last_forced_anchor_ns = t_metal_start_ns;
                 rolling_wave_y = 0;
             }
 
@@ -1065,17 +1106,36 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
 
             {
                 std::lock_guard<std::mutex> blk(impl_->bank_mu);
+                const bool ack_stalled = (impl_->last_clean_ack_ns > 0ull) &&
+                                         (t_metal_start_ns > impl_->last_clean_ack_ns) &&
+                                         ((t_metal_start_ns - impl_->last_clean_ack_ns) > 150'000'000ULL) &&
+                                         ((t_metal_start_ns - impl_->last_forced_anchor_ns) > 150'000'000ULL);
+                if (ack_stalled) is_anchor = true;
                 ref_slot = impl_->slot_bank.pinned_clean_slot();
                 if (ref_slot < 0) {
-                    is_anchor = true;
-                    ref_slot  = 0;
+                    if (frame_id == 1u || (t_metal_start_ns - impl_->last_forced_anchor_ns) > 80'000'000ULL) {
+                        is_anchor = true;
+                    }
+                    ref_slot = 0;
                 }
-                dst_slot = impl_->slot_bank.select_write_slot(impl_->rr_cursor, is_anchor ? -1 : ref_slot);
-                if (!is_anchor) {
+                if (is_anchor) {
+                    impl_->last_forced_anchor_ns = t_metal_start_ns;
+                    impl_->slot_bank = ReferenceSlotBank(int(cur_w), int(aligned_h));
+                    impl_->rr_cursor = -1;
+                    impl_->tx_slot_tag16.fill(0u);
+                    ref_slot = 0;
+                    dst_slot = 0;
+                } else {
+                    dst_slot = impl_->slot_bank.select_write_slot(impl_->rr_cursor, ref_slot);
                     const uint32_t rfid = impl_->slot_bank.slot_frame_id(ref_slot);
                     temp_dist  = (rfid > 0u && frame_id > rfid) ? int32_t(frame_id - rfid) : 1;
                     ref_pts_ns = impl_->slot_pts_ns[size_t(ref_slot)];
                 }
+                // Record Pending slot + causal tag16 BEFORE batch-0 ULHI beacon is emitted!
+                const uint16_t tag16 = compute_causal_slot_tag16(frame_id, static_cast<uint8_t>(dst_slot), epoch_id);
+                impl_->slot_bank.record_encoded_slot(dst_slot, frame_id, tag16);
+                impl_->tx_slot_tag16[size_t(dst_slot)] = tag16;
+                impl_->slot_pts_ns[size_t(dst_slot)]   = frm.pts_host_ns;
             }
 
             // Compute 8-batch rolling-shutter CoreMotion + 4-DOF Virtual OIS coarse ME search seeds!
@@ -1332,16 +1392,18 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 CVPixelBufferRelease(frm.cv_pix);
                 frm.cv_pix = nullptr;
             }
-            if (!enc_ok) continue;
+            if (!enc_ok) {
+                std::lock_guard<std::mutex> blk(impl_->bank_mu);
+                impl_->slot_bank.invalidate_slot(dst_slot);
+                impl_->tx_slot_tag16[size_t(dst_slot)] = 0u;
+                continue;
+            }
 
-            // Record newly encoded slot as `Pending` in `ReferenceSlotBank` (`pinned_clean_slot()` stays untouched!)
+            // Record optional 64-bit FNV-1a audit hash (Pending causal tag16 was already recorded before encode_frame)
             uint8_t clean_slots_now = 0u;
             int8_t  pinned_now      = -1;
             {
                 std::lock_guard<std::mutex> blk(impl_->bank_mu);
-                const uint16_t h16 = ReferenceSlotBank::fold_fnv1a_hash16(mout.dst_slot_fnv1a64);
-                impl_->slot_bank.record_encoded_slot(dst_slot, frame_id, h16);
-                impl_->slot_pts_ns[size_t(dst_slot)] = frm.pts_host_ns;
                 const size_t h_idx   = frame_id & 127u;
                 impl_->hash_fid[h_idx] = frame_id;
                 impl_->hash_val[h_idx] = mout.dst_slot_fnv1a64;

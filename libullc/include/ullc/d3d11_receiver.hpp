@@ -10,6 +10,7 @@
 //     lock-free 3-slot `D3D11_RESOURCE_MISC_SHARED` (`BGRA8`) KMT handle ring in SHM.
 // ==============================================================================
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -24,13 +25,34 @@
 
 namespace ullc {
 
-// Optional 20-byte sender beacon ("ULHI") advertising canonical control port (+6) and applied_hold_us (+8)
+// Optional 20-byte (or 30-byte V2 with tx_slot_hash16[5]) sender beacon ("ULHI")
 inline constexpr uint32_t kUllcSenderHelloMagic = 0x49484C55u;
 
+// Deterministic non-zero 16-bit causal slot generation tag computed identically on TX and RX (0 GPU readback cost).
+inline constexpr uint16_t compute_causal_slot_tag16(uint32_t frame_id,
+                                                    uint8_t  dst_slot,
+                                                    uint8_t  epoch_id) noexcept {
+    uint32_t h = 2166136261u;
+    h = (h ^ frame_id) * 16777619u;
+    h = (h ^ (uint32_t(dst_slot & 7u) | (uint32_t(epoch_id) << 8u))) * 16777619u;
+    const uint16_t h16 = static_cast<uint16_t>((h >> 16u) ^ (h & 0xFFFFu));
+    return (h16 != 0u) ? h16 : 1u;
+}
+
+inline constexpr uint16_t compute_causal_slot_tag16(uint32_t frame_id,
+                                                    uint8_t  dst_slot,
+                                                    uint16_t /*delta_q4*/,
+                                                    uint8_t  epoch_id) noexcept {
+    return compute_causal_slot_tag16(frame_id, dst_slot, epoch_id);
+}
+
 // Canonical 48-byte Gate M5 Duplex `C(t)` Feedback Datagram (`PC -> Phone`, `QoS2 CS6 / AC_VO`)
+// + Gate M9.9 backward-compatible 12-byte V2 tail (`kBytesV2 = 60`: `ack_slot_mask` + `rx_slot_hash16[5]`).
+// Legacy M7.1 receivers/transmitters read the first 48 bytes and ignore the 12-byte tail.
 struct UllcCtrlFeedbackWire {
-    static constexpr uint32_t kMagic = 0x35434C55u; // "ULC5"
-    static constexpr size_t   kBytes = 48u;
+    static constexpr uint32_t kMagic   = 0x35434C55u; // "ULC5"
+    static constexpr size_t   kBytes   = 48u;
+    static constexpr size_t   kBytesV2 = 60u;
 
     uint32_t magic            = kMagic;
     uint32_t acked_frame_id   = 0u;
@@ -45,6 +67,11 @@ struct UllcCtrlFeedbackWire {
     uint32_t rx_frames_total  = 0u;
     uint32_t fec_recovered    = 0u;
     uint32_t reserved         = 0u;
+
+    // Gate M9.9 V2 causal slot hash extension (bytes 48..59)
+    uint8_t                 ack_slot_mask      = 0u; // Bitmask [0..4] of clean valid slots in RX VRAM
+    bool                    has_v2_slot_hashes = false;
+    std::array<uint16_t, 5> rx_slot_hash16{};        // Causal tag16 of each clean RX slot (0 if dirty)
 };
 
 inline void serialize_ctrl_feedback(const UllcCtrlFeedbackWire& fb, uint8_t out[48]) noexcept {
@@ -67,6 +94,17 @@ inline void serialize_ctrl_feedback(const UllcCtrlFeedbackWire& fb, uint8_t out[
     w32(out + 36u, fb.rx_frames_total);
     w32(out + 40u, fb.fec_recovered);
     w32(out + 44u, fb.reserved);
+}
+
+inline void serialize_ctrl_feedback_v2(const UllcCtrlFeedbackWire& fb, uint8_t out[60]) noexcept {
+    serialize_ctrl_feedback(fb, out);
+    out[48] = static_cast<uint8_t>(fb.ack_slot_mask & 0x1Fu);
+    out[49] = 0x01u; // V2 causal slot hash tail present
+    for (size_t s = 0u; s < 5u; ++s) {
+        const uint16_t h16 = ((fb.ack_slot_mask & (1u << s)) != 0u) ? fb.rx_slot_hash16[s] : 0u;
+        out[50u + s * 2u + 0u] = static_cast<uint8_t>(h16 & 0xFFu);
+        out[50u + s * 2u + 1u] = static_cast<uint8_t>((h16 >> 8u) & 0xFFu);
+    }
 }
 
 inline bool parse_ctrl_feedback(const uint8_t* b, size_t len, UllcCtrlFeedbackWire& out) noexcept {
@@ -92,6 +130,19 @@ inline bool parse_ctrl_feedback(const uint8_t* b, size_t len, UllcCtrlFeedbackWi
     out.rx_frames_total  = r32(b + 36u);
     out.fec_recovered    = r32(b + 40u);
     out.reserved         = r32(b + 44u);
+    if (len >= UllcCtrlFeedbackWire::kBytesV2 && (b[49] & 0x01u) != 0u) {
+        out.has_v2_slot_hashes = true;
+        out.ack_slot_mask      = static_cast<uint8_t>(b[48] & 0x1Fu);
+        for (size_t s = 0u; s < 5u; ++s) {
+            out.rx_slot_hash16[s] = r16(b + 50u + s * 2u);
+        }
+    } else {
+        out.has_v2_slot_hashes = false;
+        out.ack_slot_mask      = (out.clean_sb_count > 0u && out.acked_slot < 5u)
+                                     ? static_cast<uint8_t>(1u << out.acked_slot)
+                                     : 0u;
+        out.rx_slot_hash16     = {0u, 0u, 0u, 0u, 0u};
+    }
     return true;
 }
 
@@ -164,6 +215,7 @@ struct UllcD3d11ReceiverStats {
     uint64_t dirty_sb_no_l2                = 0ull;
     double   max_recon_wall_us             = 0.0;  // max RX-thread time spent submitting one frame to the GPU
     uint64_t gpu_overload_drops            = 0ull; // frames not reconstructed: kMaxGpuInFlight already on the GPU
+    uint64_t frames_poison_rejected        = 0ull; // Inter frames rejected before KMT due to invalid/unclean ref_slot
     uint32_t gpu_inflight_max              = 0u;   // deepest GPU queue seen
     double   shader_init_ms                = 0.0;  // wall time to get the 3 compute shaders (cache read or D3DCompile)
     uint32_t shader_cache_hits             = 0u;   // of those 3, how many came from %LOCALAPPDATA%\LanVid\hlsl_cache

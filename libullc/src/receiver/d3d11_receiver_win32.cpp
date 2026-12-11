@@ -1223,6 +1223,44 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         uint64_t cur_echo_rx_ns        = 0ull;
         uint16_t cur_applied_hold      = 0u;
         uint32_t prev_clean_slot       = 0u;
+        std::array<bool, 5>     slot_is_clean{false, false, false, false, false};
+        std::array<int64_t, 5>  slot_fid{-1, -1, -1, -1, -1};
+        std::array<uint16_t, 5> slot_hash16{0u, 0u, 0u, 0u, 0u};
+
+        auto reset_all_slot_states = [&]() noexcept {
+            slot_is_clean   = {false, false, false, false, false};
+            slot_fid        = {-1, -1, -1, -1, -1};
+            slot_hash16     = {0u, 0u, 0u, 0u, 0u};
+            prev_clean_slot = 0u;
+        };
+        auto compute_ack_slot_mask = [&]() noexcept -> uint8_t {
+            uint8_t m = 0u;
+            for (uint32_t s = 0u; s < 5u; ++s) {
+                if (slot_is_clean[s]) m = static_cast<uint8_t>(m | (1u << s));
+            }
+            return m;
+        };
+        auto refresh_prev_clean_slot = [&]() noexcept {
+            int64_t  best_fid = -1;
+            uint32_t best_sl  = 0u;
+            for (uint32_t s = 0u; s < 5u; ++s) {
+                if (slot_is_clean[s] && slot_fid[s] >= best_fid) {
+                    best_fid = slot_fid[s];
+                    best_sl  = s;
+                }
+            }
+            prev_clean_slot = best_sl;
+        };
+        auto invalidate_rx_slot = [&](uint32_t s) noexcept -> bool {
+            if (s >= 5u) return false;
+            const bool was_clean = slot_is_clean[s];
+            slot_is_clean[s] = false;
+            slot_fid[s]      = -1;
+            slot_hash16[s]   = 0u;
+            slot_bank.invalidate_slot(int(s));
+            refresh_prev_clean_slot();
+            return was_clean;
+        };
         uint32_t rolling_inter_slot    = 1u;
         size_t   cur_l2_rx_cnt         = 0u;
         uint64_t last_dgram_ns         = 0ull; // arrival of the latest datagram batch of any kind
@@ -1281,7 +1319,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             cur_epoch_id       = new_epoch;
             epoch_initialized  = true;
             last_finalized_fid = 0u;
-            prev_clean_slot    = 0u;
+            reset_all_slot_states();
+            hello_ring = {};
             if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
                 rh->active_epoch_id.store(cur_epoch_id, std::memory_order_release);
             }
@@ -1413,6 +1452,76 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             }
         };
 
+        auto send_feedback_ct_v2 = [&](uint32_t report_fid,
+                                       uint8_t  report_slot,
+                                       uint16_t report_clean_sbs,
+                                       uint16_t missing_l2,
+                                       uint64_t echo_ns,
+                                       uint64_t echo_rx_ns,
+                                       uint64_t slot_fnv64,
+                                       uint8_t  epoch_for_fb,
+                                       bool     is_urgent_tally,
+                                       uint64_t now_for_assign_ns) -> bool {
+            if (!have_peer || !sock_open) return false;
+            apply_pinned_ctrl_port(ctrl_peer);
+            const auto assign = impl_->tdma_reg_.compute_assignment(impl_->cfg_.stream_id, now_for_assign_ns);
+            const uint8_t cur_air = (assign.effective_tally == TallyState::ProgramOnAir) ? 1u : 0u;
+            const uint8_t mask = compute_ack_slot_mask();
+
+            UllcCtrlFeedbackWire fb{};
+            fb.stream_id        = impl_->cfg_.stream_id;
+            fb.tally_on_air     = cur_air;
+            fb.lost_l2_pkts     = missing_l2;
+            fb.tx_hold_delay_us = assign.tx_hold_delay_us;
+            // DLSR-style echo: add the receiver's own hold (beacon arrival -> this send) to the camera's timestamp.
+            fb.echo_tx_ns       = echo_ns;
+            if (echo_ns != 0ull && echo_rx_ns != 0ull) {
+                const uint64_t send_ns = mono_qpc_ns();
+                if (send_ns > echo_rx_ns && (send_ns - echo_rx_ns) < 1'000'000'000ULL) {
+                    fb.echo_tx_ns = echo_ns + (send_ns - echo_rx_ns);
+                }
+            }
+            fb.rx_slot_fnv1a64    = slot_fnv64;
+            fb.reserved           = static_cast<uint32_t>(epoch_for_fb) | (static_cast<uint32_t>(total_sb) << 8u);
+            fb.ack_slot_mask      = mask;
+            fb.has_v2_slot_hashes = true;
+            for (uint32_t s = 0u; s < 5u; ++s) {
+                fb.rx_slot_hash16[s] = slot_is_clean[s] ? slot_hash16[s] : 0u;
+            }
+            if (report_clean_sbs >= total_sb && report_slot < 5u &&
+                slot_is_clean[report_slot] && slot_fid[report_slot] == static_cast<int64_t>(report_fid)) {
+                fb.acked_frame_id = report_fid;
+                fb.acked_slot     = report_slot;
+                fb.clean_sb_count = report_clean_sbs;
+            } else {
+                // Gate M9.9: NEVER send clean_sb_count == total_sb on an urgent/invalidation/partial C(t)!
+                // Report the highest processed frame ID (`max(report_fid, last_finalized_fid)`) so V2/ack_slot_mask
+                // transmitters know RX has ALREADY evaluated up through `report_fid` and invalidated its slot!
+                fb.clean_sb_count = 0u;
+                fb.acked_frame_id = std::max(report_fid, last_finalized_fid);
+                fb.acked_slot     = (mask != 0u && slot_is_clean[prev_clean_slot])
+                                        ? static_cast<uint8_t>(prev_clean_slot)
+                                        : 0xFFu;
+            }
+            {
+                std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                fb.rx_frames_total = static_cast<uint32_t>(impl_->stats_.frames_reconstructed + (report_clean_sbs >= total_sb ? 1ull : 0ull));
+                fb.fec_recovered   = static_cast<uint32_t>(impl_->stats_.fec_recovered_pkts);
+            }
+            uint8_t wire_c[UllcCtrlFeedbackWire::kBytesV2]{};
+            serialize_ctrl_feedback_v2(fb, wire_c);
+            const bool ok = rx_pool.send_ctrl_cs6(ctrl_peer, wire_c, sizeof(wire_c));
+            if (ok) {
+                last_sent_tally_air = cur_air;
+                std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                ++impl_->stats_.ctrl_cs6_sent;
+                if (is_urgent_tally) ++impl_->stats_.urgent_tally_c_sent;
+                impl_->stats_.effective_tally     = cur_air;
+                impl_->stats_.active_tdma_hold_us = assign.tx_hold_delay_us;
+            }
+            return ok;
+        };
+
         auto check_and_send_urgent_tally_c = [&](uint64_t now_ns) {
             const uint32_t cur_useq = impl_->shm_ring_.urgent_tally_seq();
             const auto assign = impl_->tdma_reg_.compute_assignment(impl_->cfg_.stream_id, now_ns);
@@ -1422,25 +1531,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             }
             last_urgent_tally_seq = cur_useq;
             if (have_peer && sock_open && (cur_air == 1u || cur_air != last_sent_tally_air)) {
-                apply_pinned_ctrl_port(ctrl_peer);
-                UllcCtrlFeedbackWire fb{};
-                fb.acked_frame_id   = last_finalized_fid;
-                fb.stream_id        = impl_->cfg_.stream_id;
-                fb.acked_slot       = static_cast<uint8_t>(prev_clean_slot);
-                fb.tally_on_air     = cur_air;
-                fb.clean_sb_count   = (last_finalized_fid > 0u) ? static_cast<uint16_t>(total_sb) : 0u;
-                fb.tx_hold_delay_us = assign.tx_hold_delay_us;
-                fb.reserved         = static_cast<uint32_t>(cur_epoch_id) | (static_cast<uint32_t>(total_sb) << 8u);
-                uint8_t wire_c[48]{};
-                serialize_ctrl_feedback(fb, wire_c);
-                if (rx_pool.send_ctrl_cs6(ctrl_peer, wire_c, sizeof(wire_c))) {
-                    last_sent_tally_air = cur_air;
-                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
-                    ++impl_->stats_.ctrl_cs6_sent;
-                    ++impl_->stats_.urgent_tally_c_sent;
-                    impl_->stats_.effective_tally     = cur_air;
-                    impl_->stats_.active_tdma_hold_us = assign.tx_hold_delay_us;
-                }
+                (void)send_feedback_ct_v2(last_finalized_fid, 0xFFu, 0u, 0u, 0ull, 0ull, 0ull, cur_epoch_id, true, now_ns);
             }
         };
 
@@ -1462,10 +1553,9 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             uint32_t ring = 0u, frame_id = 0u, dst_slot = 0u, ack_slot = 0u, total_sb = 0u, width = 0u, vis_h = 0u, ring_gen = 0u;
             uint16_t clean_cnt = 0u, missing_l2 = 0u, hold = 0u;
             uint64_t echo_ns = 0ull, echo_rx_ns = 0ull, b0_rx_ns = 0ull;
-            bool     anchor = false, ref_excl_l2 = false;
+            bool     anchor = false, ref_excl_l2 = false, committed = false;
             uint8_t  epoch = 0u;
         };
-        std::array<bool, 5> slot_is_clean{true, false, false, false, false};
         static constexpr size_t kMaxGpuInFlight = 3u; // << kRing: a slot being written is never the one a consumer reads
         // A software rasterizer (WARP) runs every queued frame on the same CPU cores as this thread, the camera socket
         // and a Secondary waiting to take over: queueing more than one frame only adds CPU backlog that outlives stop().
@@ -1499,8 +1589,11 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 ::SetEvent(impl_->frame_event_);
             }
 
+            const bool still_valid_commit = pf.committed && pf.dst_slot < 5u &&
+                                            slot_is_clean[pf.dst_slot] &&
+                                            slot_fid[pf.dst_slot] == static_cast<int64_t>(pf.frame_id);
             uint64_t slot_hash = 0ull;
-            if (impl_->cfg_.compute_slot_hash && pf.clean_cnt == pf.total_sb) {
+            if (impl_->cfg_.compute_slot_hash && still_valid_commit && pf.clean_cnt == pf.total_sb) {
                 std::vector<uint8_t> ry, rcb, rcr;
                 if (readback_slot_yuv(pf.dst_slot, ry, rcb, rcr)) {
                     slot_hash = ReferenceSlotBank::fnv1a_hash64(ry);
@@ -1513,49 +1606,23 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 impl_->tdma_reg_.observe_batch0_arrival(impl_->cfg_.stream_id, pf.b0_rx_ns, pf.hold, done_ns);
             }
             const auto assign = impl_->tdma_reg_.compute_assignment(impl_->cfg_.stream_id, done_ns);
-            const uint8_t cur_air = (assign.effective_tally == TallyState::ProgramOnAir) ? 1u : 0u;
-
-            bool sent_c = false;
-            if (have_peer && sock_open) {
-                apply_pinned_ctrl_port(ctrl_peer);
-                UllcCtrlFeedbackWire fb{};
-                fb.acked_frame_id   = pf.frame_id;
-                fb.stream_id        = impl_->cfg_.stream_id;
-                // Gate M9.5: NEVER acknowledge a partial frame's slot as clean!
-                fb.acked_slot       = static_cast<uint8_t>(pf.ack_slot);
-                fb.tally_on_air     = cur_air;
-                fb.clean_sb_count   = (pf.clean_cnt == pf.total_sb) ? pf.clean_cnt : 0u;
-                fb.lost_l2_pkts     = pf.missing_l2;
-                fb.tx_hold_delay_us = assign.tx_hold_delay_us;
-                // DLSR-style echo: add the receiver's own hold (beacon arrival -> this send) to the camera's timestamp,
-                // so `now - echo` on the camera is the pure network round trip, not frame assembly + GPU time.
-                fb.echo_tx_ns       = pf.echo_ns;
-                if (pf.echo_ns != 0ull && pf.echo_rx_ns != 0ull) {
-                    const uint64_t send_ns = mono_qpc_ns();
-                    if (send_ns > pf.echo_rx_ns && (send_ns - pf.echo_rx_ns) < 1'000'000'000ULL) {
-                        fb.echo_tx_ns = pf.echo_ns + (send_ns - pf.echo_rx_ns);
-                    }
-                }
-                fb.rx_slot_fnv1a64  = slot_hash;
-                fb.reserved         = static_cast<uint32_t>(pf.epoch) | (static_cast<uint32_t>(pf.total_sb) << 8u);
-                {
-                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
-                    fb.rx_frames_total = static_cast<uint32_t>(impl_->stats_.frames_reconstructed + 1ull);
-                    fb.fec_recovered   = static_cast<uint32_t>(impl_->stats_.fec_recovered_pkts);
-                }
-                uint8_t wire_c[48]{};
-                serialize_ctrl_feedback(fb, wire_c);
-                sent_c = rx_pool.send_ctrl_cs6(ctrl_peer, wire_c, sizeof(wire_c));
-                if (sent_c) last_sent_tally_air = cur_air;
-            }
+            (void)send_feedback_ct_v2(pf.frame_id,
+                                      still_valid_commit ? static_cast<uint8_t>(pf.dst_slot) : 0xFFu,
+                                      still_valid_commit ? pf.clean_cnt : 0u,
+                                      pf.missing_l2,
+                                      pf.echo_ns,
+                                      pf.echo_rx_ns,
+                                      slot_hash,
+                                      pf.epoch,
+                                      false,
+                                      done_ns);
 
             {
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                 ++impl_->stats_.frames_reconstructed;
-                if (pf.clean_cnt < pf.total_sb) ++impl_->stats_.frames_partial;
+                if (!pf.committed || pf.clean_cnt < pf.total_sb) ++impl_->stats_.frames_partial;
                 if (pf.anchor) ++impl_->stats_.anchors_received;
                 if (impl_->frame_event_ != nullptr) ++impl_->stats_.frame_event_signals;
-                if (sent_c) ++impl_->stats_.ctrl_cs6_sent;
                 impl_->stats_.qos2_cs6_active     = rx_pool.qos2_active();
                 impl_->stats_.last_gpu_recon_us   = gpu_us;
                 impl_->stats_.last_clean_sbs      = pf.clean_cnt;
@@ -1597,10 +1664,13 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             uint16_t clean_cnt = 0u;
             uint16_t missing_l2_cnt = 0u;
             uint32_t dirty_l0 = 0u, dirty_l1 = 0u, dirty_l2 = 0u;
-            // Strict U0-gate + Genealogical Slot Invariant (Gate M9.8):
-            // 1) If U0 is missing for any SB, zero its residual/metadata so U1/U2 never paint colored squares.
-            // 2) An Inter frame may commit to VRAM `dst_slot` and be ACKed in C(t) ONLY IF:
-            //    (a) 100% of SBs are clean, AND (b) every non-intra SB references a genuinely clean valid slot!
+            uint32_t u0_present_cnt = 0u, non_intra_u0_cnt = 0u;
+            // Gate M9.9: Strict U0-gate + Uncompromising Slot Invalidation + OBS KMT Poison Gate:
+            // 1) Missing U0 -> zero is_intra/mv/q and mark Dirty so HLSL copies fallback clean slot (0 colored squares).
+            // 2) Non-All-Intra frame referencing ANY invalid/unclean ref_slot -> NEVER commit to VRAM, IMMEDIATELY
+            //    invalidate dst_slot (since TX already overwrote TX.slot[dst_slot]), NEVER publish to OBS KMT ring,
+            //    and immediately fire urgent C(t) with updated ack_slot_mask + rx_slot_hash16[5].
+            // 3) Any !can_commit_slot (partial frame or 3-in-flight overload) -> immediately invalidate dst_slot & send C(t).
             bool ref_chain_valid = true;
             for (uint32_t sb = 0u; sb < total_sb; ++sb) {
                 const bool u0_ok  = rx_trk.has_layer(sb, SubbandLayer::L0_Base);
@@ -1608,23 +1678,39 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 const bool has_l2 = rx_trk.has_layer(sb, SubbandLayer::L2_Detail);
                 if (!has_l2) ++missing_l2_cnt; // batches without L2 are already marked by ingest_alf()
                 const bool u2_ok  = cur_ref_excl_l2 || has_l2;
+                if (!u1_ok) ++dirty_l1;
+                if (!u2_ok) ++dirty_l2;
                 if (!u0_ok) {
                     ++dirty_l0;
                     cur_sbs[sb].is_intra = 0u;
+                    cur_sbs[sb].ref_slot = static_cast<uint8_t>(prev_clean_slot);
                     std::memset(cur_sbs[sb].mv_diff_qpel, 0, sizeof(cur_sbs[sb].mv_diff_qpel));
                     std::memset(cur_sbs[sb].q, 0, sizeof(cur_sbs[sb].q));
-                }
-                if (!u1_ok) ++dirty_l1;
-                if (!u2_ok) ++dirty_l2;
-                if (u0_ok && u1_ok && u2_ok) {
-                    slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::CleanConfirmed);
-                    ++clean_cnt;
-                    if (!cur_is_anchor && !cur_sbs[sb].is_intra) {
-                        const uint8_t rsl = cur_sbs[sb].ref_slot;
-                        if (rsl >= 5u || !slot_is_clean[rsl]) ref_chain_valid = false;
-                    }
-                } else {
                     slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::Dirty);
+                } else {
+                    ++u0_present_cnt;
+                    if (!cur_sbs[sb].is_intra) {
+                        ++non_intra_u0_cnt;
+                        const uint8_t rsl = cur_sbs[sb].ref_slot;
+                        if (!cur_is_anchor && (rsl >= 5u || !slot_is_clean[rsl])) {
+                            ref_chain_valid = false;
+                        }
+                    }
+                    if (!u1_ok) {
+                        // Zero L1+L2 luma (g=2..15 -> q[64..511]) and L1+L2 chroma (g=17..23 -> q[544..767])
+                        std::memset(&cur_sbs[sb].q[64],  0, (512u - 64u)  * sizeof(int16_t));
+                        std::memset(&cur_sbs[sb].q[544], 0, (768u - 544u) * sizeof(int16_t));
+                    } else if (!u2_ok) {
+                        // Zero L2 luma (g=8..15 -> q[256..511]) and L2 chroma (g=20..23 -> q[640..767])
+                        std::memset(&cur_sbs[sb].q[256], 0, (512u - 256u) * sizeof(int16_t));
+                        std::memset(&cur_sbs[sb].q[640], 0, (768u - 640u) * sizeof(int16_t));
+                    }
+                    if (u1_ok && u2_ok) {
+                        slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::CleanConfirmed);
+                        ++clean_cnt;
+                    } else {
+                        slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::Pending);
+                    }
                 }
             }
 
@@ -1642,13 +1728,32 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 }
             }
             drain_gpu_pending(false);
-            if (gpu_pending.size() >= max_gpu_in_flight) {
-                // GPU overloaded (e.g. two 1080p60 streams on an iGPU): skip this frame's reconstruction instead of
-                // stalling the network thread. Its slot is marked dirty and never acked, so the camera, which only
-                // references acked-clean slots, never predicts from it.
-                for (uint32_t sb = 0u; sb < total_sb; ++sb) {
-                    slot_bank.set_state_direct(int(dst_slot), int(sb), SuperblockCleanState::Dirty);
+
+            const bool frame_fully_clean  = (clean_cnt == total_sb);
+            const bool frame_is_all_intra = cur_is_anchor || (u0_present_cnt == total_sb && non_intra_u0_cnt == 0u);
+
+            // Gate M9.9 Requirement 2.3: NEVER publish a poisoned Inter frame (`!ref_chain_valid`) or a U0/U1-torn Inter
+            // frame (`non_intra_u0_cnt > 0 && (dirty_l0 > 0 || dirty_l1 > 0)`) into the OBS KMT texture ring! Hold the
+            // previous clean KMT frame, unconditionally invalidate `dst_slot`, and fire urgent `C(t)`.
+            if ((!cur_is_anchor && !ref_chain_valid) ||
+                (non_intra_u0_cnt > 0u && (dirty_l0 > 0u || dirty_l1 > 0u))) {
+                (void)invalidate_rx_slot(dst_slot);
+                impl_->tdma_reg_.heartbeat_stream_owner(impl_->cfg_.stream_id, now_ns);
+                (void)send_feedback_ct_v2(cur_frame_id, 0xFFu, 0u, missing_l2_cnt, eff_echo, eff_echo_rx, 0ull, cur_epoch_id, false, now_ns);
+                {
+                    std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                    ++impl_->stats_.frames_partial;
+                    if (!cur_is_anchor && !ref_chain_valid) ++impl_->stats_.frames_poison_rejected;
                 }
+                has_cur_frame = false;
+                return;
+            }
+
+            if (gpu_pending.size() >= max_gpu_in_flight) {
+                // GPU overloaded: drop reconstruction, unconditionally invalidate dst_slot, and send urgent C(t)!
+                (void)invalidate_rx_slot(dst_slot);
+                impl_->tdma_reg_.heartbeat_stream_owner(impl_->cfg_.stream_id, now_ns);
+                (void)send_feedback_ct_v2(cur_frame_id, 0xFFu, 0u, missing_l2_cnt, eff_echo, eff_echo_rx, 0ull, cur_epoch_id, false, now_ns);
                 {
                     std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                     ++impl_->stats_.gpu_overload_drops;
@@ -1656,17 +1761,17 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 has_cur_frame = false;
                 return;
             }
-            const bool frame_fully_clean = (clean_cnt == total_sb);
-            const bool can_commit_slot   = frame_fully_clean && (cur_is_anchor || ref_chain_valid);
+
+            const bool can_commit_slot = frame_fully_clean && (frame_is_all_intra || ref_chain_valid);
+            const uint32_t conceal_slot = prev_clean_slot;
+            const auto clean_mask_snap  = slot_is_clean;
             const int32_t batch_h_px = (impl_->visible_height_ <= 720u) ? 96 : kDefaultBatchHeightPx;
             const uint64_t recon_t0 = mono_qpc_ns();
             uint32_t out_ring = 0u;
-            // Gate M9.8: skip_slot_writeback = !can_commit_slot so partial frames OR frames referencing an
-            // unconfirmed/invalidated ref_slot NEVER overwrite VRAM reference slots or get ACKed as clean!
-            const bool sub_ok = submit_frame_gpu(cur_sbs, &slot_bank, dst_slot, prev_clean_slot,
+            const bool sub_ok = submit_frame_gpu(cur_sbs, &slot_bank, dst_slot, conceal_slot,
                                                  cur_delta_q4, batch_h_px, cur_eff_y_clean,
                                                  cur_ref_excl_l2, true, false, out_ring,
-                                                 !can_commit_slot, slot_is_clean.data());
+                                                 !can_commit_slot, clean_mask_snap.data());
             {
                 const double wall_us = static_cast<double>(mono_qpc_ns() - recon_t0) * 1e-3;
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
@@ -1674,15 +1779,24 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             }
             if (sub_ok) {
                 if (can_commit_slot) {
+                    const uint16_t tag16 = compute_causal_slot_tag16(
+                        cur_frame_id, static_cast<uint8_t>(dst_slot), cur_delta_q4, cur_epoch_id);
                     if (cur_is_anchor && dst_slot == 0u) {
                         slot_is_clean = {true, false, false, false, false};
+                        slot_fid      = {static_cast<int64_t>(cur_frame_id), -1, -1, -1, -1};
+                        slot_hash16   = {tag16, 0u, 0u, 0u, 0u};
                     } else {
                         slot_is_clean[dst_slot] = true;
+                        slot_fid[dst_slot]      = static_cast<int64_t>(cur_frame_id);
+                        slot_hash16[dst_slot]   = tag16;
                     }
                     prev_clean_slot = dst_slot;
+                } else {
+                    // Gate M9.9 Requirement 2.1: TX already overwrote TX.slot[dst_slot], so RX.slot[dst_slot] is NOW STALE!
+                    // Unconditionally invalidate dst_slot and immediately push out-of-band C(t) with bit dst_slot = 0!
+                    (void)invalidate_rx_slot(dst_slot);
+                    (void)send_feedback_ct_v2(cur_frame_id, 0xFFu, 0u, missing_l2_cnt, eff_echo, eff_echo_rx, 0ull, cur_epoch_id, false, now_ns);
                 }
-                // Note: when !can_commit_slot, skip_slot_writeback=true leaves VRAM RX.slot[dst_slot] untouched,
-                // so slot_is_clean[dst_slot] remains unchanged and pf.clean_cnt=0 ensures no false ACK is sent.
                 if (cur_b0_rx_ns != 0ull && now_ns >= cur_b0_rx_ns && qdel_samples_us.size() < 256u) {
                     qdel_samples_us.push_back(static_cast<uint32_t>((now_ns - cur_b0_rx_ns) / 1000ULL));
                 }
@@ -1691,9 +1805,10 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 pf.ack_slot = can_commit_slot ? dst_slot : prev_clean_slot;
                 pf.total_sb = total_sb;
                 pf.width = impl_->width_; pf.vis_h = impl_->visible_height_; pf.ring_gen = cur_ring_gen;
-                pf.clean_cnt = can_commit_slot ? clean_cnt : 0u; pf.missing_l2 = missing_l2_cnt; pf.hold = eff_hold;
+                pf.clean_cnt = clean_cnt; pf.missing_l2 = missing_l2_cnt; pf.hold = eff_hold;
                 pf.echo_ns = eff_echo; pf.echo_rx_ns = eff_echo_rx; pf.b0_rx_ns = cur_b0_rx_ns;
-                pf.anchor = cur_is_anchor; pf.ref_excl_l2 = cur_ref_excl_l2; pf.epoch = cur_epoch_id;
+                pf.anchor = cur_is_anchor; pf.ref_excl_l2 = cur_ref_excl_l2; pf.committed = can_commit_slot;
+                pf.epoch = cur_epoch_id;
                 gpu_pending.push_back(pf);
                 {
                     std::lock_guard<std::mutex> lk(impl_->stats_mu_);
@@ -1701,11 +1816,28 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         std::max<uint32_t>(impl_->stats_.gpu_inflight_max, static_cast<uint32_t>(gpu_pending.size()));
                 }
                 drain_gpu_pending(false);
+            } else {
+                (void)invalidate_rx_slot(dst_slot);
+                (void)send_feedback_ct_v2(cur_frame_id, 0xFFu, 0u, missing_l2_cnt, eff_echo, eff_echo_rx, 0ull, cur_epoch_id, false, now_ns);
             }
             has_cur_frame = false;
         };
 
         auto begin_new_frame = [&](uint32_t fid, uint64_t rx_ns) {
+            if (last_finalized_fid > 0u && fid > last_finalized_fid + 1u) {
+                // 100%-lost frame(s) detected via sequence gap: invalidate any dst_slot announced by ULHI beacons!
+                bool inv_gap = false;
+                for (uint32_t sf = last_finalized_fid + 1u; sf < fid && (sf - last_finalized_fid) <= 16u; ++sf) {
+                    const auto& shm = hello_ring[sf & 15u];
+                    if (shm.valid && shm.fid_lsb == static_cast<uint8_t>(sf & 0xFFu)) {
+                        (void)invalidate_rx_slot(static_cast<uint32_t>(shm.dst_slot % 5u));
+                        inv_gap = true;
+                    }
+                }
+                if (inv_gap) {
+                    (void)send_feedback_ct_v2(last_finalized_fid, 0xFFu, 0u, 0u, cur_echo_tx_ns, cur_echo_rx_ns, 0ull, cur_epoch_id, false, rx_ns);
+                }
+            }
             has_cur_frame   = true;
             cur_frame_id    = fid;
             cur_b0_rx_ns    = 0ull;
@@ -1739,7 +1871,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             const bool is_anc  = (flg & 1u) != 0u;
             if (fid == 1u && is_anc && last_finalized_fid > 1u) {
                 last_finalized_fid = 0u; // Sender restarted cleanly at frame 1
-                prev_clean_slot    = 0u;
+                reset_all_slot_states();
+                hello_ring = {};
             }
             if (fid <= last_finalized_fid) {
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
@@ -1825,6 +1958,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     total_sb  = impl_->sb_cols_ * impl_->sb_rows_;
                     slot_bank = ReferenceSlotBank(int(impl_->width_), int(impl_->aligned_height_));
                     cur_sbs.assign(total_sb, QuantizedSuperblock{});
+                    reset_all_slot_states();
+                    hello_ring = {};
                     {
                         std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                         impl_->stats_.adapter_luid = impl_->adapter_luid_;
@@ -2020,6 +2155,38 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         if (cport != 0u) ctrl_peer.sin_port = htons(cport);
                         apply_pinned_ctrl_port(ctrl_peer);
                         have_peer = true;
+                        // Gate M9.9 Requirement 2.2: 30-byte V2 ULHI carries tx_slot_hash16[0..4] at bytes 20..29.
+                        // Catch 100%-lost frames immediately by checking non-in-flight slots for hash divergence!
+                        if (len >= 30u) {
+                            uint8_t inflight_mask = 0u;
+                            if ((ptr[10] & 0x80u) != 0u) {
+                                inflight_mask |= static_cast<uint8_t>(1u << ((ptr[10] & 0x07u) % 5u));
+                            }
+                            if (has_cur_frame) {
+                                const auto& chm = hello_ring[cur_frame_id & 15u];
+                                const uint32_t c_dst = (chm.valid && chm.fid_lsb == static_cast<uint8_t>(cur_frame_id & 0xFFu))
+                                                           ? static_cast<uint32_t>(chm.dst_slot % 5u)
+                                                           : (cur_is_anchor ? 0u : (((cur_frame_id - 1u) % 4u) + 1u));
+                                inflight_mask |= static_cast<uint8_t>(1u << c_dst);
+                            }
+                            for (const auto& pf : gpu_pending) {
+                                if (pf.committed && pf.dst_slot < 5u) {
+                                    inflight_mask |= static_cast<uint8_t>(1u << pf.dst_slot);
+                                }
+                            }
+                            bool inv_ulhi = false;
+                            for (uint32_t s = 0u; s < 5u; ++s) {
+                                if ((inflight_mask & (1u << s)) != 0u) continue;
+                                const uint16_t tx_h16 = read_u16_le(ptr + 20u + s * 2u);
+                                if (slot_is_clean[s] && tx_h16 != 0u && tx_h16 != slot_hash16[s]) {
+                                    (void)invalidate_rx_slot(s);
+                                    inv_ulhi = true;
+                                }
+                            }
+                            if (inv_ulhi) {
+                                (void)send_feedback_ct_v2(last_finalized_fid, 0xFFu, 0u, 0u, cur_echo_tx_ns, cur_echo_rx_ns, 0ull, cur_epoch_id, false, rx_ns);
+                            }
+                        }
                     } else if (magic == kUllcWakeMagic) {
                         accum_wire_bytes -= len; // Cross-process tally wake: `check_and_send_urgent_tally_c` above did the work
                     } else if (magic == kAlfMagicVer && len <= kAlfMaxDatagramBytes) {

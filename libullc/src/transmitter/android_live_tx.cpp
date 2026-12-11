@@ -298,6 +298,7 @@ struct UllcAndroidLiveTransmitter::Impl {
     };
     std::mutex                                        tx_mu;
     std::condition_variable                           tx_cv;
+    std::condition_variable                           tx_space_cv;
     bool                                              tx_has_job = false;
     EncodedFrameJob                                   tx_job{};
     std::shared_ptr<std::vector<QuantizedSuperblock>> recycle_sbs_ptr;
@@ -315,25 +316,49 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<uint8_t>  last_acked_clean_slot{0u};
     std::atomic<uint8_t>  pending_ack_slot{0u};
     std::atomic<bool>     slot0_acked{false};
+    std::atomic<bool>     has_any_acked_slot{false};
     std::atomic<uint64_t> last_clean_slot_ack_ns{0ull};
     std::array<std::atomic<uint32_t>, 5> slot_owner_fid{};
     std::array<std::atomic<bool>, 5>     slot_clean_acked{};
-    // A LAN receiver acks a frame in a few ms, often before this side has finished the CPU reconstruction of the same
-    // frame. Such an ack is kept here and applied when the reconstruction lands; dropping it left the encoder predicting
-    // from an old anchor. `ack_mu` makes "apply the ack" atomic between the RX thread and the reconstruction.
+    // Gate M9.9: Strict causal slot bank with V2 16-bit causal slot tags (`tx_slot_tag16[0..4]`).
     std::mutex                           ack_mu;
     std::array<uint32_t, 5>              slot_early_ack_fid{};
+    std::array<uint16_t, 5>              tx_slot_tag16{};
+    std::array<uint16_t, 5>              early_ack_tag16{};
+    uint64_t                             last_forced_anchor_ns = 0ull;
     std::atomic<uint64_t>                early_acks{0ull};
+
+    bool recompute_best_acked_slot_locked() noexcept {
+        uint32_t best_fid = 0u;
+        uint8_t  best_sl  = 0u;
+        bool     any      = false;
+        for (uint8_t s = 0u; s < 5u; ++s) {
+            if (slot_clean_acked[s].load(std::memory_order_relaxed)) {
+                const uint32_t f = slot_owner_fid[s].load(std::memory_order_relaxed);
+                if (!any || f >= best_fid) {
+                    best_fid = f;
+                    best_sl  = s;
+                    any      = true;
+                }
+            }
+        }
+        has_any_acked_slot.store(any, std::memory_order_release);
+        if (any) {
+            last_acked_clean_slot.store(best_sl, std::memory_order_release);
+        }
+        return any;
+    }
+
     void apply_slot_ack_locked(uint8_t slot) {
         slot_clean_acked[slot].store(true, std::memory_order_release);
         last_clean_slot_ack_ns.store(mono_ns(), std::memory_order_release);
         if (slot == 0u) {
             slot0_acked.store(true, std::memory_order_release);
-            last_acked_clean_slot.store(0u, std::memory_order_release);
-        } else if (slot == pending_ack_slot.load(std::memory_order_acquire)) {
-            last_acked_clean_slot.store(slot, std::memory_order_release);
+        }
+        if (slot == pending_ack_slot.load(std::memory_order_acquire)) {
             pending_ack_slot.store(0u, std::memory_order_release);
         }
+        (void)recompute_best_acked_slot_locked();
     }
     std::atomic<uint32_t> active_hold_us{0u};
     std::atomic<uint8_t>  active_tally_on_air{1u};
@@ -552,10 +577,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->last_acked_clean_slot.store(0u, std::memory_order_relaxed);
     impl_->pending_ack_slot.store(0u, std::memory_order_relaxed);
     impl_->slot0_acked.store(false, std::memory_order_relaxed);
+    impl_->has_any_acked_slot.store(false, std::memory_order_relaxed);
+    impl_->last_clean_slot_ack_ns.store(now0, std::memory_order_relaxed);
+    impl_->last_forced_anchor_ns = now0;
     for (size_t s = 0u; s < 5u; ++s) {
         impl_->slot_owner_fid[s].store(0u, std::memory_order_relaxed);
         impl_->slot_clean_acked[s].store(false, std::memory_order_relaxed);
         impl_->slot_early_ack_fid[s] = 0u;
+        impl_->tx_slot_tag16[s]      = 0u;
+        impl_->early_ack_tag16[s]    = 0u;
     }
     impl_->early_acks.store(0ull, std::memory_order_relaxed);
 
@@ -704,7 +734,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         } rans_pool;
 
         auto send_ulhi_beacon = [&](uint16_t hold_us, uint8_t slot_byte, uint8_t fid_lsb, uint64_t ts_ns) {
-            uint8_t hello[20]{};
+            uint8_t hello[30]{};
             hello[0]  = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u; // "ULHI"
             hello[4]  = uint8_t(impl_->cfg.stream_id);
             hello[5]  = uint8_t(impl_->cfg.stream_id >> 8u);
@@ -715,6 +745,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             hello[10] = slot_byte;
             hello[11] = fid_lsb;
             for (int k = 0; k < 8; ++k) hello[12 + k] = uint8_t(ts_ns >> (k * 8));
+            // Gate M9.9 V2 10-byte tail: advertise tx_slot_tag16[0..4] so RX detects 100%-lost frames immediately!
+            {
+                std::lock_guard<std::mutex> alk(impl_->ack_mu);
+                for (size_t s = 0u; s < 5u; ++s) {
+                    const uint16_t h16 = impl_->tx_slot_tag16[s];
+                    hello[20u + s * 2u + 0u] = static_cast<uint8_t>(h16 & 0xFFu);
+                    hello[20u + s * 2u + 1u] = static_cast<uint8_t>((h16 >> 8u) & 0xFFu);
+                }
+            }
             (void)tx.send_one(hello, sizeof(hello), 48u);
         };
 
@@ -761,7 +800,38 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                          ? static_cast<uint16_t>((fb.reserved >> 8u) & 0xFFFFu)
                                          : fallback_sbs;
 
-            if (fb.clean_sb_count >= exp_sbs && fb.acked_slot < 5u) {
+            if (fb.has_v2_slot_hashes) {
+                std::lock_guard<std::mutex> alk(impl_->ack_mu);
+                bool newly_confirmed = false;
+                for (uint8_t s = 0u; s < 5u; ++s) {
+                    const bool rx_ok = ((fb.ack_slot_mask & (1u << s)) != 0u) && (fb.rx_slot_hash16[s] != 0u);
+                    const uint16_t my_tag = impl_->tx_slot_tag16[s];
+                    if (rx_ok && my_tag != 0u && fb.rx_slot_hash16[s] == my_tag) {
+                        if (!impl_->slot_clean_acked[s].load(std::memory_order_relaxed)) newly_confirmed = true;
+                        impl_->slot_clean_acked[s].store(true, std::memory_order_release);
+                        if (s == 0u) impl_->slot0_acked.store(true, std::memory_order_release);
+                    } else if (!rx_ok) {
+                        const uint32_t own_f = impl_->slot_owner_fid[s].load(std::memory_order_relaxed);
+                        if (impl_->slot_clean_acked[s].load(std::memory_order_relaxed) &&
+                            (fb.ack_slot_mask == 0u || fb.acked_frame_id >= own_f)) {
+                            impl_->slot_clean_acked[s].store(false, std::memory_order_release);
+                            if (s == 0u) impl_->slot0_acked.store(false, std::memory_order_release);
+                        }
+                    } else {
+                        impl_->early_ack_tag16[s] = fb.rx_slot_hash16[s];
+                    }
+                }
+                if (newly_confirmed) {
+                    impl_->last_clean_slot_ack_ns.store(now_rx, std::memory_order_release);
+                }
+                const bool has_any = impl_->recompute_best_acked_slot_locked();
+                if ((!has_any || fb.ack_slot_mask == 0u) &&
+                    (now_rx > impl_->last_forced_anchor_ns) &&
+                    ((now_rx - impl_->last_forced_anchor_ns) > 45'000'000ULL)) {
+                    impl_->last_forced_anchor_ns = now_rx;
+                    impl_->force_anchor_req.store(true, std::memory_order_release);
+                }
+            } else if (fb.clean_sb_count >= exp_sbs && fb.acked_slot < 5u) {
                 if (fb.acked_frame_id != 0u) {
                     std::lock_guard<std::mutex> alk(impl_->ack_mu);
                     if (impl_->slot_owner_fid[fb.acked_slot].load(std::memory_order_acquire) == fb.acked_frame_id) {
@@ -857,6 +927,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
                 job = std::move(impl_->tx_job);
                 impl_->tx_has_job = false;
+                lk.unlock();
+                impl_->tx_space_cv.notify_one();
             }
             std::span<const QuantizedSuperblock> job_sbs;
 #if defined(__ANDROID__)
@@ -1288,6 +1360,18 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
 
+            // Gate M9.9: Wait briefly if tx_thread has not popped the previous EncodedFrameJob yet, so we NEVER
+            // overwrite TX.slot[dst_slot] on the GPU and then silently discard the previous frame's network job!
+            // While waiting here, Camera2's 1-slot AHB mailbox automatically coalesces to the freshest sensor frame.
+            {
+                std::unique_lock<std::mutex> tlk(impl_->tx_mu);
+                if (impl_->tx_has_job) {
+                    impl_->tx_space_cv.wait_for(tlk, std::chrono::milliseconds(12), [&]() {
+                        return !impl_->tx_has_job || !impl_->running.load(std::memory_order_acquire);
+                    });
+                }
+            }
+
             int enc_slot_idx = -1;
             bool use_direct_cam = false;
             bool use_ahb = false;
@@ -1385,12 +1469,20 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     TOTAL_SB = SB_COLS * SB_ROWS;
                 }
                 reset_slots();
-                impl_->slot0_acked.store(false, std::memory_order_release);
-                impl_->last_acked_clean_slot.store(0u, std::memory_order_release);
-                impl_->pending_ack_slot.store(0u, std::memory_order_release);
-                for (size_t s = 0u; s < 5u; ++s) {
-                    impl_->slot_owner_fid[s].store(0u, std::memory_order_release);
-                    impl_->slot_clean_acked[s].store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> alk(impl_->ack_mu);
+                    impl_->slot0_acked.store(false, std::memory_order_release);
+                    impl_->has_any_acked_slot.store(false, std::memory_order_release);
+                    impl_->last_acked_clean_slot.store(0u, std::memory_order_release);
+                    impl_->pending_ack_slot.store(0u, std::memory_order_release);
+                    impl_->last_clean_slot_ack_ns.store(mono_ns(), std::memory_order_release);
+                    for (size_t s = 0u; s < 5u; ++s) {
+                        impl_->slot_owner_fid[s].store(0u, std::memory_order_release);
+                        impl_->slot_clean_acked[s].store(false, std::memory_order_release);
+                        impl_->slot_early_ack_fid[s] = 0u;
+                        impl_->tx_slot_tag16[s]      = 0u;
+                        impl_->early_ack_tag16[s]    = 0u;
+                    }
                 }
             }
 
@@ -1458,59 +1550,63 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 (void)impl_->whip_gate.step_and_can_lock_anchor(impl_->last_omega_deg_s);
             }
 
-            const bool explicit_anchor  = impl_->force_anchor_req.exchange(false, std::memory_order_acq_rel);
-            const uint64_t last_ack_ns  = impl_->last_clean_slot_ack_ns.load(std::memory_order_acquire);
-            const bool ack_stalled      = (last_ack_ns != 0ull) && (t0 > last_ack_ns) &&
-                                          ((t0 - last_ack_ns) > 250'000'000ULL) && ((fid % 15u) == 0u);
-            const bool need_init_anchor = explicit_anchor || (fid == 1u) || ack_stalled ||
-                                          (!impl_->slot0_acked.load(std::memory_order_acquire) && (fid % 15u == 0u));
-            const bool is_anchor = need_init_anchor;
-            const uint32_t prev_slot = is_anchor
-                                           ? 0u
-                                           : static_cast<uint32_t>(impl_->last_acked_clean_slot.load(std::memory_order_acquire));
-            uint32_t dst_slot = 0u;
-            bool is_ref_candidate = is_anchor;
-            if (!is_anchor) {
-                uint8_t pend = impl_->pending_ack_slot.load(std::memory_order_acquire);
-                if (pend != 0u && (t0 - pending_ack_sent_ns) > 90'000'000ULL) {
-                    pend = 0u;
-                    impl_->pending_ack_slot.store(0u, std::memory_order_release);
-                }
-                if (pend == 0u) {
-                    do {
-                        ring_slot = (ring_slot % 4u) + 1u;
-                    } while (ring_slot == prev_slot || ring_slot == prev_dst_slot);
-                    dst_slot = ring_slot;
-                    is_ref_candidate = true;
-                    pending_ack_sent_ns = t0;
-                    {
-                        std::lock_guard<std::mutex> alk(impl_->ack_mu);
-                        impl_->slot_owner_fid[dst_slot].store(0u, std::memory_order_release);
-                        impl_->slot_clean_acked[dst_slot].store(false, std::memory_order_release);
-                        impl_->slot_early_ack_fid[dst_slot] = 0u;
-                    }
-                    impl_->pending_ack_slot.store(static_cast<uint8_t>(dst_slot), std::memory_order_release);
-                } else {
-                    do {
-                        ring_slot = (ring_slot % 4u) + 1u;
-                    } while (ring_slot == prev_slot || ring_slot == pend || ring_slot == prev_dst_slot);
-                    dst_slot = ring_slot;
-                    is_ref_candidate = false;
-                    {
-                        std::lock_guard<std::mutex> alk(impl_->ack_mu);
-                        impl_->slot_owner_fid[dst_slot].store(0u, std::memory_order_release);
-                        impl_->slot_clean_acked[dst_slot].store(false, std::memory_order_release);
-                        impl_->slot_early_ack_fid[dst_slot] = 0u;
-                    }
-                }
-            } else {
+            const bool explicit_anchor = impl_->force_anchor_req.exchange(false, std::memory_order_acq_rel);
+            bool       is_anchor       = false;
+            uint32_t   prev_slot       = 0u;
+            uint32_t   dst_slot        = 0u;
+            bool       is_ref_candidate = true;
+            const uint16_t next_tag_seed_ep = cur_ep;
+            (void)pending_ack_sent_ns;
+            (void)prev_dst_slot;
+            {
                 std::lock_guard<std::mutex> alk(impl_->ack_mu);
-                impl_->slot_owner_fid[0].store(0u, std::memory_order_release);
-                impl_->slot_clean_acked[0].store(false, std::memory_order_release);
-                impl_->slot_early_ack_fid[0] = 0u;
-                impl_->pending_ack_slot.store(0u, std::memory_order_release);
+                const bool has_any = impl_->recompute_best_acked_slot_locked();
+                const uint64_t last_ack_ns = impl_->last_clean_slot_ack_ns.load(std::memory_order_relaxed);
+                const bool ack_stalled = (last_ack_ns != 0ull) && (t0 > last_ack_ns) &&
+                                         ((t0 - last_ack_ns) > 150'000'000ULL) &&
+                                         ((t0 - impl_->last_forced_anchor_ns) > 150'000'000ULL);
+                const bool uninit_retry = !has_any && (fid > 1u) &&
+                                          ((t0 - impl_->last_forced_anchor_ns) > 80'000'000ULL);
+                is_anchor = explicit_anchor || (fid == 1u) || ack_stalled || uninit_retry;
+                if (is_anchor) {
+                    impl_->last_forced_anchor_ns = t0;
+                    prev_slot = 0u;
+                    dst_slot  = 0u;
+                    for (size_t s = 0u; s < 5u; ++s) {
+                        impl_->slot_owner_fid[s].store(0u, std::memory_order_release);
+                        impl_->slot_clean_acked[s].store(false, std::memory_order_release);
+                        impl_->slot_early_ack_fid[s] = 0u;
+                        impl_->tx_slot_tag16[s]      = 0u;
+                        impl_->early_ack_tag16[s]    = 0u;
+                    }
+                    impl_->slot0_acked.store(false, std::memory_order_release);
+                    impl_->has_any_acked_slot.store(false, std::memory_order_release);
+                    impl_->pending_ack_slot.store(0u, std::memory_order_release);
+                } else {
+                    // STRICT CAUSAL RULE: ref_slot (`prev_slot`) is ONLY ever a confirmed slot (`has_any == true`),
+                    // or slot 0 during the < 80 ms startup RTT window while fid==1's Anchor C(t) is still in flight.
+                    prev_slot = has_any ? static_cast<uint32_t>(impl_->last_acked_clean_slot.load(std::memory_order_relaxed)) : 0u;
+                    // Pick oldest non-pinned slot in 1..4 (NEVER overwriting prev_slot or slot 0!)
+                    uint32_t best_cand  = 0u;
+                    uint32_t oldest_fid = 0xFFFFFFFFu;
+                    for (uint32_t step = 0u; step < 4u; ++step) {
+                        const uint32_t cand = ((ring_slot + step) % 4u) + 1u;
+                        if (cand == prev_slot) continue;
+                        const uint32_t cf = impl_->slot_owner_fid[cand].load(std::memory_order_relaxed);
+                        if (best_cand == 0u || cf < oldest_fid) {
+                            oldest_fid = cf;
+                            best_cand  = cand;
+                        }
+                    }
+                    dst_slot  = (best_cand != 0u) ? best_cand : ((prev_slot == 1u) ? 2u : 1u);
+                    ring_slot = dst_slot;
+                    impl_->slot_owner_fid[dst_slot].store(0u, std::memory_order_release);
+                    impl_->slot_clean_acked[dst_slot].store(false, std::memory_order_release);
+                    impl_->slot_early_ack_fid[dst_slot] = 0u;
+                    impl_->tx_slot_tag16[dst_slot]      = 0u;
+                    impl_->early_ack_tag16[dst_slot]    = 0u;
+                }
             }
-            prev_dst_slot = dst_slot;
 
             // Gate M9.6: 2-row Rolling Refresh sweep (68 / 2 = 34 frames = 0.56 s @ 60 fps, low U0 overhead)
             const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
@@ -1563,11 +1659,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
                 impl_->tx_cv.notify_one();
             };
-            // The slot now belongs to this frame: an ACK that names `fid` confirms it.
+            // The slot now belongs to this frame: an ACK matching its causal `tag16` (or V1 `fid`) confirms it.
             auto publish_slot_owner = [&]() {
+                const uint16_t tag16 = compute_causal_slot_tag16(
+                    fid, static_cast<uint8_t>(dst_slot), static_cast<uint8_t>(next_tag_seed_ep));
                 std::lock_guard<std::mutex> alk(impl_->ack_mu);
                 impl_->slot_owner_fid[dst_slot].store(fid, std::memory_order_release);
-                if (impl_->slot_early_ack_fid[dst_slot] == fid) {
+                impl_->tx_slot_tag16[dst_slot] = tag16;
+                if ((impl_->early_ack_tag16[dst_slot] != 0u && impl_->early_ack_tag16[dst_slot] == tag16) ||
+                    impl_->slot_early_ack_fid[dst_slot] == fid) {
                     impl_->apply_slot_ack_locked(static_cast<uint8_t>(dst_slot));
                     ++impl_->early_acks;
                 }
@@ -2014,6 +2114,7 @@ void UllcAndroidLiveTransmitter::stop() {
     impl_->in_cv.notify_all();
     impl_->in_direct_done_cv.notify_all();
     impl_->tx_cv.notify_all();
+    impl_->tx_space_cv.notify_all();
     if (impl_->gyro_thread.joinable()) impl_->gyro_thread.join();
     if (impl_->enc_thread.joinable()) impl_->enc_thread.join();
     if (impl_->tx_thread.joinable()) impl_->tx_thread.join();

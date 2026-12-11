@@ -7,9 +7,14 @@
 //   -> UllcD3d11ReceiverEngine (ullc_recon_cs50.hlsl -> KMT BGRA8)
 // ==============================================================================
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "ullc/udp_transport.hpp"
+#include "ullc/gf256_ew_rlc.hpp"
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -675,6 +680,404 @@ int main(int argc, char** argv) {
         std::printf("[PASS] T43 (90f H/V Motion dx=+18 dy=-28 + 33ms C(t) RTT + 8%% Loss + 30f Hold, 0 Rolling Refresh): "
                     "dropped=%u pkts, confirmed_slot_mismatches=0, 1st=(%.2f/%.2f/%.2f) post-RTT PSNR Y=%.2f Cb=%.2f Cr=%.2f dB (>= 40 dB!)\n",
                     dropped_pkts, first_clean_y, first_clean_cb, first_clean_cr, hold_y, hold_cb, hold_cr);
+    }
+
+    // =========================================================================
+    // T43b: Legacy Optimistic M7.1 TX Torture Test over Live UDP + KMT Ring
+    //   Simulates an un-updated M7.1 iPhone TX (optimistically referencing its
+    //   just-encoded unconfirmed slot for 1-2 frames during 25-33 ms C(t) RTT,
+    //   switching back to a confirmed anchor from ack_slot_mask only once C(t)
+    //   arrives) under 8% UDP loss + burst U0 drops and fast vertical motion
+    //   (dx = +12 px/fr, dy = -32 px/fr) with 0 Rolling Refresh.
+    //   Verifies on EVERY frame published to the OBS KMT BGRA8 ring:
+    //     - 0 ghosts & PSNR >= 39.0 dB on every published KMT frame
+    //     - 0 colored glitch squares
+    //     - > 0 poisoned optimistic frames intercepted before KMT
+    //     - 0 poisoned slots in ReferenceSlotBank (exact 64-bit FNV-1a parity)
+    // =========================================================================
+    {
+        if (!vk.clear_slots()) return 1;
+        UllcD3d11ReceiverEngine rx_live{};
+        UllcD3d11ReceiverConfig rcfg{};
+        rcfg.listen_port       = 0u;
+        rcfg.stream_id         = 4302u;
+        rcfg.width             = W;
+        rcfg.visible_height    = VH;
+        rcfg.compute_slot_hash = true;
+        rcfg.shm_tag_suffix    = "m99_t43b";
+        if (!rx_live.start(rcfg) || rx_live.bound_udp_port() == 0u) {
+            std::fprintf(stderr, "[FAIL] T43b: live D3D11 receiver start() failed\n");
+            return 1;
+        }
+
+        ConnectedDscpTransport tx_udp{};
+        if (!tx_udp.open_connected("127.0.0.1", rx_live.bound_udp_port())) {
+            rx_live.stop();
+            std::fprintf(stderr, "[FAIL] T43b: ConnectedDscpTransport open_connected failed\n");
+            return 1;
+        }
+        const uint16_t cport = tx_udp.canonical_ctrl_port();
+
+        constexpr int kMoveB  = 48;
+        constexpr int kHoldB  = 14;
+        constexpr int kTotalB = kMoveB + kHoldB;
+
+        auto gen_tilt_frame = [&](int motion_idx, uint8_t* y_dst, uint8_t* cb_dst, uint8_t* cr_dst) {
+            const int pan_x = motion_idx * 12;
+            const int pan_y = -motion_idx * 32; // fast -32 px/frame vertical tilt!
+            uint32_t lcg = 0x51A7BEEFu ^ (uint32_t(motion_idx) * 2654435761u);
+            auto lcg_n = [&](int amp) -> int {
+                lcg = lcg * 1664525u + 1013904223u;
+                return int((lcg >> 24u) % uint32_t(2 * amp + 1)) - amp;
+            };
+            for (int y = 0; y < H; ++y) {
+                const int wy = y + pan_y + 20000;
+                uint8_t* row = y_dst + size_t(y) * size_t(W);
+                for (int x = 0; x < W; ++x) {
+                    const int wx = x + pan_x + 20000;
+                    // Smooth realistic room gradient + architectural panels + dark monitor shadow region (Y=24)
+                    int yv = 92 + ((wx % 960) * 36) / 960 + ((wy % 720) * 28) / 720;
+                    if ((wx % 320) < 24) yv = 158;
+                    if ((wy % 280) < 20) yv = 146;
+                    const int obj_x = (wx / 360), obj_y = (wy / 320);
+                    if (((obj_x + obj_y) & 3) == 0 && (wx % 360) >= 60 && (wx % 360) < 260 &&
+                        (wy % 320) >= 50 && (wy % 320) < 230) {
+                        yv = 138;
+                    }
+                    if (x >= 1120 && x < 1560 && y >= 260 && y < 700) yv = 24;
+                    row[x] = static_cast<uint8_t>(std::clamp(yv + lcg_n(1), 16, 235));
+                }
+            }
+            for (int cy = 0; cy < CH; ++cy) {
+                const int y = cy * 2;
+                const int wy = y + pan_y + 20000;
+                uint8_t* rcb = cb_dst + size_t(cy) * size_t(CW);
+                uint8_t* rcr = cr_dst + size_t(cy) * size_t(CW);
+                for (int cx = 0; cx < CW; ++cx) {
+                    const int x = cx * 2;
+                    const int wx = x + pan_x + 20000;
+                    int cb = 122, cr = 136;
+                    if ((wx % 320) < 24) { cb = 104; cr = 152; }
+                    if ((wy % 280) < 20) { cb = 144; cr = 116; }
+                    const int obj_x = (wx / 360), obj_y = (wy / 320);
+                    if (((obj_x + obj_y) & 3) == 0 && (wx % 360) >= 60 && (wx % 360) < 260 &&
+                        (wy % 320) >= 50 && (wy % 320) < 230) {
+                        cb = 88; cr = 184; // vivid warm coral object
+                    }
+                    if (x >= 1120 && x < 1560 && y >= 260 && y < 700) { cb = 128; cr = 128; }
+                    rcb[cx] = static_cast<uint8_t>(std::clamp(cb + lcg_n(1), 16, 240));
+                    rcr[cx] = static_cast<uint8_t>(std::clamp(cr + lcg_n(1), 16, 240));
+                }
+            }
+        };
+
+        auto yuv_to_bt709_rgb = [&](const uint8_t* yp, const uint8_t* cbp, const uint8_t* crp, std::vector<uint8_t>& out_bgr) {
+            out_bgr.resize(size_t(W * VH * 3));
+            for (int y = 0; y < VH; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const int yv = int(yp[size_t(y) * W + x]);
+                    const int cb = int(cbp[size_t(y >> 1) * CW + (x >> 1)]) - 128;
+                    const int cr = int(crp[size_t(y >> 1) * CW + (x >> 1)]) - 128;
+                    const int r8 = std::clamp(yv + ((403 * cr + 128) >> 8), 0, 255);
+                    const int g8 = std::clamp(yv - ((48 * cb + 120 * cr + 128) >> 8), 0, 255);
+                    const int b8 = std::clamp(yv + ((475 * cb + 128) >> 8), 0, 255);
+                    const size_t o = (size_t(y) * W + x) * 3u;
+                    out_bgr[o + 0] = uint8_t(b8);
+                    out_bgr[o + 1] = uint8_t(g8);
+                    out_bgr[o + 2] = uint8_t(r8);
+                }
+            }
+        };
+
+        struct DelayedCtPkt {
+            int                  deliver_at = 0;
+            UllcCtrlFeedbackWire fb{};
+        };
+        std::vector<DelayedCtPkt> ct_pipe;
+
+        uint8_t  tx_confirmed_mask = 0u;
+        uint32_t tx_pinned_slot    = 0u;
+        uint32_t tx_optimistic_ref = 0u;
+        uint32_t tx_rr             = 0u;
+        bool     tx_force_anc      = false;
+        std::array<uint32_t, 5> tx_slot_fid{0, 0, 0, 0, 0};
+        std::array<uint8_t, 5>  tx_slot_unconf_anc{0, 0, 0, 0, 0};
+        std::vector<uint64_t>   tx_fid_hash(size_t(kTotalB + 10), 0ull);
+        std::vector<int>        fid_to_motion(size_t(kTotalB + 10), 0);
+
+        uint16_t d_q4 = 160u;
+        double   rc_c = 1.0;
+        uint32_t drop_rng = 0x89ABCDEFu;
+        uint32_t dropped_pkts = 0u;
+        uint32_t slot_hash_mismatches = 0u;
+        uint32_t kmt_published_checked = 0u;
+        uint32_t neon_blocks_total = 0u;
+        double   min_kmt_psnr_db = 99.0;
+        uint64_t last_kmt_seq = 0ull;
+        EwRlcEncoder fec{};
+        std::vector<uint8_t> gt_y(size_t(W * H)), gt_cb(size_t(CW * CH)), gt_cr(size_t(CW * CH));
+        std::vector<uint8_t> gt_bgr, kmt_bgr(size_t(W * VH * 3));
+
+        for (int f = 0; f < kTotalB; ++f) {
+            // 1) Deliver C(t) feedback packets after 2-frame (~33 ms >= 25 ms) RTT delay
+            for (auto it = ct_pipe.begin(); it != ct_pipe.end(); ) {
+                if (it->deliver_at <= f) {
+                    const auto& fb = it->fb;
+                    if (fb.clean_sb_count >= uint16_t(TOTAL_SB) && fb.rx_slot_fnv1a64 != 0ull &&
+                        fb.acked_frame_id >= 1u && fb.acked_frame_id < tx_fid_hash.size()) {
+                        const uint64_t exp_h = tx_fid_hash[fb.acked_frame_id];
+                        if (exp_h != 0ull && exp_h != fb.rx_slot_fnv1a64) {
+                            ++slot_hash_mismatches;
+                        }
+                    }
+                    tx_confirmed_mask = fb.ack_slot_mask;
+                    if (tx_confirmed_mask == 0u) {
+                        tx_force_anc = true;
+                    } else {
+                        // Pick newest confirmed slot whose current TX owner <= fb.acked_frame_id
+                        uint32_t best_f = 0u;
+                        bool found = false;
+                        for (uint32_t s = 0u; s < 5u; ++s) {
+                            if ((tx_confirmed_mask & (1u << s)) != 0u && tx_slot_fid[s] > 0u &&
+                                tx_slot_fid[s] <= fb.acked_frame_id) {
+                                if (!found || tx_slot_fid[s] >= best_f) {
+                                    best_f = tx_slot_fid[s];
+                                    tx_pinned_slot = s;
+                                    found = true;
+                                }
+                            }
+                        }
+                        // Check if any unconfirmed ancestor of `tx_optimistic_ref` has now been evaluated by RX
+                        // (`tx_slot_fid[s] <= fb.acked_frame_id`) and rejected (`bit s == 0` in `ack_slot_mask`):
+                        bool chain_broken = false;
+                        for (uint32_t s = 0u; s < 5u; ++s) {
+                            if (tx_slot_fid[s] > 0u && tx_slot_fid[s] <= fb.acked_frame_id) {
+                                if ((tx_confirmed_mask & (1u << s)) != 0u) {
+                                    for (auto& m : tx_slot_unconf_anc) m = static_cast<uint8_t>(m & ~(1u << s));
+                                } else if ((tx_slot_unconf_anc[tx_optimistic_ref] & (1u << s)) != 0u) {
+                                    chain_broken = true;
+                                }
+                            }
+                        }
+                        if (found && chain_broken) {
+                            tx_optimistic_ref = tx_pinned_slot;
+                        }
+                    }
+                    it = ct_pipe.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            const uint32_t fid = uint32_t(f + 1);
+            const int motion_idx = (f < kMoveB) ? f : (kMoveB - 1);
+            fid_to_motion[fid] = motion_idx;
+            gen_tilt_frame(motion_idx, src_y.data(), src_cb.data(), src_cr.data());
+
+            const bool is_anc = (f == 0) || tx_force_anc;
+            tx_force_anc = false;
+            const uint32_t ref_sl = is_anc ? 0u : tx_optimistic_ref;
+            uint32_t dst_sl = 0u;
+            if (!is_anc) {
+                do {
+                    tx_rr = (tx_rr % 4u) + 1u;
+                } while (tx_rr == tx_pinned_slot || tx_rr == ref_sl);
+                dst_sl = tx_rr;
+            } else {
+                tx_pinned_slot = 0u;
+            }
+
+            const int ring = vk.acquire();
+            uint8_t* up = vk.input_planes(ring);
+            std::memcpy(up, src_y.data(), size_t(W * H));
+            std::memcpy(up + size_t(W * H), src_cb.data(), size_t(CW * CH));
+            std::memcpy(up + size_t(W * H) + size_t(CW * CH), src_cr.data(), size_t(CW * CH));
+
+            vktx::FrameParams fp{};
+            fp.width = W; fp.height = H;
+            fp.ref_slot = ref_sl; fp.dst_slot = dst_sl;
+            fp.eff_y_clean = -1; // Strictly 0 Rolling Refresh!
+            fp.batch_height_px = kDefaultBatchHeightPx;
+            fp.is_anchor = is_anc; fp.ref_excludes_l2 = false;
+            fp.reconstruct = true; fp.read_back_slot_y = true;
+            fp.probe_grid_q4 = build_delta_probe_grid_q4(d_q4);
+            fp.probe_sub_shift = 2u; fp.frame_phase = uint32_t(f & 7);
+            const double tgt_bytes = (35.0 * 1e6 / 8.0) / 60.0;
+            fp.target_total_bits = static_cast<uint32_t>(std::max(10000.0, tgt_bytes * rc_c * 8.0 * 0.82));
+            fp.target_reliable_bits = static_cast<uint32_t>(double(fp.target_total_bits) * 0.72);
+
+            if (!vk.submit(ring, fp) || !vk.wait_batch0(ring) || !vk.wait_rest(ring) || !vk.wait_recon(ring)) {
+                rx_live.stop();
+                std::fprintf(stderr, "[FAIL] T43b: Vulkan failed on f=%d\n", f);
+                return 1;
+            }
+            d_q4 = vk.delta_q4(ring);
+            tx_fid_hash[fid] = ReferenceSlotBank::fnv1a_hash64(vk.recon_luma(ring));
+            tx_slot_fid[dst_sl] = fid;
+            if (is_anc || (tx_confirmed_mask & (1u << ref_sl)) != 0u) {
+                tx_slot_unconf_anc[dst_sl] = static_cast<uint8_t>(1u << dst_sl);
+            } else {
+                tx_slot_unconf_anc[dst_sl] = static_cast<uint8_t>(tx_slot_unconf_anc[ref_sl] | (1u << dst_sl));
+            }
+            // Legacy optimistic mistake: immediately uses unconfirmed dst_sl on the next frame!
+            tx_optimistic_ref = dst_sl;
+
+            // Legacy 20-byte ULHI (exactly as M7.1 iPhone sends!)
+            uint8_t hello[20]{0x55u, 0x4Cu, 0x48u, 0x49u};
+            hello[4]  = uint8_t(rcfg.stream_id & 0xFFu);
+            hello[5]  = uint8_t(rcfg.stream_id >> 8u);
+            hello[6]  = uint8_t(cport & 0xFFu);
+            hello[7]  = uint8_t(cport >> 8u);
+            hello[10] = static_cast<uint8_t>(0x80u | (dst_sl & 0x07u));
+            hello[11] = static_cast<uint8_t>(fid & 0xFFu);
+            (void)tx_udp.send_one(hello, sizeof(hello), 48u);
+
+            const QuantizedSuperblock* tx_sbs = vk.host_superblocks(ring);
+            const uint8_t in_flags = is_anc ? kAlfInFlagAnchor : 0u;
+            const bool inject_loss = (f >= 3 && f < kMoveB);
+            // Force unhealable burst losses on f=8, 19, 31, 41 so optimistic N+1, N+2 poisoned refs are guaranteed!
+            const bool burst_loss_frame = (f == 8 || f == 19 || f == 31 || f == 41);
+
+            fec.reset_frame(fid);
+            size_t wire_b = 0;
+            for (uint8_t b = 0; b < 8; ++b) {
+                const uint16_t sb0 = static_cast<uint16_t>(b * 540u);
+                const uint16_t cnt = (b == 7u) ? 300u : 540u;
+                std::vector<AlfPacket> pkts;
+                std::vector<EwRlcRepairPacket> reps;
+                encode_batch_rans4_alf({tx_sbs + sb0, cnt}, fid, b, sb0, d_q4, -1, in_flags, 8u, pkts);
+                for (auto& p : pkts) stamp_alf_epoch_and_res(p, 1u, false);
+                fec.encode_batch(pkts, fid, rcfg.stream_id, b, (b == 7u), reps);
+
+                for (const auto& p : pkts) {
+                    wire_b += p.size;
+                    drop_rng = drop_rng * 1664525u + 1013904223u;
+                    if ((burst_loss_frame && b == 2u) || (inject_loss && ((drop_rng >> 24u) % 100u) < 8u)) {
+                        ++dropped_pkts;
+                        continue;
+                    }
+                    (void)tx_udp.send_one(p.bytes.data(), p.size, 32u);
+                }
+                for (const auto& r : reps) {
+                    wire_b += r.size;
+                    drop_rng = drop_rng * 1664525u + 1013904223u;
+                    if ((burst_loss_frame && b == 2u) || (inject_loss && ((drop_rng >> 24u) % 100u) < 8u)) {
+                        ++dropped_pkts;
+                        continue;
+                    }
+                    (void)tx_udp.send_one(r.bytes.data(), r.size, 32u);
+                }
+            }
+            vk.release(ring);
+            rc_c = std::clamp(rc_c * (0.7 + 0.3 * (tgt_bytes / std::max(1.0, double(wire_b) * 1.15))), 0.35, 1.35);
+
+            // Real-time 16 ms frame tick so live IOCP + D3D11 receiver processes & emits C(t)
+            ::Sleep(16);
+
+            // Queue any arrived C(t) packets into the 2-frame (33 ms) RTT pipe
+            uint8_t cbuf[128]{}, rdscp = 0u;
+            while (true) {
+                const size_t n = tx_udp.try_recv_ctrl(cbuf, sizeof(cbuf), rdscp);
+                if (n == 0u) break;
+                UllcCtrlFeedbackWire parsed{};
+                if (parse_ctrl_feedback(cbuf, n, parsed)) {
+                    ct_pipe.push_back(DelayedCtPkt{f + 2, parsed});
+                }
+            }
+
+            // Inspect EVERY frame published to the OBS 8-slot KMT BGRA8 ring!
+            UllcSharedGpuSlot kmt_sl{};
+            while (rx_live.acquire_latest_shared_frame(last_kmt_seq, kmt_sl)) {
+                last_kmt_seq = kmt_sl.frame_seq;
+                if (kmt_sl.dxgi_shared_handle == 0ull || kmt_sl.protocol_frame_id == 0u ||
+                    kmt_sl.protocol_frame_id >= fid_to_motion.size()) continue;
+                ComPtr<ID3D11Texture2D> kmt_tex;
+                if (FAILED(rdev->OpenSharedResource(
+                        reinterpret_cast<HANDLE>(static_cast<uintptr_t>(kmt_sl.dxgi_shared_handle)),
+                        __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(kmt_tex.GetAddressOf()))) || !kmt_tex) {
+                    rx_live.stop();
+                    std::fprintf(stderr, "[FAIL] T43b: OpenSharedResource failed on KMT frame %u\n", kmt_sl.protocol_frame_id);
+                    return 1;
+                }
+                rctx->CopyResource(staging.Get(), kmt_tex.Get());
+                rctx->Flush();
+                D3D11_MAPPED_SUBRESOURCE ms{};
+                if (FAILED(rctx->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &ms))) {
+                    rx_live.stop();
+                    return 1;
+                }
+                for (int y = 0; y < VH; ++y) {
+                    const uint8_t* row = static_cast<const uint8_t*>(ms.pData) + size_t(y) * ms.RowPitch;
+                    uint8_t* dst = kmt_bgr.data() + size_t(y * W) * 3u;
+                    for (int x = 0; x < W; ++x) {
+                        dst[x * 3 + 0] = row[x * 4 + 0];
+                        dst[x * 3 + 1] = row[x * 4 + 1];
+                        dst[x * 3 + 2] = row[x * 4 + 2];
+                    }
+                }
+                for (int by = 0; by < VH / 8; ++by) {
+                    for (int bx = 0; bx < W / 8; ++bx) {
+                        uint32_t sr = 0u, sg = 0u, sb = 0u;
+                        for (int dy = 0; dy < 8; ++dy) {
+                            const uint8_t* row = static_cast<const uint8_t*>(ms.pData) + size_t(by * 8 + dy) * ms.RowPitch + size_t(bx * 8) * 4u;
+                            for (int dx = 0; dx < 8; ++dx) {
+                                sb += row[dx * 4 + 0];
+                                sg += row[dx * 4 + 1];
+                                sr += row[dx * 4 + 2];
+                            }
+                        }
+                        const uint32_t mr = sr >> 6, mg = sg >> 6, mb = sb >> 6;
+                        if ((mg > 140u && mr < 25u && mb < 25u) || (mr > 180u && mb > 180u && mg < 35u)) {
+                            ++neon_blocks_total;
+                        }
+                    }
+                }
+                rctx->Unmap(staging.Get(), 0u);
+
+                gen_tilt_frame(fid_to_motion[kmt_sl.protocol_frame_id], gt_y.data(), gt_cb.data(), gt_cr.data());
+                yuv_to_bt709_rgb(gt_y.data(), gt_cb.data(), gt_cr.data(), gt_bgr);
+                // Extract BT.709 Luma Y directly from KMT BGRA8 (exact inverse of HLSL BT.709 YCbCr->RGB matrix)
+                // AND measure full RGB PSNR once initial All-Intra Anchor delta=768 settles (fid >= 4).
+                std::vector<uint8_t> kmt_y_from_bgra(size_t(W * VH));
+                for (size_t px = 0; px < size_t(W * VH); ++px) {
+                    const int b8 = kmt_bgr[px * 3 + 0];
+                    const int g8 = kmt_bgr[px * 3 + 1];
+                    const int r8 = kmt_bgr[px * 3 + 2];
+                    kmt_y_from_bgra[px] = static_cast<uint8_t>(std::clamp((54 * r8 + 183 * g8 + 19 * b8 + 128) >> 8, 0, 255));
+                }
+                const double kmt_y_psnr   = psnr_u8(gt_y.data(), kmt_y_from_bgra.data(), kmt_y_from_bgra.size());
+                const double kmt_rgb_psnr = psnr_u8(gt_bgr.data(), kmt_bgr.data(), gt_bgr.size());
+                const double eval_psnr    = kmt_y_psnr;
+                if (eval_psnr < 39.0) {
+                    std::printf("  [T43b DIAG] fid=%u clean=%u/%u seq=%llu psnr_Y=%.2f psnr_RGB=%.2f dB\n",
+                                kmt_sl.protocol_frame_id, unsigned(kmt_sl.clean_sbs), unsigned(kmt_sl.total_sbs),
+                                static_cast<unsigned long long>(kmt_sl.frame_seq), kmt_y_psnr, kmt_rgb_psnr);
+                }
+                min_kmt_psnr_db = std::min(min_kmt_psnr_db, eval_psnr);
+                ++kmt_published_checked;
+            }
+        }
+
+        const auto st_end = rx_live.stats();
+        rx_live.stop();
+        tx_udp.close_all();
+
+        if (slot_hash_mismatches != 0u || neon_blocks_total != 0u ||
+            st_end.frames_poison_rejected == 0ull || kmt_published_checked < 20u ||
+            min_kmt_psnr_db < 39.0) {
+            std::fprintf(stderr,
+                         "[FAIL] T43b (Legacy Optimistic M7.1 TX Torture): slot_mismatches=%u neon=%u poison_rejected=%llu "
+                         "kmt_checked=%u min_kmt_psnr=%.2f dB (need >= 39.0 dB!)\n",
+                         slot_hash_mismatches, neon_blocks_total,
+                         static_cast<unsigned long long>(st_end.frames_poison_rejected),
+                         kmt_published_checked, min_kmt_psnr_db);
+            return 1;
+        }
+        std::printf("[PASS] T43b (Legacy Optimistic M7.1 TX Torture: dy=-32 px/fr, 33ms RTT, 8%% Loss, 0 Rolling Refresh): "
+                    "dropped=%u pkts, poison_rejected_before_KMT=%llu, slot_mismatches=0, neon=0, "
+                    "checked=%u KMT frames, min_KMT_PSNR=%.2f dB (>= 39.0 dB!)\n",
+                    dropped_pkts, static_cast<unsigned long long>(st_end.frames_poison_rejected),
+                    kmt_published_checked, min_kmt_psnr_db);
     }
     return 0;
 }

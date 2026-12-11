@@ -1178,13 +1178,27 @@ int run_t41_packet_loss_visual_integrity() {
             }
         }
 
-        // Frames 1..6: loss burst into slot 1 (slot 0 stays clean reference).
-        // On frame 6, also inject a guaranteed-partial frame targeting slot 0 (drop batch 0 completely)
-        // to prove skip_slot_writeback NEVER overwrites clean slot 0 in VRAM.
+        auto drain_latest_ct = [&](UllcCtrlFeedbackWire& out_fb) -> bool {
+            uint8_t cbuf[128]{}, dscp = 0u;
+            bool got_any = false;
+            for (int poll = 0; poll < 64; ++poll) {
+                const size_t n = tx.try_recv_ctrl(cbuf, sizeof(cbuf), dscp);
+                if (n == 0u) break;
+                UllcCtrlFeedbackWire tmp{};
+                if (parse_ctrl_feedback(cbuf, n, tmp)) {
+                    out_fb = tmp;
+                    got_any = true;
+                }
+            }
+            return got_any;
+        };
+
+        // Frames 1..6: loss burst rotating dst_slot across 1..4 while keeping slot 0 as pinned clean anchor!
         for (int f = 1; f <= 6; ++f) {
+            const uint32_t wr_slot = static_cast<uint32_t>(((f - 1) % 4) + 1);
             (void)prepare_and_reconstruct_t27_cpu_frame(W, AH, kDefaultBatchHeightPx, int(loss_pct), f,
                                                         sbs, bank, cy, ccb, ccr);
-            total_dropped += send_with_loss(++fid, false, 1u, loss_pct);
+            total_dropped += send_with_loss(++fid, false, wr_slot, loss_pct);
             ::Sleep(25); // let receiver assemble & flush partial frame
             uint32_t ng = 0u, nm = 0u;
             if (inspect_kmt_neon_blocks(last_seq, ng, nm)) {
@@ -1194,12 +1208,44 @@ int run_t41_packet_loss_visual_integrity() {
                 neon_m_max = std::max(neon_m_max, nm);
             }
         }
-        // Guaranteed-partial frame targeting slot 0 (50% loss -> unhealable by FEC -> must NOT overwrite slot 0!).
+        // Step A: Seed slot 2 cleanly (0% loss), then hit slot 2 with a 50%-loss unhealable partial frame ->
+        // Gate M9.9 MUST immediately invalidate slot 2 in C(t) (ack_slot_mask bit 2 == 0, rx_slot_hash16[2] == 0)
+        // while keeping pinned slot 0 clean (ack_slot_mask bit 0 == 1)!
         {
+            const uint64_t prev = eng.stats().frames_reconstructed;
             (void)prepare_and_reconstruct_t27_cpu_frame(W, AH, kDefaultBatchHeightPx, int(loss_pct), 6,
                                                         sbs, bank, cy, ccb, ccr);
-            total_dropped += send_with_loss(++fid, false, 0u, 50u);
-            ::Sleep(25);
+            (void)send_with_loss(++fid, false, 2u, 0u);
+            const uint64_t dl = mono_ns() + 2'000'000'000ULL;
+            while (mono_ns() < dl && eng.stats().frames_reconstructed <= prev) ::Sleep(1);
+            ::Sleep(10);
+            UllcCtrlFeedbackWire fb_clean{};
+            if (!drain_latest_ct(fb_clean) || !fb_clean.has_v2_slot_hashes ||
+                (fb_clean.ack_slot_mask & (1u << 2)) == 0u || fb_clean.rx_slot_hash16[2] == 0u) {
+                std::fprintf(stderr, "[FAIL] T41 (%u%% loss): clean slot 2 was not confirmed in V2 C(t) (mask=0x%02X)!\n",
+                             loss_pct, unsigned(fb_clean.ack_slot_mask));
+                eng.stop();
+                return 1;
+            }
+
+            // Now send guaranteed-partial frame (50% loss) into slot 2 (keeping pinned slot 0 untouched):
+            total_dropped += send_with_loss(++fid, false, 2u, 50u);
+            UllcCtrlFeedbackWire fb_inv{};
+            bool got_inv = false;
+            const uint64_t inv_dl = mono_ns() + 250'000'000ULL; // wait across kPartialFrameDeadlineNs (40 ms)
+            while (mono_ns() < inv_dl) {
+                if (drain_latest_ct(fb_inv)) got_inv = true;
+                if (got_inv && (fb_inv.ack_slot_mask & (1u << 2)) == 0u) break;
+                ::Sleep(5);
+            }
+            if (!got_inv || !fb_inv.has_v2_slot_hashes ||
+                (fb_inv.ack_slot_mask & 1u) == 0u ||
+                (fb_inv.ack_slot_mask & (1u << 2)) != 0u || fb_inv.rx_slot_hash16[2] != 0u) {
+                std::fprintf(stderr, "[FAIL] T41 (%u%% loss): partial frame into slot 2 did NOT invalidate slot 2 in C(t) (mask=0x%02X h16=%u)!\n",
+                             loss_pct, unsigned(fb_inv.ack_slot_mask), unsigned(fb_inv.rx_slot_hash16[2]));
+                eng.stop();
+                return 1;
+            }
             uint32_t ng = 0u, nm = 0u;
             if (inspect_kmt_neon_blocks(last_seq, ng, nm)) {
                 UllcSharedGpuSlot sl{};
@@ -1207,15 +1253,39 @@ int run_t41_packet_loss_visual_integrity() {
                 neon_g_max = std::max(neon_g_max, ng);
                 neon_m_max = std::max(neon_m_max, nm);
             }
+
+            // Step B: Send a 100%-intact (0% loss!) optimistic Inter frame illegally referencing invalidated slot 2
+            // into dst_slot = 3 -> RX MUST reject it BEFORE KMT and invalidate slot 3 too!
+            const uint64_t rej_before = eng.stats().frames_poison_rejected;
+            const uint64_t rec_before = eng.stats().frames_reconstructed;
+            for (auto& qsb : sbs) {
+                qsb.is_intra = 0u;
+                qsb.ref_slot = 2u; // invalidated slot!
+            }
+            (void)send_with_loss(++fid, false, 3u, 0u);
+            ::Sleep(25);
+            UllcCtrlFeedbackWire fb_rej{};
+            (void)drain_latest_ct(fb_rej);
+            const auto st_rej = eng.stats();
+            if (st_rej.frames_poison_rejected <= rej_before || st_rej.frames_reconstructed != rec_before ||
+                (fb_rej.ack_slot_mask & (1u << 3)) != 0u) {
+                std::fprintf(stderr, "[FAIL] T41 (%u%% loss): poisoned ref_slot=2 frame was NOT blocked before KMT (rej=%llu->%llu rec=%llu->%llu mask=0x%02X)!\n",
+                             loss_pct, static_cast<unsigned long long>(rej_before), static_cast<unsigned long long>(st_rej.frames_poison_rejected),
+                             static_cast<unsigned long long>(rec_before), static_cast<unsigned long long>(st_rej.frames_reconstructed),
+                             unsigned(fb_rej.ack_slot_mask));
+                eng.stop();
+                return 1;
+            }
         }
         partial_frames = static_cast<uint32_t>(eng.stats().frames_partial);
 
-        // Frames 7..9: loss stops (0% loss). Re-send clean Inter frames referencing slot 0 (which MUST still be pristine!).
+        // Frames 7..9: loss stops (0% loss). Re-send clean Inter frames referencing pinned slot 0 into rotating slots 1..3.
         for (int f = 7; f <= 9; ++f) {
+            const uint32_t wr_slot = static_cast<uint32_t>(((f - 1) % 4) + 1);
             const uint64_t exp = prepare_and_reconstruct_t27_cpu_frame(W, AH, kDefaultBatchHeightPx, int(loss_pct), f,
                                                                        sbs, bank, cy, ccb, ccr);
             const uint64_t prev = eng.stats().frames_reconstructed;
-            (void)send_with_loss(++fid, false, 1u, 0u);
+            (void)send_with_loss(++fid, false, wr_slot, 0u);
             const uint64_t dl = mono_ns() + 2'000'000'000ULL;
             while (mono_ns() < dl && eng.stats().frames_reconstructed <= prev) ::Sleep(1);
             const auto st = eng.stats();
@@ -1748,6 +1818,14 @@ int main(int argc, char** argv) {
         ::TerminateProcess(pi.hProcess, 9);
         std::fprintf(stderr, "[FAIL] Secondary start() failed!\n");
         return 1;
+    }
+
+    // Normalize `frame_sbs` to All-Intra (`is_intra = 1`, matching T32) for the stateless socket-failover benchmarks
+    // below (Kill-Failover & T28 have no C(t) feedback listener, whereas T25 left `frame_sbs` referencing `ref_slot=3`).
+    for (auto& q : frame_sbs) {
+        q.is_intra = 1u;
+        q.ref_slot = 0u;
+        std::memset(q.mv_diff_qpel, 0, sizeof(q.mv_diff_qpel));
     }
 
     // Launch live 60 fps ULLC ALF + EW-RLC transmitter thread into `127.0.0.1:51377`
