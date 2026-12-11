@@ -1,0 +1,101 @@
+#version 450
+// Gate M8-B k0: Zero-copy AHardwareBuffer (PRIVATE / SBWC / AFBC) -> planar full-range BT.709 I420 (Y8, Cb8, Cr8)
+// directly inside `r.cur` storage buffer, with no CPU readback or staging copy.
+//
+// The combined image sampler uses an immutable VkSamplerYcbcrConversion configured from
+// VkAndroidHardwareBufferFormatPropertiesANDROID (suggestedYcbcrModel + suggestedYcbcrRange),
+// so the GPU texture unit expands vendor-compressed YCbCr to linear-range [0,1] RGB.
+// This shader then packs 8x2 pixels per invocation into aligned 32-bit words of planar Y8 / Cb8 / Cr8
+// using the exact inverse of the D3D11 receiver's full-range BT.709 matrix (neutral gray => Cb=128, Cr=128).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, std430) writeonly buffer Cur { uint cur[]; };
+
+layout(push_constant) uniform K0Push {
+    uint width;   // coded width (multiple of 32, e.g. 1920 or 1280)
+    uint height;  // coded height (multiple of 16, e.g. 1088 or 720)
+    uint src_w;   // visible AHB width (e.g. 1920 or 1280)
+    uint src_h;   // visible AHB height (e.g. 1080 or 720)
+} pc;
+
+uint rgb_to_y(vec3 c) {
+    float y = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    return uint(clamp(round(y * 255.0), 0.0, 255.0));
+}
+
+void rgb_to_cbcr(vec3 c, out uint cb, out uint cr) {
+    float y = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    // Exact full-range BT.709: when R == G == B, (B - Y) == 0 and (R - Y) == 0 => Cb == 128, Cr == 128.
+    float u = (c.b - y) * 0.53890925; // 0.5 / (1.0 - 0.0722)
+    float v = (c.r - y) * 0.63500127; // 0.5 / (1.0 - 0.2126)
+    cb = uint(clamp(round(u * 255.0 + 128.0), 0.0, 255.0));
+    cr = uint(clamp(round(v * 255.0 + 128.0), 0.0, 255.0));
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x; // 8-pixel horizontal block index
+    uint by = gl_GlobalInvocationID.y; // 2-pixel vertical block index
+    uint x0 = bx * 8u;
+    uint y0 = by * 2u;
+    if (x0 >= pc.width || y0 >= pc.height) return;
+
+    float inv_w = 1.0 / float(pc.width);
+    float inv_h = 1.0 / float(pc.src_h);
+    // When pc.src_h is visible height (1080 for 1080p coded 1088, or 720 for 720p),
+    // normalized coordinates map [0..width) x [0..vis_h) cleanly onto [0..1]x[0..1],
+    // giving exact 1:1 texel centers at native res and hardware bilinear downscale at 720p!
+    float v0 = (float(min(y0,      pc.src_h - 1u)) + 0.5) * inv_h;
+    float v1 = (float(min(y0 + 1u, pc.src_h - 1u)) + 0.5) * inv_h;
+
+    uint y_row0_lo = 0u, y_row0_hi = 0u;
+    uint y_row1_lo = 0u, y_row1_hi = 0u;
+    uint cb_word = 0u, cr_word = 0u;
+
+    for (uint q = 0u; q < 4u; ++q) {
+        uint px0 = min(x0 + q * 2u,      pc.width - 1u);
+        uint px1 = min(x0 + q * 2u + 1u, pc.width - 1u);
+        float u0 = (float(px0) + 0.5) * inv_w;
+        float u1 = (float(px1) + 0.5) * inv_w;
+
+        vec3 c00 = texture(u_src, vec2(u0, v0)).rgb;
+        vec3 c10 = texture(u_src, vec2(u1, v0)).rgb;
+        vec3 c01 = texture(u_src, vec2(u0, v1)).rgb;
+        vec3 c11 = texture(u_src, vec2(u1, v1)).rgb;
+
+        uint y00 = rgb_to_y(c00);
+        uint y10 = rgb_to_y(c10);
+        uint y01 = rgb_to_y(c01);
+        uint y11 = rgb_to_y(c11);
+
+        if (q < 2u) {
+            uint sh = q * 16u;
+            y_row0_lo |= (y00 << sh) | (y10 << (sh + 8u));
+            y_row1_lo |= (y01 << sh) | (y11 << (sh + 8u));
+        } else {
+            uint sh = (q - 2u) * 16u;
+            y_row0_hi |= (y00 << sh) | (y10 << (sh + 8u));
+            y_row1_hi |= (y01 << sh) | (y11 << (sh + 8u));
+        }
+
+        uint cb, cr;
+        rgb_to_cbcr(0.25 * (c00 + c10 + c01 + c11), cb, cr);
+        cb_word |= (cb << (q * 8u));
+        cr_word |= (cr << (q * 8u));
+    }
+
+    uint w_words = pc.width >> 2u;
+    uint y_idx0  = y0 * w_words + bx * 2u;
+    uint y_idx1  = (y0 + 1u) * w_words + bx * 2u;
+    cur[y_idx0]      = y_row0_lo;
+    cur[y_idx0 + 1u] = y_row0_hi;
+    cur[y_idx1]      = y_row1_lo;
+    cur[y_idx1 + 1u] = y_row1_hi;
+
+    uint y_plane_words  = (pc.width * pc.height) >> 2u;
+    uint uv_plane_words = y_plane_words >> 2u;
+    uint uv_row_words   = pc.width >> 3u;
+    uint uv_idx         = by * uv_row_words + bx;
+    cur[y_plane_words + uv_idx]                  = cb_word;
+    cur[y_plane_words + uv_plane_words + uv_idx] = cr_word;
+}

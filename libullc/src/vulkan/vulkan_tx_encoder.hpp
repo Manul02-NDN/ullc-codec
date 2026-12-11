@@ -64,6 +64,7 @@ public:
 
     bool init(uint32_t device_index = 0u);
     bool ready() const noexcept;
+    bool ahb_supported() const noexcept;
     const std::string& gpu_name() const noexcept;
     uint32_t subgroup_size() const noexcept;
 
@@ -76,6 +77,12 @@ public:
 
     // Records and submits the frame. Single-threaded (encoder thread). False => the device is lost or unusable.
     bool submit(int ring, const FrameParams& p);
+    // Gate M8-B: Zero-copy Android AHardwareBuffer input -> k0_ahb_to_planar -> k1..k7.
+    // `ahb` is AHardwareBuffer*; `release_cb(release_ctx)` is invoked once CB_A (k0) finishes or on error/release.
+    bool submit_ahb(int ring, const FrameParams& p, void* ahb, uint32_t src_w, uint32_t src_h,
+                    void (*release_cb)(void*) = nullptr, void* release_ctx = nullptr);
+    // Destroys cached AHB VkImage/VkDeviceMemory/VkImageView entries (call when camera session closes/reopens).
+    void clear_ahb_cache() noexcept;
 
     // Blocking waits, callable from any thread while the ring entry is held. False => timeout / device lost.
     bool wait_batch0(int ring) noexcept;

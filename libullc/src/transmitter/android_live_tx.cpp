@@ -23,6 +23,7 @@
 #include <android/looper.h>
 #include <android/sensor.h>
 #include <dlfcn.h>
+#include <poll.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -223,6 +224,38 @@ struct UllcAndroidLiveTransmitter::Impl {
     bool          in_direct_ready = false;
     bool          in_direct_busy  = false;
     DirectCamView in_direct_view{};
+
+    // Gate M8-B: Zero-copy AHardwareBuffer drop-oldest 1-slot mailbox
+    struct AhbFrame {
+        void*    ahb              = nullptr;
+        int      acquire_fence_fd = -1;
+        int      src_w            = 1920;
+        int      src_h            = 1080;
+        int64_t  ts_ns            = 0;
+        int64_t  exp_ns           = 8'000'000;
+        int64_t  t_hal_ns         = -1;
+        uint64_t on_avail_mono_ns = 0ull;
+        void (*release_cb)(void*) = nullptr;
+        void*    release_ctx      = nullptr;
+    };
+    static void release_ahb_frame(AhbFrame& f) noexcept {
+#if defined(__ANDROID__)
+        if (f.acquire_fence_fd >= 0) {
+            ::close(f.acquire_fence_fd);
+            f.acquire_fence_fd = -1;
+        }
+#endif
+        auto cb = f.release_cb;
+        void* ctx = f.release_ctx;
+        f.release_cb = nullptr;
+        f.release_ctx = nullptr;
+        f.ahb = nullptr;
+        if (cb) cb(ctx);
+    }
+    bool              in_ahb_ready = false;
+    AhbFrame          in_ahb_frame{};
+    std::atomic<bool> vk_ahb_supported{false};
+    std::atomic<bool> ahb_cache_clear_req{false};
 
     // Sensors & Pre-Ignition + CameraIntrinsicMatrix (updated on lens switch!)
     struct CameraIntrinsicMatrix {
@@ -1041,15 +1074,19 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #if defined(__ANDROID__)
         auto vk = std::make_shared<vktx::VulkanTxEncoder>();
         const bool vk_ok = vk->init();
+        const bool ahb_ok = vk_ok && vk->ahb_supported();
+        impl_->vk_ahb_supported.store(ahb_ok, std::memory_order_release);
         {
             std::lock_guard<std::mutex> slk(impl_->stats_mu);
             impl_->stats.vulkan_active = vk_ok;
+            impl_->stats.ahb_zero_copy_active = false;
             impl_->stats.gpu_name = vk_ok ? vk->gpu_name() : "CPU-Fallback";
         }
         if (!vk_ok) vk.reset();
         int  gpu_prev_ring = -1; // last submitted frame: its delta* seeds the next probe grid
         auto cpu_path = [&]() { return vk == nullptr; };
 #else
+        impl_->vk_ahb_supported.store(false, std::memory_order_release);
         auto cpu_path = []() { return true; };
 #endif
 
@@ -1191,12 +1228,21 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         std::lock_guard<std::mutex> slk(impl_->stats_mu);
                         impl_->stats.warm_standby = true;
                     }
-                    std::unique_lock<std::mutex> lk(impl_->in_mu);
-                    impl_->in_ready_slot = -1; // Drain camera mailbox cleanly while sleeping
-                    impl_->in_cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
-                        return !impl_->in_warm_standby.load(std::memory_order_acquire) ||
-                               !impl_->running.load(std::memory_order_acquire);
-                    });
+                    Impl::AhbFrame stale_ahb{};
+                    {
+                        std::unique_lock<std::mutex> lk(impl_->in_mu);
+                        impl_->in_ready_slot = -1; // Drain camera mailbox cleanly while sleeping
+                        if (impl_->in_ahb_ready) {
+                            stale_ahb = impl_->in_ahb_frame;
+                            impl_->in_ahb_frame = Impl::AhbFrame{};
+                            impl_->in_ahb_ready = false;
+                        }
+                        impl_->in_cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
+                            return !impl_->in_warm_standby.load(std::memory_order_acquire) ||
+                                   !impl_->running.load(std::memory_order_acquire);
+                        });
+                    }
+                    Impl::release_ahb_frame(stale_ahb);
                     prev_enc_start_ns = 0ull;
                     continue;
                 } else if (impl_->in_warm_standby.exchange(false, std::memory_order_acq_rel)) {
@@ -1205,12 +1251,17 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
 
+#if defined(__ANDROID__)
+            if (vk && impl_->ahb_cache_clear_req.exchange(false, std::memory_order_acq_rel)) {
+                vk->clear_ahb_cache();
+            }
+#endif
             if (prev_enc_start_ns != 0ull) {
                 const uint64_t since_prev = mono_ns() - prev_enc_start_ns;
                 if (since_prev >= 11'500'000ULL && since_prev <= 18'500'000ULL) {
                     {
                         std::lock_guard<std::mutex> lk(impl_->in_mu);
-                        if (!impl_->in_direct_ready && impl_->in_ready_slot < 0) {
+                        if (!impl_->in_ahb_ready && !impl_->in_direct_ready && impl_->in_ready_slot < 0) {
                             impl_->in_enc_waiting = true;
                         }
                     }
@@ -1229,17 +1280,19 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
             int enc_slot_idx = -1;
             bool use_direct_cam = false;
+            bool use_ahb = false;
             Impl::DirectCamView dview{};
+            Impl::AhbFrame ahb_frame{};
             int slot_w = W, slot_vis_h = VIS_H;
             int64_t cap_ts = 0, exp_ns = 8'000'000, t_hal_ns = -1;
             uint64_t on_avail_mono_ns = 0ull;
             {
                 std::unique_lock<std::mutex> lk(impl_->in_mu);
                 impl_->in_enc_slot = -1;
-                if (!impl_->in_direct_ready && impl_->in_ready_slot < 0) {
+                if (!impl_->in_ahb_ready && !impl_->in_direct_ready && impl_->in_ready_slot < 0) {
                     impl_->in_enc_waiting = true;
                     impl_->in_cv.wait_for(lk, std::chrono::microseconds(1800), [&]() {
-                        return impl_->in_direct_ready || impl_->in_ready_slot >= 0 ||
+                        return impl_->in_ahb_ready || impl_->in_direct_ready || impl_->in_ready_slot >= 0 ||
                                !impl_->running.load(std::memory_order_acquire);
                     });
                 }
@@ -1251,9 +1304,28 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         impl_->in_direct_ready = false;
                         impl_->in_direct_done_cv.notify_all();
                     }
+                    if (impl_->in_ahb_ready) {
+                        ahb_frame = impl_->in_ahb_frame;
+                        impl_->in_ahb_frame = Impl::AhbFrame{};
+                        impl_->in_ahb_ready = false;
+                    }
+                    lk.unlock();
+                    Impl::release_ahb_frame(ahb_frame);
                     break;
                 }
-                if (impl_->in_direct_ready) {
+                if (impl_->in_ahb_ready) {
+                    use_ahb             = true;
+                    ahb_frame           = impl_->in_ahb_frame;
+                    impl_->in_ahb_frame = Impl::AhbFrame{};
+                    impl_->in_ahb_ready = false;
+                    const bool want_720 = (impl_->desired_width.load(std::memory_order_acquire) <= 1280u);
+                    slot_w              = want_720 ? 1280 : 1920;
+                    slot_vis_h          = want_720 ? 720  : 1080;
+                    cap_ts              = ahb_frame.ts_ns;
+                    exp_ns              = ahb_frame.exp_ns;
+                    t_hal_ns            = ahb_frame.t_hal_ns;
+                    on_avail_mono_ns    = ahb_frame.on_avail_mono_ns;
+                } else if (impl_->in_direct_ready) {
                     use_direct_cam         = true;
                     dview                  = impl_->in_direct_view;
                     impl_->in_direct_ready = false;
@@ -1316,13 +1388,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const uint8_t cur_ep  = impl_->active_epoch_id.load(std::memory_order_acquire);
             const int batch_h_px  = is_720p ? 96 : kDefaultBatchHeightPx;
 
-            const uint8_t* const cur_y  = use_direct_cam ? dview.y_ptr : impl_->in_slots[size_t(enc_slot_idx)].y.data();
-            const uint8_t* const cur_cb = use_direct_cam ? dview.u_ptr : impl_->in_slots[size_t(enc_slot_idx)].cb.data();
-            const uint8_t* const cur_cr = use_direct_cam ? dview.v_ptr : impl_->in_slots[size_t(enc_slot_idx)].cr.data();
+            const uint8_t* const cur_y  = use_ahb ? nullptr : (use_direct_cam ? dview.y_ptr : impl_->in_slots[size_t(enc_slot_idx)].y.data());
+            const uint8_t* const cur_cb = use_ahb ? nullptr : (use_direct_cam ? dview.u_ptr : impl_->in_slots[size_t(enc_slot_idx)].cb.data());
+            const uint8_t* const cur_cr = use_ahb ? nullptr : (use_direct_cam ? dview.v_ptr : impl_->in_slots[size_t(enc_slot_idx)].cr.data());
             const int cur_y_stride      = use_direct_cam ? dview.y_stride : W;
             const int cur_uv_row_stride = use_direct_cam ? dview.uv_row_stride : CW;
             const int cur_uv_pix_stride = use_direct_cam ? dview.uv_pixel_stride : 1;
-            const int cur_src_h         = use_direct_cam ? std::min(VIS_H, dview.src_h) : std::min(H, slot_vis_h);
+            const int cur_src_h         = use_ahb ? ahb_frame.src_h : (use_direct_cam ? std::min(VIS_H, dview.src_h) : std::min(H, slot_vis_h));
             const int cur_src_ch        = std::max(1, cur_src_h / 2);
 
             const uint64_t t0 = mono_ns();
@@ -1491,22 +1563,36 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 auto lease = (ring >= 0) ? std::make_shared<vktx::FrameLease>(vk, ring) : nullptr;
                 if (lease) {
                     const uint64_t t_prep0 = mono_ns();
-                    uint8_t* const up_y  = vk->input_planes(ring);
-                    uint8_t* const up_cb = up_y + size_t(W) * size_t(H);
-                    uint8_t* const up_cr = up_cb + size_t(CW) * size_t(CH);
-                    run_rows_3way([&](int y0, int y1) {
-                        for (int y = y0 * 16; y < y1 * 16; ++y) {
-                            const int sy = std::min(y, cur_src_h - 1);
-                            std::memcpy(up_y + size_t(y) * size_t(W), cur_y + size_t(sy) * size_t(cur_y_stride), size_t(W));
+                    if (use_ahb) {
+                        // Gate M8-B: zero-copy AHardwareBuffer — only wait for Camera2 acquire fence (no CPU memcpy!)
+                        if (ahb_frame.acquire_fence_fd >= 0) {
+                            struct pollfd pfd{};
+                            pfd.fd = ahb_frame.acquire_fence_fd;
+                            pfd.events = POLLIN;
+                            (void)::poll(&pfd, 1, 50);
+                            ::close(ahb_frame.acquire_fence_fd);
+                            ahb_frame.acquire_fence_fd = -1;
                         }
-                        for (int y = y0 * 8; y < y1 * 8; ++y) {
-                            const int sy = std::min(y, cur_src_ch - 1);
-                            const size_t src = size_t(sy) * size_t(cur_uv_row_stride), dst = size_t(y) * size_t(CW);
-                            copy_chroma_row(up_cb + dst, cur_cb + src, CW, cur_uv_pix_stride);
-                            copy_chroma_row(up_cr + dst, cur_cr + src, CW, cur_uv_pix_stride);
-                        }
-                    });
+                    } else {
+                        uint8_t* const up_y  = vk->input_planes(ring);
+                        uint8_t* const up_cb = up_y + size_t(W) * size_t(H);
+                        uint8_t* const up_cr = up_cb + size_t(CW) * size_t(CH);
+                        run_rows_3way([&](int y0, int y1) {
+                            for (int y = y0 * 16; y < y1 * 16; ++y) {
+                                const int sy = std::min(y, cur_src_h - 1);
+                                std::memcpy(up_y + size_t(y) * size_t(W), cur_y + size_t(sy) * size_t(cur_y_stride), size_t(W));
+                            }
+                            for (int y = y0 * 8; y < y1 * 8; ++y) {
+                                const int sy = std::min(y, cur_src_ch - 1);
+                                const size_t src = size_t(sy) * size_t(cur_uv_row_stride), dst = size_t(y) * size_t(CW);
+                                copy_chroma_row(up_cb + dst, cur_cb + src, CW, cur_uv_pix_stride);
+                                copy_chroma_row(up_cr + dst, cur_cr + src, CW, cur_uv_pix_stride);
+                            }
+                        });
+                    }
                     prep_ms = double(mono_ns() - t_prep0) * 1e-6;
+                } else if (use_ahb) {
+                    Impl::release_ahb_frame(ahb_frame);
                 }
                 release_direct_cam();
 
@@ -1531,7 +1617,25 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 fp.target_reliable_bits = static_cast<uint32_t>(double(fp.target_total_bits) * 0.72);
 
                 const uint64_t t_sub0 = mono_ns();
-                if (lease && vk->submit(ring, fp)) {
+                bool submitted_ok = false;
+                if (lease) {
+                    if (use_ahb) {
+                        auto rel_cb = ahb_frame.release_cb;
+                        void* rel_ctx = ahb_frame.release_ctx;
+                        ahb_frame.release_cb = nullptr;
+                        ahb_frame.release_ctx = nullptr;
+                        submitted_ok = vk->submit_ahb(ring, fp, ahb_frame.ahb,
+                                                      uint32_t(ahb_frame.src_w), uint32_t(ahb_frame.src_h),
+                                                      rel_cb, rel_ctx);
+                        if (submitted_ok && !impl_->stats.ahb_zero_copy_active) {
+                            std::lock_guard<std::mutex> slk(impl_->stats_mu);
+                            impl_->stats.ahb_zero_copy_active = true;
+                        }
+                    } else {
+                        submitted_ok = vk->submit(ring, fp);
+                    }
+                }
+                if (submitted_ok) {
                     flush_ms = double(mono_ns() - t_sub0) * 1e-6;
                     gpu_prev_ring = ring;
                     if (is_ref_candidate) publish_slot_owner(); // queue order: later frames read the finished slot
@@ -1544,15 +1648,21 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         lease.reset();
                         vk.reset();
                         gpu_prev_ring = -1;
+                        impl_->vk_ahb_supported.store(false, std::memory_order_release);
                         impl_->epoch_reset_req.store(true, std::memory_order_release);
                         std::lock_guard<std::mutex> slk(impl_->stats_mu);
                         impl_->stats.vulkan_active = false;
+                        impl_->stats.ahb_zero_copy_active = false;
                         impl_->stats.gpu_name = "CPU-Fallback";
                     }
                 }
             } else
 #endif
             {
+            if (use_ahb) {
+                Impl::release_ahb_frame(ahb_frame);
+                continue;
+            }
             std::shared_ptr<std::vector<QuantizedSuperblock>> sbs_ptr;
             {
                 std::lock_guard<std::mutex> lk(impl_->tx_mu);
@@ -1855,6 +1965,128 @@ void UllcAndroidLiveTransmitter::stop() {
     if (impl_->gyro_thread.joinable()) impl_->gyro_thread.join();
     if (impl_->enc_thread.joinable()) impl_->enc_thread.join();
     if (impl_->tx_thread.joinable()) impl_->tx_thread.join();
+    Impl::AhbFrame leftover{};
+    {
+        std::lock_guard<std::mutex> lk(impl_->in_mu);
+        if (impl_->in_ahb_ready) {
+            leftover = impl_->in_ahb_frame;
+            impl_->in_ahb_frame = Impl::AhbFrame{};
+            impl_->in_ahb_ready = false;
+        }
+    }
+    Impl::release_ahb_frame(leftover);
+    impl_->vk_ahb_supported.store(false, std::memory_order_release);
+}
+
+bool UllcAndroidLiveTransmitter::ahb_zero_copy_supported() const noexcept {
+    return impl_->vk_ahb_supported.load(std::memory_order_acquire);
+}
+
+bool UllcAndroidLiveTransmitter::probe_ahb_zero_copy_supported() noexcept {
+#if defined(__ANDROID__)
+    static const bool supported = []() -> bool {
+        vktx::VulkanTxEncoder probe;
+        return probe.init() && probe.ahb_supported();
+    }();
+    return supported;
+#else
+    return false;
+#endif
+}
+
+void UllcAndroidLiveTransmitter::clear_ahb_cache() noexcept {
+    impl_->ahb_cache_clear_req.store(true, std::memory_order_release);
+    impl_->in_work_hint.store(true, std::memory_order_release);
+    impl_->in_cv.notify_one();
+}
+
+bool UllcAndroidLiveTransmitter::push_camera_ahb(void* ahb,
+                                                 int acquire_fence_fd,
+                                                 int src_w, int src_h,
+                                                 int64_t frame_ts_ns,
+                                                 int64_t exposure_ns,
+                                                 int64_t t_hal_ns,
+                                                 int64_t on_avail_mono_ns,
+                                                 void (*release_cb)(void*),
+                                                 void* release_ctx) {
+    Impl::AhbFrame f{};
+    f.ahb              = ahb;
+    f.acquire_fence_fd = acquire_fence_fd;
+    f.src_w            = src_w;
+    f.src_h            = src_h;
+    f.ts_ns            = frame_ts_ns;
+    f.exp_ns           = exposure_ns;
+    f.t_hal_ns         = t_hal_ns;
+    f.on_avail_mono_ns = (on_avail_mono_ns > 0) ? static_cast<uint64_t>(on_avail_mono_ns) : mono_ns();
+    f.release_cb       = release_cb;
+    f.release_ctx      = release_ctx;
+
+    if (!impl_->running.load(std::memory_order_acquire) || !ahb || src_w <= 0 || src_h <= 0) {
+        Impl::release_ahb_frame(f);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> slk(impl_->stats_mu);
+        ++impl_->stats.frames_captured;
+        if (impl_->prev_sensor_sof_ns > 0 && frame_ts_ns > impl_->prev_sensor_sof_ns) {
+            const double dt_ms = double(frame_ts_ns - impl_->prev_sensor_sof_ns) * 1e-6;
+            if (dt_ms >= 4.0 && dt_ms <= 100.0 && impl_->sensor_dt_ms.size() < 8192u) {
+                impl_->sensor_dt_ms.push_back(dt_ms);
+            }
+            if (dt_ms >= 4.0 && dt_ms <= 100.0) {
+                const double ema_us = 0.9 * double(impl_->sensor_dt_us.load(std::memory_order_relaxed)) + 100.0 * dt_ms;
+                impl_->sensor_dt_us.store(static_cast<uint32_t>(ema_us + 0.5), std::memory_order_relaxed);
+            }
+        }
+        impl_->prev_sensor_sof_ns = frame_ts_ns;
+    }
+
+    if (impl_->in_warm_standby.load(std::memory_order_acquire)) {
+        Impl::release_ahb_frame(f);
+        return true;
+    }
+
+    const uint32_t therm_level = impl_->thermal_level.load(std::memory_order_acquire);
+    const bool preview_slow = impl_->cfg.preview_half_cadence &&
+                              impl_->active_tally_on_air.load(std::memory_order_acquire) == 0u;
+    uint32_t stride = 1u;
+    if (therm_level >= 1u || preview_slow) {
+        const double period_us = std::max(4000.0, double(impl_->sensor_dt_us.load(std::memory_order_relaxed)));
+        const double target_fps = (therm_level >= 2u) ? 15.0 : 30.0;
+        stride = static_cast<uint32_t>(std::clamp(std::lround(1e6 / (period_us * target_fps)), 1L, 8L));
+    }
+    impl_->cadence_stride.store(stride, std::memory_order_relaxed);
+    if (stride > 1u) {
+        if ((impl_->cadence_phase.fetch_add(1u, std::memory_order_relaxed) % stride) != 0u) {
+            std::lock_guard<std::mutex> slk(impl_->stats_mu);
+            ++impl_->stats.frames_cadence_skipped;
+            Impl::release_ahb_frame(f);
+            return true;
+        }
+    } else {
+        impl_->cadence_phase.store(0u, std::memory_order_relaxed);
+    }
+
+    Impl::AhbFrame dropped{};
+    bool was_dropped = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->in_mu);
+        if (impl_->in_ahb_ready) {
+            dropped = impl_->in_ahb_frame;
+            was_dropped = true;
+        }
+        impl_->in_ahb_frame = f;
+        impl_->in_ahb_ready = true;
+        impl_->in_work_hint.store(true, std::memory_order_release);
+    }
+    impl_->in_cv.notify_one();
+    if (was_dropped) {
+        Impl::release_ahb_frame(dropped);
+        std::lock_guard<std::mutex> slk(impl_->stats_mu);
+        ++impl_->stats.frames_dropped_busy;
+    }
+    return true;
 }
 
 bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_stride,
@@ -2137,7 +2369,9 @@ std::string UllcAndroidLiveTransmitter::format_summary() const {
                   "C(t)=%llu(CS6:%llu) rttP50=%.2fms rttP95=%.2fms tally=%u hold=%uus | hash=%llu/%llu(drift=%llu) | "
                   "rc=%.2f/%.2f l2cut=%u | U0/U1/U2/FEC=%.1f/%.1f/%.1f/%.1f Mbps intra=%.1f%% pvw=%.0f%% cad_skip=%llu | "
                   "stage prep/flush/vk/quant/tot=%.1f/%.1f/%.1f/%.1f/%.1fms grid=%ux%u cad=1/%u thermal=L%u(sw=%llu)",
-                  s.gpu_name.c_str(), s.vulkan_active ? "VK" : "CPU", s.gpu_freq_mhz,
+                  s.gpu_name.c_str(),
+                  s.vulkan_active ? (s.ahb_zero_copy_active ? "VK+AHB" : "VK") : "CPU",
+                  s.gpu_freq_mhz,
                   unsigned(s.active_width), unsigned(s.active_height), unsigned(s.active_epoch_id),
                   s.sensor_fps, s.last_exposure_ms,
                   static_cast<unsigned long long>(s.frames_captured),

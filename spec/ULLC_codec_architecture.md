@@ -484,3 +484,38 @@ What stays on the CPU: the copy of the camera planes into the upload buffer (M8-
 | Slot hash against Metal `T30`, `±48 px` shear | `287e35ba36af885a`, equal on Vulkan, Metal and CPU |
 
 `T30` was recorded on an Apple silicon Mac with its synthetic frame pair (`ULLC_T30_VEC_DIR`).
+
+### Gate M8-B: Android Zero-Copy (`AHardwareBuffer` → Vulkan) and Galaxy S21 1080p60
+
+**Status:** closed and validated on Galaxy S21 (Mali-G78, Exynos 2100, SBWC), Pixel 8 Pro (Mali-G715, Tensor G3, AFBC), and Pixel 3 (Adreno 630) against the Windows D3D11 receiver on 2× NVIDIA GeForce GTX 1070 Ti.
+
+**Zero-copy input (`k0_ahb_to_planar`):**
+- Native `AImageReader_newWithUsage(..., AIMAGE_FORMAT_PRIVATE, ...)` with `AImage_acquireLatestImageAsync` replaces Java `ImageReader(YUV_420_888)` and eliminates CPU/JNI plane copies (`prep = 0.0 ms`); automatic fallback to `YUV_420_888` remains active when `VK_ANDROID_external_memory_android_hardware_buffer` is absent.
+- Vendor-compressed formats (`VK_FORMAT_UNDEFINED`, `externalFormat != 0`: Samsung SBWC, Google Tensor AFBC) are sampled through an immutable `VkSamplerYcbcrConversion` configured from `VkAndroidHardwareBufferFormatPropertiesANDROID` (`suggestedYcbcrModel`, `suggestedYcbcrRange`, chroma offsets) and written directly into `r.cur` as planar full-range BT.709 `Y8 / Cb8 / Cr8` (exact inverse of the D3D11 receiver's BT.709 matrix: black `Y=0`, white `Y=255`, neutral gray `Cb=Cr=128`; hot `1080p → 720p` downscale runs in the same pass via normalized coordinates).
+- Imported `VkImage` / `VkDeviceMemory` / `VkImageView` / `VkDescriptorSet` handles are cached in a 12-slot LRU pool keyed by `AHardwareBuffer*` (purged on camera session close/reopen). Each `AImage` is held until `CB_A` (`fence[0]`) completes and immediately returned via `AImage_delete`.
+
+**Galaxy S21 1080p60 unlock (`ConstrainedHighSpeed`):**
+- Regular Camera2 sessions on Galaxy S21 are capped at `30.00 fps` by Samsung HAL. Opening `CameraConstrainedHighSpeedCaptureSession` (`createHighSpeedRequestList` + `setRepeatingBurst`) with a `PRIVATE` `AImageReader` using pure `AHARDWAREBUFFER_USAGE_VIDEO_ENCODE` (`0x10000`, paired with the matching-size preview surface) switches Exynos HAL into the binned `2016x1134` high-speed sensor mode (`1920x1080 @ 120` → 1/2 decimation to `60 fps` at zero GPU cost, discarding every second `AImage` before Vulkan; `240 → 60` 1/4 also verified with `t_hal = 30.6 / 38.3 ms`). Lenses without HighSpeed `1080p120` (`0.5x` ultrawide, Front) automatically fall back to a regular `PRIVATE` 30 fps session without dropping the stream.
+
+**Effect of 0-MV in `k1`:** on static scenes (S21) `intra ≈ 3.0%` and `Δ ≈ 126..131`; during smooth camera motion (Pixel 8 Pro) 0-MV raises `intra` to `7.5..10.8%` and pushes `Δ` to `626..768`, while the closed-loop RC holds wire bitrate at `34.8 Mbit/s` (brief peaks up to `45.5 Mbit/s` when `Δ` saturates at `768`).
+
+**M7.1 vs M8-A vs M8-B (1080p ON AIR 35 Mbit/s, Windows GTX 1070 Ti receiver):**
+
+| Metric | M7.1 (CPU quant/recon) | M8-A (full-GPU VK, 60 s) | M8-B (VK + AHB zero-copy, 1080p60) |
+|---|---|---|---|
+| **Galaxy S21** (Mali-G78) FPS | 30.00 (720p30 in `SEVERE`) | 30.00 (1080p) | **59.50** (120→60) / **60.02** (240→60) |
+| S21 encoder CPU `tot` / `prep` | ~32 ms / ~2 ms | 2.05 ms / 1.5 ms | **2.5..8.1 ms** / **0.0 ms** |
+| S21 GPU / rANS4 | CPU-bound | 15.99 ms / 10.20 ms | **4.99..6.52 ms** / **5.94..6.83 ms** |
+| S21 `t_hal` P50 / P95 | ~51 / 65 ms | 50.2 / 64.9 ms | **49.7 / 64.1 ms** (120→60) · **30.6 / 38.3 ms** (240→60) |
+| S21 slot hash drift / clean slots | 0 / 5/5 | **0** (`694/694`) / 5/5 | **0** (`8 762/8 762` in 10 min) / 5/5 |
+| S21 60 s thermal | `SEVERE` in 25 s | `L0` (all 60 s) | `L0` in 60 s; 10 min run: `SKIN 36.9→44.1 °C` (`L1` at 2 m, never `CRITICAL`) |
+| **Pixel 8 Pro** (Mali-G715) FPS | 60.0 | 60.01 | **60.01** |
+| Pixel 8 Pro encoder CPU `tot` / `prep` | 12..15 ms | 1.45 ms / 1.0 ms | **0.4..0.57 ms** / **0.0 ms** |
+| Pixel 8 Pro GPU / rANS4 | — | 7.45 ms / 5.06 ms | **8.22..9.00 ms** / **4.44..4.48 ms** |
+| Pixel 8 Pro `t_hal` P50 / P95 | ~44 ms | 45.8 / 63.4 ms | **38.4..45.7 / 43.2..52.1 ms** |
+| Pixel 8 Pro slot hash drift / clean slots | 0 / 5/5 | **0** (`995/995`) / 5/5 | **0** (`11 803/11 803` in 10 min) / 5/5 |
+
+**10-minute simultaneous Gate M8 thermal exam** (Galaxy S21 + Pixel 8 Pro, both starting 1080p60 ON AIR 35 Mbit/s into two GTX 1070 Ti receivers, `audit_hash=1`):
+- **Galaxy S21:** `18 964` frames, **`13` partial (`0.1%`)**, `0.01%` late drops, **`8 762/8 762` hash matches (0 drift)** across hot `1080p60 → 720p30` thermal step at `t=2 m` (`SKIN 36.9 → 44.1 °C`, `bat 35.5 → 41.4 °C`, never `CRITICAL`), `5/5` clean slots, `0` IDR.
+- **Pixel 8 Pro:** `27 773` frames, **`132` partial (`0.5%`)**, `0.04%` late drops, `3/35 918` busy drops, **`11 803/11 803` hash matches (0 drift)** across hot `1080p60 → 720p30` thermal step at `t≈5.5 m` (`bat 41.8 → 43.2 °C`, never `CRITICAL`), `5/5` clean slots, `0` IDR.
+- **GTX 1070 Ti (2× simultaneous receivers):** `~0.79 ms` GPU recon at 1080p60 / `~0.50 ms` at 720p30, `53..81%` load at 2×1080p60 (low P-state clock) → `21..25%` at 2×720p30, `1 388 MiB` VRAM, `56..62 °C`, `0` GPU overload drops.

@@ -15,7 +15,7 @@ TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
   echo "#include <cstdint>"
   echo
   echo "namespace ullc::vktx {"
-  for pair in k1_residual:kK1Residual k5b_solve_delta:kK5bSolveDelta k6_quant:kK6Quant \
+  for pair in k0_ahb_to_planar:kK0AhbToPlanar k1_residual:kK1Residual k5b_solve_delta:kK5bSolveDelta k6_quant:kK6Quant \
               k7a_recon:kK7aRecon k7b_deblock_v:kK7bDeblockV k7c_deblock_h:kK7cDeblockH; do
     f="${pair%%:*}"; n="${pair##*:}"
     "$GLSLC" --target-env=vulkan1.1 --target-spv=spv1.1 -O -I "$SRC" "$SRC/$f.comp" -mfmt=num -o "$TMP/$f.num"

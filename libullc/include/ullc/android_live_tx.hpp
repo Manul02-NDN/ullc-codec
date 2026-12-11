@@ -91,6 +91,7 @@ struct AndroidLiveTxStats {
     double   sensor_fps             = 0.0;  // Measured hardware sensor delivery rate from delta(t_sensor_sof)
     double   last_exposure_ms       = 0.0;
     bool     vulkan_active          = false;
+    bool     ahb_zero_copy_active   = false;
     std::string gpu_name{};
 };
 
@@ -135,6 +136,25 @@ public:
                             int64_t exposure_ns,
                             int64_t t_hal_ns = -1,
                             int64_t on_avail_mono_ns = 0);
+
+    // Gate M8-B: Zero-copy Camera2 PRIVATE AHardwareBuffer -> Vulkan k0_ahb_to_planar ingress.
+    // Takes ownership of `acquire_fence_fd` (>= 0) and invokes `release_cb(release_ctx)` once k0 finishes or on drop.
+    bool push_camera_ahb(void* ahb,
+                         int acquire_fence_fd,
+                         int src_w, int src_h,
+                         int64_t frame_ts_ns,
+                         int64_t exposure_ns,
+                         int64_t t_hal_ns,
+                         int64_t on_avail_mono_ns,
+                         void (*release_cb)(void*),
+                         void* release_ctx);
+
+    // True when the active Vulkan device supports VK_ANDROID_external_memory_android_hardware_buffer + YCbCr conversion.
+    bool ahb_zero_copy_supported() const noexcept;
+    // Static probe (usable before start() so Camera2Streamer can choose AImageReader PRIVATE vs YUV_420_888).
+    static bool probe_ahb_zero_copy_supported() noexcept;
+    // Requests clearing the cached VkImage/VkDeviceMemory AHB pool (call on camera session close/reopen).
+    void clear_ahb_cache() noexcept;
 
     void push_ois_shift(int64_t ts_ns, float shift_x_px, float shift_y_px);
 
