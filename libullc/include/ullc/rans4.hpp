@@ -139,12 +139,15 @@ struct AlfPacketHeader {
 };
 static_assert(sizeof(AlfPacketHeader) == kAlfHeaderBytes, "AlfPacketHeader must be exactly 32 bytes");
 
-struct QuantizedSuperblock {
+// 387 little-endian 32-bit words: the Vulkan TX writes this struct directly from the GPU (explicit zero padding).
+struct alignas(4) QuantizedSuperblock {
     int16_t mv_diff_qpel[4]{};
     uint8_t ref_slot = 0u;
     uint8_t is_intra = 0u;
+    uint8_t reserved[2]{};
     int16_t q[kGroupsPerSb * kGroupSize]{}; // 768 int16 quantized coefficients
 };
+static_assert(sizeof(QuantizedSuperblock) == 1548u);
 
 struct AlfPacket {
     std::array<uint8_t, kAlfMaxDatagramBytes> bytes{};

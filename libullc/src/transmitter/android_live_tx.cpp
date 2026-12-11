@@ -11,7 +11,9 @@
 #include "ullc/udp_transport.hpp"
 
 #include "../../../bench_gpu/host/probe_host_common.hpp"
-#include "../../../bench_gpu/shaders/obmc_fdct_probe_spv.hpp"
+#if defined(__ANDROID__)
+#include "../vulkan/vulkan_tx_encoder.hpp"
+#endif
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -24,7 +26,6 @@
 #include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
-#include <vulkan/vulkan.h>
 #endif
 
 #include <algorithm>
@@ -36,7 +37,9 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -77,12 +80,22 @@ inline void pin_to_perf_cluster(bool urgent_prio = true) noexcept {
 #endif
 }
 
-[[maybe_unused]] inline uint32_t pack_i16_pair_u32(int16_t lo, int16_t hi) noexcept {
-    return (static_cast<uint32_t>(static_cast<uint16_t>(lo))) |
-           (static_cast<uint32_t>(static_cast<uint16_t>(hi)) << 16u);
+#if defined(__ANDROID__)
+inline void copy_chroma_row(uint8_t* dst, const uint8_t* src, int n, int pix_stride) noexcept {
+    if (pix_stride == 1) {
+        std::memcpy(dst, src, size_t(n));
+        return;
+    }
+    int x = 0;
+#if defined(__ARM_NEON)
+    // The last byte of an interleaved plane may be unmapped (V starts one byte after U), so the tail stays scalar.
+    if (pix_stride == 2) {
+        for (; x + 16 < n; x += 16) vst1q_u8(dst + x, vld2q_u8(src + x * 2).val[0]);
+    }
+#endif
+    for (; x < n; ++x) dst[x] = src[x * pix_stride];
 }
 
-#if defined(__ANDROID__)
 inline double read_sysfs_gpu_freq_mhz() noexcept {
     static const char* const kPaths[] = {
         "/sys/class/kgsl/kgsl-3d0/gpuclk",
@@ -139,352 +152,6 @@ struct AdpfHintGuard {
     }
 };
 
-struct VkBuf {
-    VkBuffer       buf       = VK_NULL_HANDLE;
-    VkDeviceMemory mem       = VK_NULL_HANDLE;
-    void*          mapped    = nullptr;
-    VkDeviceSize   size      = 0;
-    VkDeviceSize   alloc_sz  = 0;
-    bool           coherent  = false;
-};
-
-struct VulkanTxPipe {
-    VkInstance            inst           = VK_NULL_HANDLE;
-    VkPhysicalDevice      phys           = VK_NULL_HANDLE;
-    VkDevice              dev            = VK_NULL_HANDLE;
-    VkQueue               queue          = VK_NULL_HANDLE;
-    uint32_t              qfam           = 0;
-    VkDeviceSize          atom_sz        = 64;
-    VkCommandPool         cpool          = VK_NULL_HANDLE;
-    VkCommandBuffer       cmd_ep_1080_q4 = VK_NULL_HANDLE; // 1080p: 4080 E-DCT + 1/4 Probe (1020 WG, sub_shift=2)
-    VkCommandBuffer       cmd_ep_1080_q8 = VK_NULL_HANDLE; // 1080p Thermal Severe: 4080 E-DCT + 1/8 Probe (510 WG, sub_shift=3)
-    VkCommandBuffer       cmd_ep_720     = VK_NULL_HANDLE; // 720p:  1800 E-DCT + 1/4 Probe (450 WG, sub_shift=2)
-    VkCommandBuffer       cmd_ep_720_q8  = VK_NULL_HANDLE; // 720p Thermal Severe: 1800 E-DCT + 1/8 Probe (225 WG)
-    VkCommandBuffer       cmd_tick       = VK_NULL_HANDLE;
-    VkFence               fence          = VK_NULL_HANDLE;
-    VkFence               fence_ign      = VK_NULL_HANDLE;
-    bool                  ign_pending    = false;
-    VkDescriptorSetLayout dsl            = VK_NULL_HANDLE;
-    VkPipelineLayout      playout        = VK_NULL_HANDLE;
-    VkDescriptorPool      dpool          = VK_NULL_HANDLE;
-    VkDescriptorSet       ds_ep          = VK_NULL_HANDLE;
-    VkDescriptorSet       ds_q           = VK_NULL_HANDLE;
-    VkShaderModule        mod_edct       = VK_NULL_HANDLE;
-    VkShaderModule        mod_probe      = VK_NULL_HANDLE;
-    VkShaderModule        mod_quant      = VK_NULL_HANDLE;
-    VkPipeline            pipe_edct      = VK_NULL_HANDLE;
-    VkPipeline            pipe_probe     = VK_NULL_HANDLE;
-    VkPipeline            pipe_quant     = VK_NULL_HANDLE;
-
-    VkBuf b_res_in{};
-    VkBuf b_coeff{};
-    VkBuf b_dev_probe{};
-    VkBuf b_stg_probe{};
-    VkBuf b_params{};
-
-    std::string gpu_name;
-    bool ready = false;
-
-    uint32_t find_mem(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bits,
-                      VkMemoryPropertyFlags req, VkMemoryPropertyFlags avoid = 0u) const noexcept {
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-            const VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
-            if ((bits & (1u << i)) != 0u && (f & req) == req && (f & avoid) == 0u) {
-                return i;
-            }
-        }
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-            if ((bits & (1u << i)) != 0u && (mp.memoryTypes[i].propertyFlags & req) == req) {
-                return i;
-            }
-        }
-        return UINT32_MAX;
-    }
-
-    bool make_buf(const VkPhysicalDeviceMemoryProperties& mp, VkDeviceSize sz,
-                  VkBufferUsageFlags usage, VkMemoryPropertyFlags mflags,
-                  VkMemoryPropertyFlags avoid_flags, bool map_it, VkBuf& out) {
-        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, usage,
-                               VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-        if (vkCreateBuffer(dev, &bci, nullptr, &out.buf) != VK_SUCCESS) return false;
-        VkMemoryRequirements mr{};
-        vkGetBufferMemoryRequirements(dev, out.buf, &mr);
-        uint32_t mt = find_mem(mp, mr.memoryTypeBits, mflags, avoid_flags);
-        if (mt == UINT32_MAX && (mflags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u) {
-            mt = find_mem(mp, mr.memoryTypeBits,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u);
-        }
-        if (mt == UINT32_MAX) return false;
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
-        if (vkAllocateMemory(dev, &mai, nullptr, &out.mem) != VK_SUCCESS) return false;
-        if (vkBindBufferMemory(dev, out.buf, out.mem, 0) != VK_SUCCESS) return false;
-        out.size     = sz;
-        out.alloc_sz = mr.size;
-        out.coherent = (mp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
-        if (map_it) {
-            if (vkMapMemory(dev, out.mem, 0, mr.size, 0, &out.mapped) != VK_SUCCESS) return false;
-        }
-        return true;
-    }
-
-    void flush_buf(const VkBuf& b) const noexcept {
-        if (!b.mapped || b.coherent) return;
-        const VkDeviceSize aligned = std::min(b.alloc_sz, ((b.size + atom_sz - 1u) / atom_sz) * atom_sz);
-        VkMappedMemoryRange rng{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, aligned};
-        (void)vkFlushMappedMemoryRanges(dev, 1, &rng);
-    }
-
-    void invalidate_buf(const VkBuf& b) const noexcept {
-        if (!b.mapped || b.coherent) return;
-        const VkDeviceSize aligned = std::min(b.alloc_sz, ((b.size + atom_sz - 1u) / atom_sz) * atom_sz);
-        VkMappedMemoryRange rng{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, aligned};
-        (void)vkInvalidateMappedMemoryRanges(dev, 1, &rng);
-    }
-
-    bool make_pipe(const uint32_t* spv, size_t words, VkShaderModule& sm, VkPipeline& pipe) {
-        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
-                                      words * sizeof(uint32_t), spv};
-        if (vkCreateShaderModule(dev, &smci, nullptr, &sm) != VK_SUCCESS) return false;
-        VkComputePipelineCreateInfo cpci{};
-        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        cpci.stage.module = sm;
-        cpci.stage.pName = "main";
-        cpci.layout = playout;
-        return vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe) == VK_SUCCESS;
-    }
-
-    void record_ep_cmd(VkCommandBuffer cb, uint32_t edct_wgs, uint32_t probe_wgs, VkDeviceSize probe_bytes) {
-        VkMemoryBarrier bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-        VkMemoryBarrier to_xfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                VK_ACCESS_SHADER_WRITE_BIT,
-                                VK_ACCESS_TRANSFER_READ_BIT};
-        VkMemoryBarrier host_bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                 VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                                 VK_ACCESS_HOST_READ_BIT};
-        VkBufferCopy copy_probe{0, 0, probe_bytes};
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
-
-        vkBeginCommandBuffer(cb, &bi);
-        vkCmdFillBuffer(cb, b_dev_probe.buf, 0, VK_WHOLE_SIZE, 0u);
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &bar, 0, nullptr, 0, nullptr);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &ds_ep, 0, nullptr);
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
-        vkCmdDispatch(cb, edct_wgs, 1, 1);
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &bar, 0, nullptr, 0, nullptr);
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_probe);
-        vkCmdDispatch(cb, probe_wgs, 1, 1);
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 1, &to_xfer, 0, nullptr, 0, nullptr);
-        vkCmdCopyBuffer(cb, b_dev_probe.buf, b_stg_probe.buf, 1, &copy_probe);
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &host_bar, 0, nullptr, 0, nullptr);
-        vkEndCommandBuffer(cb);
-    }
-
-    bool init() {
-        VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "UllcLiveTx", 1, "ULLC", 1,
-                             VK_API_VERSION_1_1};
-        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai, 0, nullptr, 0, nullptr};
-        if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
-
-        uint32_t gcnt = 0;
-        vkEnumeratePhysicalDevices(inst, &gcnt, nullptr);
-        if (gcnt == 0) { shutdown(); return false; }
-        std::vector<VkPhysicalDevice> gpus(gcnt);
-        vkEnumeratePhysicalDevices(inst, &gcnt, gpus.data());
-        phys = gpus[0];
-
-        VkPhysicalDeviceProperties dp{};
-        vkGetPhysicalDeviceProperties(phys, &dp);
-        gpu_name = dp.deviceName;
-        atom_sz  = std::max<VkDeviceSize>(1u, dp.limits.nonCoherentAtomSize);
-
-        uint32_t qcnt = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(phys, &qcnt, nullptr);
-        std::vector<VkQueueFamilyProperties> qps(qcnt);
-        vkGetPhysicalDeviceQueueFamilyProperties(phys, &qcnt, qps.data());
-        qfam = UINT32_MAX;
-        for (uint32_t i = 0; i < qcnt; ++i) {
-            if ((qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0u) { qfam = i; break; }
-        }
-        if (qfam == UINT32_MAX) { shutdown(); return false; }
-
-        const float prio = 1.0f;
-        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qfam, 1, &prio};
-        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 0, nullptr, nullptr};
-        if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { shutdown(); return false; }
-        vkGetDeviceQueue(dev, qfam, 0, &queue);
-
-        VkPhysicalDeviceMemoryProperties mp{};
-        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
-        const VkMemoryPropertyFlags host_coh =
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        const VkMemoryPropertyFlags uma_cached =
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-        const VkMemoryPropertyFlags avoid_coh = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        const VkDeviceSize coeff_bytes = bench::kTotalCoeffs * sizeof(int16_t);
-        const VkDeviceSize probe_bytes = bench::kProbeBufWords * sizeof(uint32_t);
-
-        if (!make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, uma_cached, avoid_coh, true, b_res_in) ||
-            !make_buf(mp, coeff_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, uma_cached, avoid_coh, true, b_coeff) ||
-            !make_buf(mp, probe_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, avoid_coh, false, b_dev_probe) ||
-            !make_buf(mp, probe_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, uma_cached, 0u, true, b_stg_probe) ||
-            !make_buf(mp, sizeof(bench::ProbeParamsHost), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_coh, 0u, true, b_params)) {
-            shutdown();
-            return false;
-        }
-
-        VkDescriptorSetLayoutBinding bindings[4]{};
-        for (uint32_t b = 0; b < 4u; ++b) {
-            bindings[b].binding = b;
-            bindings[b].descriptorType = (b == 3u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            bindings[b].descriptorCount = 1;
-            bindings[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        }
-        VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bindings};
-        if (vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl) != VK_SUCCESS) { shutdown(); return false; }
-
-        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
-        if (vkCreatePipelineLayout(dev, &plci, nullptr, &playout) != VK_SUCCESS) { shutdown(); return false; }
-
-        if (!make_pipe(kEdctOnlySpv, kEdctOnlySpvWordCount, mod_edct, pipe_edct) ||
-            !make_pipe(kProbeOnlySpv, kProbeOnlySpvWordCount, mod_probe, pipe_probe) ||
-            !make_pipe(kQuantBatchSpv, kQuantBatchSpvWordCount, mod_quant, pipe_quant)) {
-            shutdown();
-            return false;
-        }
-
-        VkDescriptorPoolSize psizes[2]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
-        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 2, psizes};
-        if (vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool) != VK_SUCCESS) { shutdown(); return false; }
-
-        VkDescriptorSetLayout layouts[2]{dsl, dsl};
-        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 2, layouts};
-        VkDescriptorSet dsets[2]{};
-        if (vkAllocateDescriptorSets(dev, &dsai, dsets) != VK_SUCCESS) { shutdown(); return false; }
-        ds_ep = dsets[0];
-        ds_q  = dsets[1];
-
-        auto write_ds = [&](VkDescriptorSet ds, VkBuffer b0, VkBuffer b1, VkBuffer b2, VkBuffer b3) {
-            VkDescriptorBufferInfo dbis[4]{{b0, 0, VK_WHOLE_SIZE}, {b1, 0, VK_WHOLE_SIZE},
-                                           {b2, 0, VK_WHOLE_SIZE}, {b3, 0, VK_WHOLE_SIZE}};
-            VkWriteDescriptorSet ws[4]{};
-            for (uint32_t i = 0; i < 4u; ++i) {
-                ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                ws[i].dstSet = ds;
-                ws[i].dstBinding = i;
-                ws[i].descriptorCount = 1;
-                ws[i].descriptorType = (i == 3u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                ws[i].pBufferInfo = &dbis[i];
-            }
-            vkUpdateDescriptorSets(dev, 4, ws, 0, nullptr);
-        };
-        write_ds(ds_ep, b_res_in.buf, b_coeff.buf, b_dev_probe.buf, b_params.buf);
-        write_ds(ds_q,  b_res_in.buf, b_coeff.buf, b_dev_probe.buf, b_params.buf);
-
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
-                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qfam};
-        if (vkCreateCommandPool(dev, &cpci, nullptr, &cpool) != VK_SUCCESS) { shutdown(); return false; }
-
-        VkCommandBuffer cmds[5]{};
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool,
-                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 5};
-        if (vkAllocateCommandBuffers(dev, &cbai, cmds) != VK_SUCCESS) { shutdown(); return false; }
-        cmd_ep_1080_q4 = cmds[0];
-        cmd_ep_1080_q8 = cmds[1];
-        cmd_ep_720     = cmds[2];
-        cmd_tick       = cmds[3];
-        cmd_ep_720_q8  = cmds[4];
-
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-        if (vkCreateFence(dev, &fci, nullptr, &fence) != VK_SUCCESS) { shutdown(); return false; }
-        if (vkCreateFence(dev, &fci, nullptr, &fence_ign) != VK_SUCCESS) { shutdown(); return false; }
-
-        record_ep_cmd(cmd_ep_1080_q4, bench::kTotalSb, bench::kTotalSb >> 2u, probe_bytes); // 4080 E-DCT + 1020 Probe (1/4)
-        record_ep_cmd(cmd_ep_1080_q8, bench::kTotalSb, bench::kTotalSb >> 3u, probe_bytes); // 4080 E-DCT + 510 Probe  (1/8 Severe)
-        // Gate M7: 720p uses the row-stratified 40x45 probe grids (was a full 1800-WG probe: 3600 WG per frame).
-        record_ep_cmd(cmd_ep_720,     40u * 45u,       (40u * 45u) >> 2u,     probe_bytes); // 1800 E-DCT + 450 Probe (1/4)
-        record_ep_cmd(cmd_ep_720_q8,  40u * 45u,       (40u * 45u) >> 3u,     probe_bytes); // 1800 E-DCT + 225 Probe (1/8)
-
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
-        vkBeginCommandBuffer(cmd_tick, &bi);
-        vkCmdBindDescriptorSets(cmd_tick, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &ds_ep, 0, nullptr);
-        vkCmdBindPipeline(cmd_tick, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_edct);
-        vkCmdDispatch(cmd_tick, 1, 1, 1);
-        vkEndCommandBuffer(cmd_tick);
-
-        auto* params = static_cast<bench::ProbeParamsHost*>(b_params.mapped);
-        const auto warm_grid = build_delta_probe_grid_q4(160u);
-        bench::fill_probe_params(*params, warm_grid, 31u | (2u << 8u));
-        for (int w = 0; w < 24; ++w) {
-            run_cmd(cmd_ep_1080_q4);
-        }
-
-        ready = true;
-        return true;
-    }
-
-    void submit_async_tick() {
-        if (!ready || ign_pending) return;
-        vkResetFences(dev, 1, &fence_ign);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd_tick, 0, nullptr};
-        if (vkQueueSubmit(queue, 1, &si, fence_ign) == VK_SUCCESS) {
-            ign_pending = true;
-        }
-    }
-
-    void wait_async_tick() {
-        if (!ign_pending) return;
-        (void)vkWaitForFences(dev, 1, &fence_ign, VK_TRUE, 10'000'000ULL);
-        ign_pending = false;
-    }
-
-    void run_cmd(VkCommandBuffer cb) {
-        wait_async_tick();
-        vkResetFences(dev, 1, &fence);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
-        vkQueueSubmit(queue, 1, &si, fence);
-        (void)vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
-    }
-
-    void free_buf(VkBuf& b) {
-        if (b.mapped && b.mem) { vkUnmapMemory(dev, b.mem); b.mapped = nullptr; }
-        if (b.buf) { vkDestroyBuffer(dev, b.buf, nullptr); b.buf = VK_NULL_HANDLE; }
-        if (b.mem) { vkFreeMemory(dev, b.mem, nullptr); b.mem = VK_NULL_HANDLE; }
-    }
-
-    void shutdown() {
-        ready = false;
-        if (dev) {
-            vkDeviceWaitIdle(dev);
-            free_buf(b_res_in); free_buf(b_coeff);
-            free_buf(b_dev_probe); free_buf(b_stg_probe); free_buf(b_params);
-            if (fence_ign) vkDestroyFence(dev, fence_ign, nullptr);
-            if (fence) vkDestroyFence(dev, fence, nullptr);
-            if (cpool) vkDestroyCommandPool(dev, cpool, nullptr);
-            if (dpool) vkDestroyDescriptorPool(dev, dpool, nullptr);
-            if (pipe_edct) vkDestroyPipeline(dev, pipe_edct, nullptr);
-            if (pipe_probe) vkDestroyPipeline(dev, pipe_probe, nullptr);
-            if (pipe_quant) vkDestroyPipeline(dev, pipe_quant, nullptr);
-            if (mod_edct) vkDestroyShaderModule(dev, mod_edct, nullptr);
-            if (mod_probe) vkDestroyShaderModule(dev, mod_probe, nullptr);
-            if (mod_quant) vkDestroyShaderModule(dev, mod_quant, nullptr);
-            if (playout) vkDestroyPipelineLayout(dev, playout, nullptr);
-            if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
-            vkDestroyDevice(dev, nullptr);
-            dev = VK_NULL_HANDLE;
-        }
-        if (inst) { vkDestroyInstance(inst, nullptr); inst = VK_NULL_HANDLE; }
-    }
-};
 #endif
 
 } // namespace
@@ -589,7 +256,11 @@ struct UllcAndroidLiveTransmitter::Impl {
         uint32_t                                          target_frame_bytes = 0u; // tally/thermal target before rc_corr
         uint64_t                                          capture_ts_ns = 0ull;
         uint64_t                                          tx_slot_hash  = 0ull;
-        std::shared_ptr<std::vector<QuantizedSuperblock>> sbs_ptr;
+        std::shared_ptr<std::vector<QuantizedSuperblock>> sbs_ptr; // CPU path
+#if defined(__ANDROID__)
+        std::shared_ptr<vktx::FrameLease>                 gpu;     // Vulkan path: levels still being written by the GPU
+        bool                                              audit_hash = false;
+#endif
     };
     std::mutex                                        tx_mu;
     std::condition_variable                           tx_cv;
@@ -840,6 +511,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->in_direct_busy  = false;
     impl_->in_work_hint.store(false, std::memory_order_relaxed);
     impl_->tx_has_job      = false;
+    impl_->tx_job          = Impl::EncodedFrameJob{};
     impl_->recycle_sbs_ptr.reset();
     impl_->last_acked_clean_slot.store(0u, std::memory_order_relaxed);
     impl_->pending_ack_slot.store(0u, std::memory_order_relaxed);
@@ -1148,17 +820,35 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 job = std::move(impl_->tx_job);
                 impl_->tx_has_job = false;
             }
-            if (!job.sbs_ptr || job.sbs_ptr->empty()) continue;
-            const auto& job_sbs = *job.sbs_ptr;
+            std::span<const QuantizedSuperblock> job_sbs;
+#if defined(__ANDROID__)
+            if (job.gpu) {
+                const uint64_t t_w0 = mono_ns();
+                // Batch 0 enters rANS4 on the first fence, while the GPU still quantizes batches 1..7 and rebuilds the
+                // reference slot. Feedback keeps flowing during the wait.
+                auto& enc = *job.gpu->enc;
+                int st = 0;
+                while ((st = enc.poll_batch0(job.gpu->ring, 1'000'000ull)) == 0 && (mono_ns() - t_w0) < 1'000'000'000ull) {
+                    poll_feedback_ct();
+                }
+                if (st != 1) {
+                    impl_->force_anchor_req.store(true, std::memory_order_release);
+                    continue;
+                }
+                job.delta_q4 = enc.delta_q4(job.gpu->ring);
+                job_sbs = enc.superblocks(job.gpu->ring);
+            }
+#endif
+            if (job.sbs_ptr) job_sbs = *job.sbs_ptr;
+            if (job_sbs.empty()) continue;
+            const uint64_t t_rans0 = mono_ns();
+            std::atomic<bool> gpu_lost{false};
             const uint16_t batch_stride = job.is_720p ? 240u : 540u;
             const uint16_t last_cnt     = job.is_720p ? 120u : 300u;
 
             uint64_t frame_intra_sbs = 0ull;
-            const uint64_t frame_total_sbs = job.sbs_ptr ? uint64_t(job.sbs_ptr->size()) : 0ull;
-            if (job.sbs_ptr) {
-                for (const auto& q : *job.sbs_ptr) frame_intra_sbs += q.is_intra ? 1ull : 0ull;
-            }
-            const uint64_t t_r0 = mono_ns();
+            const uint64_t frame_total_sbs = uint64_t(job_sbs.size());
+            for (const auto& q : job_sbs) frame_intra_sbs += q.is_intra ? 1ull : 0ull;
             rans_pool.run_3way([&](int wid) {
                 const int b0 = (wid == 0) ? 0 : (wid == 1 ? 3 : 6);
                 const int b1 = (wid == 0) ? 3 : (wid == 1 ? 6 : 8);
@@ -1166,6 +856,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     const uint16_t sb0 = static_cast<uint16_t>(b * batch_stride);
                     const uint16_t cnt = (b == 7) ? last_cnt : batch_stride;
                     batch_pkts[b].clear();
+#if defined(__ANDROID__)
+                    if (b > 0 && job.gpu && !job.gpu->enc->wait_rest(job.gpu->ring)) {
+                        gpu_lost.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+#endif
                     encode_batch_rans4_alf({&job_sbs[sb0], cnt}, job.frame_id, static_cast<uint8_t>(b), sb0,
                                            job.delta_q4, job.eff_y_clean, job.pkt_flags, 8u,
                                            batch_pkts[b]);
@@ -1176,7 +872,11 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     }
                 }
             });
-            sum_rans_stage_ms += double(mono_ns() - t_r0) * 1e-6;
+            if (gpu_lost.load(std::memory_order_relaxed)) {
+                impl_->force_anchor_req.store(true, std::memory_order_release);
+                continue;
+            }
+            sum_rans_stage_ms += double(mono_ns() - t_rans0) * 1e-6;
             ++rans_stage_cnt;
 
             if (job.sbs_ptr.use_count() == 1) {
@@ -1186,6 +886,16 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
             job.sbs_ptr.reset();
+#if defined(__ANDROID__)
+            if (job.gpu && job.audit_hash && job.gpu->enc->wait_recon(job.gpu->ring)) {
+                const uint64_t tx_hash = ReferenceSlotBank::fnv1a_hash64(job.gpu->enc->recon_luma(job.gpu->ring));
+                std::lock_guard<std::mutex> hlk(impl_->hash_mu);
+                const size_t sh = job.frame_id & 127u;
+                impl_->hash_fid[sh] = job.frame_id;
+                impl_->hash_val[sh] = tx_hash;
+            }
+            job.gpu.reset(); // the ring entry is free again (the encoder still waits for its last fence before reuse)
+#endif
 
             const uint32_t hold_us = impl_->active_tally_on_air.load(std::memory_order_relaxed)
                                          ? 0u
@@ -1329,13 +1039,18 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         const auto freq_order = bench::build_freq_order();
 
 #if defined(__ANDROID__)
-        VulkanTxPipe vk{};
-        const bool vk_ok = vk.init();
+        auto vk = std::make_shared<vktx::VulkanTxEncoder>();
+        const bool vk_ok = vk->init();
         {
             std::lock_guard<std::mutex> slk(impl_->stats_mu);
             impl_->stats.vulkan_active = vk_ok;
-            impl_->stats.gpu_name = vk_ok ? vk.gpu_name : "CPU-Fallback";
+            impl_->stats.gpu_name = vk_ok ? vk->gpu_name() : "CPU-Fallback";
         }
+        if (!vk_ok) vk.reset();
+        int  gpu_prev_ring = -1; // last submitted frame: its delta* seeds the next probe grid
+        auto cpu_path = [&]() { return vk == nullptr; };
+#else
+        auto cpu_path = []() { return true; };
 #endif
 
         int W        = (impl_->desired_width.load(std::memory_order_relaxed) <= 1280u) ? 1280 : 1920;
@@ -1348,16 +1063,24 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         int TOTAL_SB = SB_COLS * SB_ROWS;
 
         std::array<std::vector<uint8_t>, 5> slots_y, slots_cb, slots_cr;
-        for (size_t s = 0; s < 5u; ++s) {
-            slots_y[s].assign(size_t(W) * H, 128u);
-            slots_cb[s].assign(size_t(CW) * CH, 128u);
-            slots_cr[s].assign(size_t(CW) * CH, 128u);
-        }
-        std::vector<uint8_t> next_y(size_t(W) * H, 128u);
-        std::vector<uint8_t> next_cb(size_t(CW) * CH, 128u);
-        std::vector<uint8_t> next_cr(size_t(CW) * CH, 128u);
-        std::vector<uint16_t> sb_blk_nz_mask(size_t(TOTAL_SB), 0x0FFFu);
-        ReferenceSlotBank slot_bank(W, H);
+        std::vector<uint8_t> next_y, next_cb, next_cr;
+        // The CPU reference bank exists only without Vulkan: the GPU keeps its slots in DEVICE_LOCAL memory.
+        auto reset_slots = [&]() {
+            if (cpu_path()) {
+                for (size_t s = 0; s < 5u; ++s) {
+                    slots_y[s].assign(size_t(W) * H, 128u);
+                    slots_cb[s].assign(size_t(CW) * CH, 128u);
+                    slots_cr[s].assign(size_t(CW) * CH, 128u);
+                }
+                next_y.assign(size_t(W) * H, 128u);
+                next_cb.assign(size_t(CW) * CH, 128u);
+                next_cr.assign(size_t(CW) * CH, 128u);
+            }
+#if defined(__ANDROID__)
+            if (vk) (void)vk->clear_slots();
+#endif
+        };
+        reset_slots();
 
         uint32_t fid = 1u;
         uint32_t ring_slot = 0u;
@@ -1456,42 +1179,6 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
         double sum_gpu_ms = 0.0, sum_tot_ms = 0.0;
         uint64_t last_vk_keepwarm_ns = mono_ns();
-        std::mutex recon_mu;
-        std::condition_variable recon_cv;
-        std::condition_variable recon_idle_cv;
-        std::function<void()> recon_task;
-        std::atomic<bool> recon_busy{false};
-        bool recon_stop = false;
-        std::thread bg_recon_worker([&]() {
-#if defined(__ANDROID__) || defined(__linux__)
-            cpu_set_t mask;
-            CPU_ZERO(&mask);
-            for (int c = 0; c < 4; ++c) CPU_SET(static_cast<size_t>(c), &mask);
-            (void)::sched_setaffinity(0, sizeof(mask), &mask);
-#endif
-            while (true) {
-                std::function<void()> fn;
-                {
-                    std::unique_lock<std::mutex> rlk(recon_mu);
-                    recon_cv.wait(rlk, [&]() { return recon_stop || static_cast<bool>(recon_task); });
-                    if (recon_stop && !recon_task) break;
-                    fn = std::move(recon_task);
-                    recon_task = nullptr;
-                }
-                if (fn) fn();
-                {
-                    std::lock_guard<std::mutex> rlk(recon_mu);
-                    recon_busy.store(false, std::memory_order_release);
-                }
-                recon_idle_cv.notify_all();
-            }
-        });
-
-        auto wait_bg_recon_idle = [&]() {
-            if (!recon_busy.load(std::memory_order_acquire)) return;
-            std::unique_lock<std::mutex> rlk(recon_mu);
-            recon_idle_cv.wait(rlk, [&]() { return !recon_busy.load(std::memory_order_acquire); });
-        };
 
         while (impl_->running.load(std::memory_order_acquire)) {
             // Gate M5.2 4.1: Warm Standby (> 1.5 s without C(t) or LVSP keepalive):
@@ -1590,9 +1277,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 } else {
 #if defined(__ANDROID__)
                     const uint64_t now_kw = mono_ns();
-                    if (vk.ready && (now_kw - last_vk_keepwarm_ns) >= 4'000'000ULL) {
-                        vk.wait_async_tick();
-                        vk.submit_async_tick();
+                    if (vk && (now_kw - last_vk_keepwarm_ns) >= 4'000'000ULL) {
+                        vk->keep_warm();
                         last_vk_keepwarm_ns = now_kw;
                     }
 #endif
@@ -1606,7 +1292,6 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const int want_h     = (want_w == 1280) ? 720  : 1088;
             const bool did_epoch_reset = impl_->epoch_reset_req.exchange(false, std::memory_order_acq_rel);
             if (want_w != W || want_h != H || did_epoch_reset) {
-                wait_bg_recon_idle();
                 if (want_w != W || want_h != H) {
                     W        = want_w;
                     VIS_H    = want_vis_h;
@@ -1616,24 +1301,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     SB_COLS  = W / 32;
                     SB_ROWS  = H / 16;
                     TOTAL_SB = SB_COLS * SB_ROWS;
-                    for (size_t s = 0; s < 5u; ++s) {
-                        slots_y[s].assign(size_t(W) * H, 128u);
-                        slots_cb[s].assign(size_t(CW) * CH, 128u);
-                        slots_cr[s].assign(size_t(CW) * CH, 128u);
-                    }
-                    next_y.assign(size_t(W) * H, 128u);
-                    next_cb.assign(size_t(CW) * CH, 128u);
-                    next_cr.assign(size_t(CW) * CH, 128u);
-                    sb_blk_nz_mask.assign(size_t(TOTAL_SB), 0x0FFFu);
-                    slot_bank = ReferenceSlotBank(W, H);
-                } else {
-                    for (size_t s = 0; s < 5u; ++s) {
-                        std::fill(slots_y[s].begin(), slots_y[s].end(), uint8_t(128u));
-                        std::fill(slots_cb[s].begin(), slots_cb[s].end(), uint8_t(128u));
-                        std::fill(slots_cr[s].begin(), slots_cr[s].end(), uint8_t(128u));
-                    }
-                    slot_bank = ReferenceSlotBank(W, H);
                 }
+                reset_slots();
                 impl_->slot0_acked.store(false, std::memory_order_release);
                 impl_->last_acked_clean_slot.store(0u, std::memory_order_release);
                 impl_->pending_ack_slot.store(0u, std::memory_order_release);
@@ -1699,7 +1368,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const double target_frame_bytes = (double(eff_kbps) * 1000.0 / 8.0) * budget_dt_s;
 
 #if defined(__ANDROID__)
-            if (vk.ready) vk.submit_async_tick();
+            if (vk) vk->keep_warm();
 #endif
             {
                 std::lock_guard<std::mutex> slk(impl_->sensor_mu);
@@ -1707,24 +1376,10 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 (void)impl_->whip_gate.step_and_can_lock_anchor(impl_->last_omega_deg_s);
             }
 
-            std::shared_ptr<std::vector<QuantizedSuperblock>> sbs_ptr;
-            {
-                std::lock_guard<std::mutex> lk(impl_->tx_mu);
-                sbs_ptr = std::move(impl_->recycle_sbs_ptr);
-            }
-            if (!sbs_ptr || sbs_ptr->size() != size_t(TOTAL_SB)) {
-                sbs_ptr = std::make_shared<std::vector<QuantizedSuperblock>>(size_t(TOTAL_SB));
-            }
-            auto& frame_sbs = *sbs_ptr;
-
             const bool explicit_anchor  = impl_->force_anchor_req.exchange(false, std::memory_order_acq_rel);
             const bool need_init_anchor = explicit_anchor || (fid == 1u) ||
                                           (!impl_->slot0_acked.load(std::memory_order_acquire) && (fid % 15u == 0u));
             const bool is_anchor = need_init_anchor;
-            if (is_anchor) {
-                wait_bg_recon_idle(); // Ensure bg_recon_worker never races with synchronous anchor slot 0 update!
-            }
-
             const uint32_t prev_slot = is_anchor
                                            ? 0u
                                            : static_cast<uint32_t>(impl_->last_acked_clean_slot.load(std::memory_order_acquire));
@@ -1736,7 +1391,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     pend = 0u;
                     impl_->pending_ack_slot.store(0u, std::memory_order_release);
                 }
-                if (pend == 0u && !recon_busy.load(std::memory_order_acquire)) {
+                if (pend == 0u) {
                     do {
                         ring_slot = (ring_slot % 4u) + 1u;
                     } while (ring_slot == prev_slot || ring_slot == prev_dst_slot);
@@ -1765,14 +1420,148 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             // Thermal CRITICAL forces it even ON AIR: DropL2 is only drift-free when references never hold L2.
             const bool ref_excl_l2   = !(tally_air && clean_l2_chan) || therm_level >= 2u;
 
-#if defined(__ANDROID__)
-            int32_t* vk_res_packed = vk.ready ? static_cast<int32_t*>(vk.b_res_in.mapped) : nullptr;
-#else
-            int32_t* vk_res_packed = nullptr;
-#endif
-
             const int slice_r1 = SB_ROWS / 3;
             const int slice_r2 = (2 * SB_ROWS) / 3;
+            auto run_rows_3way = [&](const std::function<void(int, int)>& fn) {
+                pool.run_3way([&](int wid) {
+                    const int y0 = (wid == 0) ? 0 : (wid == 1 ? slice_r1 : slice_r2);
+                    const int y1 = (wid == 0) ? slice_r1 : (wid == 1 ? slice_r2 : SB_ROWS);
+                    fn(y0, y1);
+                });
+            };
+            auto release_direct_cam = [&]() {
+                if (!use_direct_cam) return;
+                {
+                    std::lock_guard<std::mutex> lk(impl_->in_mu);
+                    impl_->in_direct_busy = false;
+                }
+                impl_->in_direct_done_cv.notify_all();
+            };
+            // `encode_batch_rans4_alf` takes encoder-input flags (kAlfInFlag*), not the wire byte of `pack_alf_flags`:
+            // there bit 7 means ProgramOnAir, here it means PreviewOffAir (the wire tally and the FEC tag were inverted).
+            const bool drop_l2 = ref_excl_l2 &&
+                                 (therm_level >= 2u ||
+                                  (!tally_air && impl_->preview_l2_cut.load(std::memory_order_relaxed)));
+            Impl::EncodedFrameJob out_job{};
+            out_job.frame_id      = fid;
+            out_job.dst_slot      = static_cast<uint8_t>(dst_slot);
+            out_job.epoch_id      = cur_ep;
+            out_job.is_720p       = is_720p;
+            out_job.eff_y_clean   = static_cast<int16_t>(eff_y_clean);
+            out_job.pkt_flags     = static_cast<uint8_t>((is_anchor ? kAlfInFlagAnchor : 0u)
+                                                       | (ref_excl_l2 ? kAlfInFlagRefExcludesL2 : 0u)
+                                                       | (tally_air ? 0u : kAlfInFlagPreviewOffAir)
+                                                       | (drop_l2 ? kAlfInFlagDropL2 : 0u));
+            out_job.tally_air     = tally_air ? 1u : 0u;
+            out_job.target_frame_bytes = static_cast<uint32_t>(std::clamp(target_frame_bytes, 0.0, 4.0e6));
+            out_job.capture_ts_ns = static_cast<uint64_t>(cap_ts);
+            auto post_job = [&]() {
+                {
+                    std::lock_guard<std::mutex> lk(impl_->tx_mu);
+                    impl_->tx_job     = std::move(out_job);
+                    impl_->tx_has_job = true;
+                }
+                impl_->tx_cv.notify_one();
+            };
+            // The slot now belongs to this frame: an ACK that names `fid` confirms it.
+            auto publish_slot_owner = [&]() {
+                std::lock_guard<std::mutex> alk(impl_->ack_mu);
+                impl_->slot_owner_fid[dst_slot].store(fid, std::memory_order_release);
+                if (impl_->slot_early_ack_fid[dst_slot] == fid) {
+                    impl_->apply_slot_ack_locked(static_cast<uint8_t>(dst_slot));
+                    ++impl_->early_acks;
+                }
+            };
+            double prep_ms = 0.0, flush_ms = 0.0, vk_run_ms = 0.0, quant_ms = 0.0, gpu_ms = 0.0;
+
+#if defined(__ANDROID__)
+            if (vk) {
+                // Gate M8-A: the CPU only uploads the camera planes; residual, E-DCT, probe, delta*, quantization and the
+                // reference slot all stay on the GPU. Nothing below waits for this frame.
+                vktx::FrameTimes gt{};
+                if (gpu_prev_ring >= 0 && vk->wait_batch0(gpu_prev_ring)) {
+                    cur_delta_q4 = vk->delta_q4(gpu_prev_ring);
+                    if (vk->frame_times(gpu_prev_ring, gt)) {
+                        gpu_ms    = gt.crit_ms + gt.rest_ms + gt.recon_ms;
+                        vk_run_ms = gt.crit_ms;
+                        quant_ms  = gt.rest_ms;
+                    }
+                }
+                const int ring = vk->acquire(); // -1 only when the device is lost or the TX thread is stuck: skip the frame
+                auto lease = (ring >= 0) ? std::make_shared<vktx::FrameLease>(vk, ring) : nullptr;
+                if (lease) {
+                    const uint64_t t_prep0 = mono_ns();
+                    uint8_t* const up_y  = vk->input_planes(ring);
+                    uint8_t* const up_cb = up_y + size_t(W) * size_t(H);
+                    uint8_t* const up_cr = up_cb + size_t(CW) * size_t(CH);
+                    run_rows_3way([&](int y0, int y1) {
+                        for (int y = y0 * 16; y < y1 * 16; ++y) {
+                            const int sy = std::min(y, cur_src_h - 1);
+                            std::memcpy(up_y + size_t(y) * size_t(W), cur_y + size_t(sy) * size_t(cur_y_stride), size_t(W));
+                        }
+                        for (int y = y0 * 8; y < y1 * 8; ++y) {
+                            const int sy = std::min(y, cur_src_ch - 1);
+                            const size_t src = size_t(sy) * size_t(cur_uv_row_stride), dst = size_t(y) * size_t(CW);
+                            copy_chroma_row(up_cb + dst, cur_cb + src, CW, cur_uv_pix_stride);
+                            copy_chroma_row(up_cr + dst, cur_cr + src, CW, cur_uv_pix_stride);
+                        }
+                    });
+                    prep_ms = double(mono_ns() - t_prep0) * 1e-6;
+                }
+                release_direct_cam();
+
+                if (is_anchor) cur_delta_q4 = std::max<uint16_t>(cur_delta_q4, 160u);
+                const double rc_corr_enc = double(impl_->rc_corr_milli[tally_air ? 1 : 0].load(std::memory_order_relaxed)) * 1e-3;
+                vktx::FrameParams fp{};
+                fp.width            = uint32_t(W);
+                fp.height           = uint32_t(H);
+                fp.ref_slot         = prev_slot;
+                fp.dst_slot         = dst_slot;
+                fp.eff_y_clean      = eff_y_clean;
+                fp.batch_height_px  = batch_h_px;
+                fp.is_anchor        = is_anchor;
+                fp.ref_excludes_l2  = ref_excl_l2;
+                fp.reconstruct      = is_ref_candidate;
+                fp.read_back_slot_y = impl_->cfg.audit_slot_hash;
+                fp.probe_grid_q4    = build_delta_probe_grid_q4(cur_delta_q4);
+                fp.probe_sub_shift  = thermal_severe ? 3u : 2u;
+                fp.frame_phase      = fid & 7u;
+                fp.target_total_bits = static_cast<uint32_t>(
+                    std::max(10000.0, target_frame_bytes * rc_corr_enc * 8.0 * 0.82));
+                fp.target_reliable_bits = static_cast<uint32_t>(double(fp.target_total_bits) * 0.72);
+
+                const uint64_t t_sub0 = mono_ns();
+                if (lease && vk->submit(ring, fp)) {
+                    flush_ms = double(mono_ns() - t_sub0) * 1e-6;
+                    gpu_prev_ring = ring;
+                    if (is_ref_candidate) publish_slot_owner(); // queue order: later frames read the finished slot
+                    out_job.gpu = std::move(lease);
+                    out_job.audit_hash = is_ref_candidate && impl_->cfg.audit_slot_hash;
+                    post_job();
+                } else {
+                    if (is_anchor || !vk->ready()) impl_->force_anchor_req.store(true, std::memory_order_release);
+                    if (!vk->ready()) { // device lost: continue on the CPU path from a fresh anchor
+                        lease.reset();
+                        vk.reset();
+                        gpu_prev_ring = -1;
+                        impl_->epoch_reset_req.store(true, std::memory_order_release);
+                        std::lock_guard<std::mutex> slk(impl_->stats_mu);
+                        impl_->stats.vulkan_active = false;
+                        impl_->stats.gpu_name = "CPU-Fallback";
+                    }
+                }
+            } else
+#endif
+            {
+            std::shared_ptr<std::vector<QuantizedSuperblock>> sbs_ptr;
+            {
+                std::lock_guard<std::mutex> lk(impl_->tx_mu);
+                sbs_ptr = std::move(impl_->recycle_sbs_ptr);
+            }
+            if (!sbs_ptr || sbs_ptr->size() != size_t(TOTAL_SB)) {
+                sbs_ptr = std::make_shared<std::vector<QuantizedSuperblock>>(size_t(TOTAL_SB));
+            }
+            auto& frame_sbs = *sbs_ptr;
 
             auto prep_slice = [&](int sby0, int sby1) {
                 for (int sby = sby0; sby < sby1; ++sby) {
@@ -1806,81 +1595,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         qsb.ref_slot = use_intra ? 0u : static_cast<uint8_t>(prev_slot);
                         qsb.mv_diff_qpel[0] = qsb.mv_diff_qpel[1] = qsb.mv_diff_qpel[2] = qsb.mv_diff_qpel[3] = 0;
 
-                        if (vk_res_packed) {
-                            int32_t* dst_p = vk_res_packed + size_t(idx) * 384u;
-                            for (int b = 0; b < 8; ++b) {
-                                const int bx = sbx * 32 + (b & 3) * 8;
-                                const int by = sby * 16 + (b >> 2) * 8;
-#if defined(__ARM_NEON)
-                                const uint8x8_t v128 = vdup_n_u8(128u);
-                                for (int r = 0; r < 8; ++r) {
-                                    const int sy = std::min(by + r, cur_src_h - 1);
-                                    const size_t src_off = size_t(sy) * size_t(cur_y_stride) + bx;
-                                    const size_t ref_off = size_t(by + r) * size_t(W) + bx;
-                                    const uint8x8_t vc = vld1_u8(&cur_y[src_off]);
-                                    const uint8x8_t vp = use_intra ? v128 : vld1_u8(&ref_y[ref_off]);
-                                    const int16x8_t vd = vreinterpretq_s16_u16(vsubl_u8(vc, vp));
-                                    vst1q_s16(reinterpret_cast<int16_t*>(&dst_p[b * 32 + r * 4]), vd);
-                                }
-#else
-                                for (int r = 0; r < 8; ++r) {
-                                    const int sy = std::min(by + r, cur_src_h - 1);
-                                    const size_t src_off = size_t(sy) * size_t(cur_y_stride) + bx;
-                                    const size_t ref_off = size_t(by + r) * size_t(W) + bx;
-                                    for (int c = 0; c < 8; c += 2) {
-                                        const int16_t p0 = use_intra ? 128 : int16_t(ref_y[ref_off + c]);
-                                        const int16_t p1 = use_intra ? 128 : int16_t(ref_y[ref_off + c + 1]);
-                                        const int16_t d0 = int16_t(int(cur_y[src_off + c]) - p0);
-                                        const int16_t d1 = int16_t(int(cur_y[src_off + c + 1]) - p1);
-                                        dst_p[b * 32 + r * 4 + (c >> 1)] = static_cast<int32_t>(pack_i16_pair_u32(d0, d1));
-                                    }
-                                }
-#endif
-                            }
-                            for (int p = 0; p < 2; ++p) {
-                                const uint8_t* sc = (p == 0) ? cur_cb : cur_cr;
-                                const uint8_t* rc = (p == 0) ? ref_cb : ref_cr;
-                                for (int hb = 0; hb < 2; ++hb) {
-                                    const int b  = 8 + p * 2 + hb;
-                                    const int cx = sbx * 16 + hb * 8;
-                                    const int cy = sby * 8;
-#if defined(__ARM_NEON)
-                                    const uint8x8_t v128 = vdup_n_u8(128u);
-                                    for (int r = 0; r < 8; ++r) {
-                                        const int scy = std::min(cy + r, cur_src_ch - 1);
-                                        const size_t src_row = size_t(scy) * size_t(cur_uv_row_stride);
-                                        const size_t ref_off = size_t(cy + r) * size_t(CW) + cx;
-                                        uint8x8_t vc;
-                                        if (cur_uv_pix_stride == 1) {
-                                            vc = vld1_u8(&sc[src_row + cx]);
-                                        } else if (cur_uv_pix_stride == 2 && (scy + 1 < cur_src_ch || cx + 8 < CW)) {
-                                            vc = vld2_u8(&sc[src_row + cx * 2]).val[0];
-                                        } else {
-                                            uint8_t tmp8[8];
-                                            for (int c = 0; c < 8; ++c) tmp8[c] = sc[src_row + (cx + c) * cur_uv_pix_stride];
-                                            vc = vld1_u8(tmp8);
-                                        }
-                                        const uint8x8_t vp = use_intra ? v128 : vld1_u8(&rc[ref_off]);
-                                        const int16x8_t vd = vreinterpretq_s16_u16(vsubl_u8(vc, vp));
-                                        vst1q_s16(reinterpret_cast<int16_t*>(&dst_p[b * 32 + r * 4]), vd);
-                                    }
-#else
-                                    for (int r = 0; r < 8; ++r) {
-                                        const int scy = std::min(cy + r, cur_src_ch - 1);
-                                        const size_t src_row = size_t(scy) * size_t(cur_uv_row_stride);
-                                        const size_t ref_off = size_t(cy + r) * size_t(CW) + cx;
-                                        for (int c = 0; c < 8; c += 2) {
-                                            const int16_t p0 = use_intra ? 128 : int16_t(rc[ref_off + c]);
-                                            const int16_t p1 = use_intra ? 128 : int16_t(rc[ref_off + c + 1]);
-                                            const int16_t d0 = int16_t(int(sc[src_row + (cx + c) * cur_uv_pix_stride]) - p0);
-                                            const int16_t d1 = int16_t(int(sc[src_row + (cx + c + 1) * cur_uv_pix_stride]) - p1);
-                                            dst_p[b * 32 + r * 4 + (c >> 1)] = static_cast<int32_t>(pack_i16_pair_u32(d0, d1));
-                                        }
-                                    }
-#endif
-                                }
-                            }
-                        } else {
+                        {
                             // Host CPU fallback path (non-Android tests)
                             for (int b = 0; b < 8; ++b) {
                                 const int bx = sbx * 32 + (b & 3) * 8;
@@ -1929,76 +1644,17 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             };
 
             const uint64_t t_prep0 = mono_ns();
-            pool.run_3way([&](int wid) {
-                const int y0 = (wid == 0) ? 0 : (wid == 1 ? slice_r1 : slice_r2);
-                const int y1 = (wid == 0) ? slice_r1 : (wid == 1 ? slice_r2 : SB_ROWS);
-                prep_slice(y0, y1);
-            });
-            const double prep_ms = double(mono_ns() - t_prep0) * 1e-6;
-            double flush_ms = 0.0, vk_run_ms = 0.0;
-            if (use_direct_cam) {
-                {
-                    std::lock_guard<std::mutex> lk(impl_->in_mu);
-                    impl_->in_direct_busy = false;
-                }
-                impl_->in_direct_done_cv.notify_all();
-            }
+            run_rows_3way(prep_slice);
+            prep_ms = double(mono_ns() - t_prep0) * 1e-6;
+            release_direct_cam();
 
-            const uint64_t t_gpu0 = mono_ns();
             bench::ProbeParamsHost qparams{};
-#if defined(__ANDROID__)
-            if (vk.ready) {
-                vk.flush_buf(vk.b_res_in);
-                flush_ms = double(mono_ns() - t_gpu0) * 1e-6;
-                if (is_anchor) cur_delta_q4 = std::max<uint16_t>(cur_delta_q4, 160u);
-                auto grid = build_delta_probe_grid_q4(cur_delta_q4);
-                auto* params = static_cast<bench::ProbeParamsHost*>(vk.b_params.mapped);
-                const uint32_t sub_shift = thermal_severe ? 3u : 2u;
-                const uint32_t probe_w   = 31u | (sub_shift << 8u) | ((fid & 7u) << 16u);
-                bench::fill_probe_params(*params, grid, probe_w, uint32_t(SB_COLS), uint32_t(SB_ROWS));
-                VkCommandBuffer ep_cb = is_720p ? (thermal_severe ? vk.cmd_ep_720_q8 : vk.cmd_ep_720)
-                                                : (thermal_severe ? vk.cmd_ep_1080_q8 : vk.cmd_ep_1080_q4);
-                const uint64_t t_vk0 = mono_ns();
-                vk.run_cmd(ep_cb);
-                vk_run_ms = double(mono_ns() - t_vk0) * 1e-6;
-                vk.invalidate_buf(vk.b_stg_probe);
-                vk.invalidate_buf(vk.b_coeff);
-
-                const auto* pbuf = static_cast<const uint32_t*>(vk.b_stg_probe.mapped);
-                std::array<uint32_t, kProbeCount> probe_all_bits{};
-                std::array<uint32_t, kProbeCount> probe_u0u1_bits{};
-                for (size_t p = 0; p < kProbeCount; ++p) {
-                    uint64_t all_b = 0ull, u01_b = 0ull;
-                    for (uint32_t st = 0; st < bench::kProbeStripes; ++st) {
-                        all_b += pbuf[st * bench::kStripeStrideU32 + p];
-                        u01_b += pbuf[st * bench::kStripeStrideU32 + 6u + p];
-                    }
-                    probe_all_bits[p]  = static_cast<uint32_t>(std::clamp<uint64_t>(all_b, 1ull, 0xFFFFFFFFull));
-                    probe_u0u1_bits[p] = static_cast<uint32_t>(std::clamp<uint64_t>(u01_b, 1ull, 0xFFFFFFFFull));
-                }
-                const double rc_corr_enc = double(impl_->rc_corr_milli[tally_air ? 1 : 0].load(std::memory_order_relaxed)) * 1e-3;
-                const uint32_t target_total_bits    = static_cast<uint32_t>(
-                    std::max(10000.0, target_frame_bytes * rc_corr_enc * 8.0 * 0.82));
-                const uint32_t target_reliable_bits = static_cast<uint32_t>(double(target_total_bits) * 0.72);
-                const auto dual = solve_frame_delta_nonref_aware_q4(
-                    grid, probe_all_bits, probe_u0u1_bits, target_reliable_bits, target_total_bits, ref_excl_l2);
-                cur_delta_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(dual.delta_q4, 16u, 768u));
-
-                grid[2] = cur_delta_q4;
-                bench::fill_probe_params(qparams, grid, 0u, uint32_t(SB_COLS), uint32_t(SB_ROWS));
-            }
-#else
             {
-                (void)target_frame_bytes;
-                (void)last_freq_poll_ns;
-                (void)last_vk_keepwarm_ns;
                 if (is_anchor) cur_delta_q4 = std::max<uint16_t>(cur_delta_q4, 96u);
                 auto grid = build_delta_probe_grid_q4(cur_delta_q4);
                 grid[2] = cur_delta_q4;
                 bench::fill_probe_params(qparams, grid, 0u, uint32_t(SB_COLS), uint32_t(SB_ROWS));
             }
-#endif
-            const double gpu_ms = double(mono_ns() - t_gpu0) * 1e-6;
 
             const uint16_t base_freq_q4 = static_cast<uint16_t>(std::clamp<uint32_t>(uint32_t(cur_delta_q4) * 32u, 1u, 65535u));
             const uint16_t dy_dc_q4     = scale_step_q4(base_freq_q4, kDcStepScaleQ8);
@@ -2013,147 +1669,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 scale_step_q4(base_freq_q4, kChromaLayerScaleQ8[2])
             };
 
-#if defined(__ANDROID__)
-            const int32_t* vk_c_packed = vk.ready ? static_cast<const int32_t*>(vk.b_coeff.mapped) : nullptr;
-#else
-            const int32_t* vk_c_packed = nullptr;
-#endif
-            const uint32_t* iy_v = qparams.inv_delta_y_q16[2];
-            const uint32_t* ic_v = qparams.inv_delta_uv_q16[2];
             const uint32_t* xi_v = qparams.xi_theta_q16;
-            const int max_ref_g_y  = ref_excl_l2 ? 8 : 16;
-            const int max_ref_g_uv = ref_excl_l2 ? 20 : 24;
 
             auto quantize_slice = [&](int sby0, int sby1) {
                 for (int sby = sby0; sby < sby1; ++sby) {
                     for (int sbx = 0; sbx < SB_COLS; ++sbx) {
                         const int idx = sby * SB_COLS + sbx;
                         QuantizedSuperblock& qsb = frame_sbs[size_t(idx)];
-                        slot_bank.set_state_direct(int(dst_slot), idx, SuperblockCleanState::CleanConfirmed);
 
-                        uint16_t blk_nz_ref_mask = 0x0FFFu;
-                        if (vk_c_packed) {
-                            const int32_t* src_p = vk_c_packed + size_t(idx) * 384u;
-                            blk_nz_ref_mask = 0u;
-
-                            for (int g = 0; g < 16; ++g) {
-                                const uint32_t lay = (g < 2) ? 0u : ((g < 8) ? 1u : 2u);
-                                const uint32_t xi_q16 = xi_v[lay];
-                                const uint32_t inv_ac = iy_v[lay];
-                                const uint32_t inv_dc = iy_v[3];
-                                const uint32_t inv_max = (g == 0) ? std::max(inv_ac, inv_dc) : inv_ac;
-                                const int zero_thr = (inv_max > 0u && xi_q16 < 65536u)
-                                                         ? int(((65535u - xi_q16) / inv_max) + 1u)
-                                                         : 1;
-                                alignas(16) int16_t grp_c[32];
-#if defined(__ARM_NEON)
-                                const auto* gp = reinterpret_cast<const int16_t*>(src_p + g * 16);
-                                const int16x8_t v0 = vld1q_s16(gp + 0);
-                                const int16x8_t v1 = vld1q_s16(gp + 8);
-                                const int16x8_t v2 = vld1q_s16(gp + 16);
-                                const int16x8_t v3 = vld1q_s16(gp + 24);
-                                const int16x8_t vm = vmaxq_s16(vmaxq_s16(vqabsq_s16(v0), vqabsq_s16(v1)),
-                                                               vmaxq_s16(vqabsq_s16(v2), vqabsq_s16(v3)));
-                                if (int(vmaxvq_s16(vm)) < zero_thr) {
-                                    std::memset(&qsb.q[g * 32], 0, 32u * sizeof(int16_t));
-                                    continue;
-                                }
-                                vst1q_s16(grp_c + 0,  v0);
-                                vst1q_s16(grp_c + 8,  v1);
-                                vst1q_s16(grp_c + 16, v2);
-                                vst1q_s16(grp_c + 24, v3);
-#else
-                                std::memcpy(grp_c, src_p + g * 16, 64u);
-                                (void)zero_thr;
-#endif
-                                int16_t qtmp[32];
-                                uint32_t sum_a = 0u;
-                                for (int sub = 0; sub < 16; ++sub) {
-                                    const int c0 = grp_c[sub * 2 + 0];
-                                    const int c1 = grp_c[sub * 2 + 1];
-                                    const uint32_t inv_d = (g == 0 && (sub >> 2) == 0) ? inv_dc : inv_ac;
-                                    const uint32_t m0 = static_cast<uint32_t>(std::abs(c0));
-                                    const uint32_t m1 = static_cast<uint32_t>(std::abs(c1));
-                                    const uint32_t a0 = (m0 == 0u) ? 0u : std::min<uint32_t>((m0 * inv_d + xi_q16) >> 16u, 32767u);
-                                    const uint32_t a1 = (m1 == 0u) ? 0u : std::min<uint32_t>((m1 * inv_d + xi_q16) >> 16u, 32767u);
-                                    sum_a += a0 + a1;
-                                    qtmp[sub * 2 + 0] = static_cast<int16_t>((c0 < 0) ? -int(a0) : int(a0));
-                                    qtmp[sub * 2 + 1] = static_cast<int16_t>((c1 < 0) ? -int(a1) : int(a1));
-                                }
-                                if (lay != 0u && sum_a == 1u) {
-                                    sum_a = 0u;
-                                }
-                                if (sum_a != 0u) {
-                                    std::memcpy(&qsb.q[g * 32], qtmp, 32u * sizeof(int16_t));
-                                    if (g < max_ref_g_y) {
-                                        for (int sub = 0; sub < 16; ++sub) {
-                                            const int b0 = (sub & 3) * 2;
-                                            if (qtmp[sub * 2 + 0] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
-                                            if (qtmp[sub * 2 + 1] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << (b0 + 1));
-                                        }
-                                    }
-                                } else {
-                                    std::memset(&qsb.q[g * 32], 0, 32u * sizeof(int16_t));
-                                }
-                            }
-                            for (int g = 16; g < 24; ++g) {
-                                const uint32_t lay = (g == 16) ? 0u : ((g < 20) ? 1u : 2u);
-                                const uint32_t xi_q16 = xi_v[lay];
-                                const uint32_t inv_d  = ic_v[lay];
-                                const int zero_thr = (inv_d > 0u && xi_q16 < 65536u)
-                                                         ? int(((65535u - xi_q16) / inv_d) + 1u)
-                                                         : 1;
-                                alignas(16) int16_t grp_c[32];
-#if defined(__ARM_NEON)
-                                const auto* gp = reinterpret_cast<const int16_t*>(src_p + g * 16);
-                                const int16x8_t v0 = vld1q_s16(gp + 0);
-                                const int16x8_t v1 = vld1q_s16(gp + 8);
-                                const int16x8_t v2 = vld1q_s16(gp + 16);
-                                const int16x8_t v3 = vld1q_s16(gp + 24);
-                                const int16x8_t vm = vmaxq_s16(vmaxq_s16(vqabsq_s16(v0), vqabsq_s16(v1)),
-                                                               vmaxq_s16(vqabsq_s16(v2), vqabsq_s16(v3)));
-                                if (int(vmaxvq_s16(vm)) < zero_thr) {
-                                    std::memset(&qsb.q[g * 32], 0, 32u * sizeof(int16_t));
-                                    continue;
-                                }
-                                vst1q_s16(grp_c + 0,  v0);
-                                vst1q_s16(grp_c + 8,  v1);
-                                vst1q_s16(grp_c + 16, v2);
-                                vst1q_s16(grp_c + 24, v3);
-#else
-                                std::memcpy(grp_c, src_p + g * 16, 64u);
-                                (void)zero_thr;
-#endif
-                                int16_t qtmp[32];
-                                uint32_t sum_a = 0u;
-                                for (int sub = 0; sub < 16; ++sub) {
-                                    const int c0 = grp_c[sub * 2 + 0];
-                                    const int c1 = grp_c[sub * 2 + 1];
-                                    const uint32_t m0 = static_cast<uint32_t>(std::abs(c0));
-                                    const uint32_t m1 = static_cast<uint32_t>(std::abs(c1));
-                                    const uint32_t a0 = (m0 == 0u) ? 0u : std::min<uint32_t>((m0 * inv_d + xi_q16) >> 16u, 32767u);
-                                    const uint32_t a1 = (m1 == 0u) ? 0u : std::min<uint32_t>((m1 * inv_d + xi_q16) >> 16u, 32767u);
-                                    sum_a += a0 + a1;
-                                    qtmp[sub * 2 + 0] = static_cast<int16_t>((c0 < 0) ? -int(a0) : int(a0));
-                                    qtmp[sub * 2 + 1] = static_cast<int16_t>((c1 < 0) ? -int(a1) : int(a1));
-                                }
-                                if (lay != 0u && sum_a == 1u) {
-                                    sum_a = 0u;
-                                }
-                                if (sum_a != 0u) {
-                                    std::memcpy(&qsb.q[g * 32], qtmp, 32u * sizeof(int16_t));
-                                    if (g < max_ref_g_uv) {
-                                        for (int sub = 0; sub < 16; ++sub) {
-                                            const int b0 = 8 + (sub & 1) * 2;
-                                            if (qtmp[sub * 2 + 0] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << b0);
-                                            if (qtmp[sub * 2 + 1] != 0) blk_nz_ref_mask |= static_cast<uint16_t>(1u << (b0 + 1));
-                                        }
-                                    }
-                                } else {
-                                    std::memset(&qsb.q[g * 32], 0, 32u * sizeof(int16_t));
-                                }
-                            }
-                        } else {
+                        {
                             // Host CPU quantization path (for non-Android unit/integration tests)
                             for (int g = 0; g < 16; ++g) {
                                 const uint32_t lay = (g < 2) ? 0u : ((g < 8) ? 1u : 2u);
@@ -2172,89 +1696,43 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                 }
                             }
                         }
-                        sb_blk_nz_mask[size_t(idx)] = blk_nz_ref_mask;
                     }
                 }
             };
 
             const uint64_t t_q0 = mono_ns();
-            pool.run_3way([&](int wid) {
-                const int y0 = (wid == 0) ? 0 : (wid == 1 ? slice_r1 : slice_r2);
-                const int y1 = (wid == 0) ? slice_r1 : (wid == 1 ? slice_r2 : SB_ROWS);
-                quantize_slice(y0, y1);
-            });
-            const double quant_ms = double(mono_ns() - t_q0) * 1e-6;
+            run_rows_3way(quantize_slice);
+            quant_ms = double(mono_ns() - t_q0) * 1e-6;
 
-            // `encode_batch_rans4_alf` takes encoder-input flags (kAlfInFlag*), not the wire byte of `pack_alf_flags`:
-            // there bit 7 means ProgramOnAir, here it means PreviewOffAir (the wire tally and the FEC tag were inverted).
-            const bool drop_l2 = ref_excl_l2 &&
-                                 (therm_level >= 2u ||
-                                  (!tally_air && impl_->preview_l2_cut.load(std::memory_order_relaxed)));
-            const uint8_t pkt_flags = static_cast<uint8_t>((is_anchor ? kAlfInFlagAnchor : 0u)
-                                                         | (ref_excl_l2 ? kAlfInFlagRefExcludesL2 : 0u)
-                                                         | (tally_air ? 0u : kAlfInFlagPreviewOffAir)
-                                                         | (drop_l2 ? kAlfInFlagDropL2 : 0u));
-            {
-                Impl::EncodedFrameJob out_job{};
-                out_job.frame_id      = fid;
-                out_job.dst_slot      = static_cast<uint8_t>(dst_slot);
-                out_job.epoch_id      = cur_ep;
-                out_job.is_720p       = is_720p;
-                out_job.delta_q4      = cur_delta_q4;
-                out_job.eff_y_clean   = static_cast<int16_t>(eff_y_clean);
-                out_job.pkt_flags     = pkt_flags;
-                out_job.tally_air     = tally_air ? 1u : 0u;
-                out_job.target_frame_bytes = static_cast<uint32_t>(std::clamp(target_frame_bytes, 0.0, 4.0e6));
-                out_job.capture_ts_ns = static_cast<uint64_t>(cap_ts);
-                out_job.sbs_ptr       = sbs_ptr;
-
-                std::lock_guard<std::mutex> lk(impl_->tx_mu);
-                impl_->tx_job     = std::move(out_job);
-                impl_->tx_has_job = true;
-            }
-            impl_->tx_cv.notify_one();
+            out_job.delta_q4 = cur_delta_q4;
+            out_job.sbs_ptr  = sbs_ptr;
+            post_job();
 
             const int max_rk = ref_excl_l2 ? 32 : 64;
-            auto run_slot_recon = [&, fid_c = fid, dst_c = dst_slot, delta_c = cur_delta_q4,
-                                   eff_c = eff_y_clean, bh_c = batch_h_px, max_rk_c = max_rk,
-                                   w_c = W, h_c = H, cw_c = CW, sb_cols_c = SB_COLS, sb_rows_c = SB_ROWS,
-                                   dy_dc = dy_dc_q4,
-                                   dy0 = dy_lay[0], dy1 = dy_lay[1], dy2 = dy_lay[2],
-                                   duv0 = duv_lay[0], duv1 = duv_lay[1], duv2 = duv_lay[2],
-                                   sbs_hold = sbs_ptr, nz_copy = sb_blk_nz_mask]() {
-                const auto& const_sbs = *sbs_hold;
-                for (int sby = 0; sby < sb_rows_c; ++sby) {
-                    for (int sbx = 0; sbx < sb_cols_c; ++sbx) {
-                        const int idx = sby * sb_cols_c + sbx;
-                        const QuantizedSuperblock& qsb = const_sbs[size_t(idx)];
-                        const uint16_t blk_nz_ref_mask = nz_copy[size_t(idx)];
+            if (is_ref_candidate) {
+                for (int sby = 0; sby < SB_ROWS; ++sby) {
+                    for (int sbx = 0; sbx < SB_COLS; ++sbx) {
+                        const int idx = sby * SB_COLS + sbx;
+                        const QuantizedSuperblock& qsb = frame_sbs[size_t(idx)];
                         const uint8_t* ref_y  = slots_y[qsb.ref_slot].data();
                         const uint8_t* ref_cb = slots_cb[qsb.ref_slot].data();
                         const uint8_t* ref_cr = slots_cr[qsb.ref_slot].data();
                         for (int b = 0; b < 8; ++b) {
                             const int bx = sbx * 32 + (b & 3) * 8;
                             const int by = sby * 16 + (b >> 2) * 8;
-                            if ((blk_nz_ref_mask & (1u << b)) == 0u) {
-                                for (int r = 0; r < 8; ++r) {
-                                    const size_t off = size_t(by + r) * size_t(w_c) + bx;
-                                    if (qsb.is_intra) std::memset(&next_y[off], 128, 8u);
-                                    else std::memcpy(&next_y[off], &ref_y[off], 8u);
-                                }
-                                continue;
-                            }
                             int16_t coeff[64]{};
-                            for (int rk = 0; rk < max_rk_c; ++rk) {
+                            for (int rk = 0; rk < max_rk; ++rk) {
                                 const int g = rk >> 2;
                                 const int16_t qv = qsb.q[g * 32 + (rk & 3) * 8 + b];
                                 if (qv != 0) {
-                                    const uint16_t dq4 = (rk == 0) ? dy_dc : ((rk < 8) ? dy0 : ((rk < 32) ? dy1 : dy2));
+                                    const uint16_t dq4 = (rk == 0) ? dy_dc_q4 : dy_lay[(rk < 8) ? 0 : ((rk < 32) ? 1 : 2)];
                                     coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
                                 }
                             }
                             int16_t res[64]{};
                             inverse_edct8x8(coeff, res, 8);
                             for (int r = 0; r < 8; ++r) {
-                                const size_t off = size_t(by + r) * size_t(w_c) + bx;
+                                const size_t off = size_t(by + r) * size_t(W) + bx;
                                 for (int c = 0; c < 8; ++c) {
                                     const int pred = qsb.is_intra ? 128 : int(ref_y[off + c]);
                                     next_y[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
@@ -2265,31 +1743,22 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             uint8_t* dst_ch = (p == 0) ? next_cb.data() : next_cr.data();
                             const uint8_t* rc = (p == 0) ? ref_cb : ref_cr;
                             for (int hb = 0; hb < 2; ++hb) {
-                                const int b = 8 + p * 2 + hb;
                                 const int cx = sbx * 16 + hb * 8;
                                 const int cy = sby * 8;
-                                if ((blk_nz_ref_mask & (1u << b)) == 0u) {
-                                    for (int r = 0; r < 8; ++r) {
-                                        const size_t off = size_t(cy + r) * size_t(cw_c) + cx;
-                                        if (qsb.is_intra) std::memset(&dst_ch[off], 128, 8u);
-                                        else std::memcpy(&dst_ch[off], &rc[off], 8u);
-                                    }
-                                    continue;
-                                }
                                 int16_t coeff[64]{};
                                 const int buv = p * 2 + hb;
-                                for (int rk = 0; rk < max_rk_c; ++rk) {
+                                for (int rk = 0; rk < max_rk; ++rk) {
                                     const int g = 16 + (rk >> 3);
                                     const int16_t qv = qsb.q[g * 32 + (rk & 7) * 4 + buv];
                                     if (qv != 0) {
-                                        const uint16_t dq4 = (rk < 8) ? duv0 : ((rk < 32) ? duv1 : duv2);
+                                        const uint16_t dq4 = duv_lay[(rk < 8) ? 0 : ((rk < 32) ? 1 : 2)];
                                         coeff[freq_order[size_t(rk)]] = dequantize_centroid_q4(qv, dq4);
                                     }
                                 }
                                 int16_t res[64]{};
                                 inverse_edct8x8(coeff, res, 8);
                                 for (int r = 0; r < 8; ++r) {
-                                    const size_t off = size_t(cy + r) * size_t(cw_c) + cx;
+                                    const size_t off = size_t(cy + r) * size_t(CW) + cx;
                                     for (int c = 0; c < 8; ++c) {
                                         const int pred = qsb.is_intra ? 128 : int(rc[off + c]);
                                         dst_ch[off + c] = static_cast<uint8_t>(std::clamp(pred + int(res[r * 8 + c]), 0, 255));
@@ -2299,40 +1768,19 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         }
                     }
                 }
-                deblock_8x8_luma_normative(next_y.data(), w_c, h_c, w_c, delta_c, bh_c, eff_c, nullptr, 0);
-                slots_y[dst_c].swap(next_y);
-                slots_cb[dst_c].swap(next_cb);
-                slots_cr[dst_c].swap(next_cr);
+                deblock_8x8_luma_normative(next_y.data(), W, H, W, cur_delta_q4, batch_h_px, eff_y_clean, nullptr, 0);
+                slots_y[dst_slot].swap(next_y);
+                slots_cb[dst_slot].swap(next_cb);
+                slots_cr[dst_slot].swap(next_cr);
                 if (impl_->cfg.audit_slot_hash) {
-                    const uint64_t tx_hash = ReferenceSlotBank::fnv1a_hash64(slots_y[dst_c]);
+                    const uint64_t tx_hash = ReferenceSlotBank::fnv1a_hash64(slots_y[dst_slot]);
                     std::lock_guard<std::mutex> hlk(impl_->hash_mu);
-                    const size_t sh = fid_c & 127u;
-                    impl_->hash_fid[sh] = fid_c;
+                    const size_t sh = fid & 127u;
+                    impl_->hash_fid[sh] = fid;
                     impl_->hash_val[sh] = tx_hash;
                 }
-                std::lock_guard<std::mutex> alk(impl_->ack_mu);
-                impl_->slot_owner_fid[dst_c].store(fid_c, std::memory_order_release);
-                if (impl_->slot_early_ack_fid[dst_c] == fid_c) {
-                    impl_->apply_slot_ack_locked(static_cast<uint8_t>(dst_c));
-                    ++impl_->early_acks;
-                }
-            };
-
-            if (is_ref_candidate) {
-                if (is_anchor) {
-                    run_slot_recon();
-                } else if (!recon_busy.exchange(true, std::memory_order_acq_rel)) {
-                    {
-                        std::lock_guard<std::mutex> rlk(recon_mu);
-                        recon_task = std::move(run_slot_recon);
-                    }
-                    recon_cv.notify_one();
-                }
+                publish_slot_owner();
             }
-
-#if defined(__ANDROID__)
-            if (vk.ready) vk.submit_async_tick();
-#endif
 
             if (sbs_ptr.use_count() == 1) {
                 std::lock_guard<std::mutex> lk(impl_->tx_mu);
@@ -2340,7 +1788,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     impl_->recycle_sbs_ptr = std::move(sbs_ptr);
                 }
             }
-            sbs_ptr.reset();
+            } // CPU path
 
             const uint64_t t_end = mono_ns();
 #if defined(__ANDROID__)
@@ -2352,6 +1800,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
 #else
             const double polled_gpu_mhz = 0.0;
+            (void)last_freq_poll_ns;
+            (void)last_vk_keepwarm_ns;
 #endif
             const double tot_ms = double(t_end - t0) * 1e-6;
             sum_gpu_ms += gpu_ms;
@@ -2364,13 +1814,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 impl_->stats.last_delta_q4          = cur_delta_q4;
                 impl_->stats.avg_gpu_ms             = sum_gpu_ms / n;
                 impl_->stats.avg_total_enc_ms       = sum_tot_ms / n;
-                // Windowed (EMA, ~20 frames) encoder stage breakdown: CPU prep (residual/E-DCT input copy into the
-                // mapped Vulkan buffer), cache flush of that buffer, Vulkan submit+wait, CPU quantization.
+                // Windowed (EMA, ~20 frames) stage breakdown. Vulkan path: CPU plane upload, submit, GPU batch-0 stage and
+                // GPU batches 1..7 quantization of the previous frame (timestamps); total = encoder thread CPU time.
                 auto ema = [](double& a, double v) { a = (a <= 0.0) ? v : (0.95 * a + 0.05 * v); };
                 ema(impl_->stats.ema_prep_ms, prep_ms);
                 ema(impl_->stats.ema_flush_ms, flush_ms);
-                ema(impl_->stats.ema_vk_run_ms, vk_run_ms);
-                ema(impl_->stats.ema_quant_ms, quant_ms);
+                if (vk_run_ms > 0.0) ema(impl_->stats.ema_vk_run_ms, vk_run_ms);
+                if (quant_ms > 0.0) ema(impl_->stats.ema_quant_ms, quant_ms);
                 ema(impl_->stats.ema_total_ms, tot_ms);
                 impl_->stats.active_width           = uint32_t(W);
                 impl_->stats.active_height          = uint32_t(VIS_H);
@@ -2388,15 +1838,6 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             ++fid;
         }
 
-        {
-            std::lock_guard<std::mutex> rlk(recon_mu);
-            recon_stop = true;
-        }
-        recon_cv.notify_all();
-        if (bg_recon_worker.joinable()) bg_recon_worker.join();
-#if defined(__ANDROID__)
-        vk.shutdown();
-#endif
     });
 
     // A phone that is already hot when the session starts must not wait for the next PowerManager status change.

@@ -1,0 +1,46 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tx_common.glsl"
+// k6a / k6b: deadzone quantization with LUT[delta*] steps; an L1/L2 group whose only non-zero level is a single +-1 is
+// dropped (same integer rule as the former NEON quantizer). Writes QuantizedSuperblock::q in place for rANS4.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 1, std430) readonly buffer Coeff { uint coeff[]; };
+layout(set = 0, binding = 6, std430) buffer Qsb { uint qsb[]; };
+layout(set = 0, binding = 7, std430) readonly buffer State { uint st[]; };
+
+shared uint s_q[384];
+shared uint s_sum[24];
+
+uint group_layer(uint g) {
+    return (g < 16u) ? ((g < 2u) ? 0u : ((g < 8u) ? 1u : 2u)) : ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u));
+}
+
+void main() {
+    if (gl_WorkGroupID.x >= pc.sb_count) return;
+    uint sb = pc.sb_offset + gl_WorkGroupID.x;
+    if (sb >= pc.sb_cols * pc.sb_rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 24u) s_sum[tid] = 0u;
+    barrier();
+
+    const uint xi[3] = uint[3](17039u, 14418u, 12452u);
+    for (uint k = 0u; k < 6u; ++k) {
+        uint idx = k * 64u + tid;
+        uint g = idx >> 4u, lay = group_layer(g);
+        uint inv = (g >= 16u) ? st[kStLut + 4u + lay]
+                              : ((g == 0u && (idx & 15u) < 4u) ? st[kStLut + 3u] : st[kStLut + lay]);
+        uint p = coeff[sb * 384u + idx];
+        int c0 = lo16(p), c1 = hi16(p);
+        uint m0 = uint(abs(c0)), m1 = uint(abs(c1));
+        uint a0 = (m0 == 0u) ? 0u : min((m0 * inv + xi[lay]) >> 16u, 32767u);
+        uint a1 = (m1 == 0u) ? 0u : min((m1 * inv + xi[lay]) >> 16u, 32767u);
+        s_q[idx] = pack16((c0 < 0) ? -int(a0) : int(a0), (c1 < 0) ? -int(a1) : int(a1));
+        if (a0 + a1 != 0u) atomicAdd(s_sum[g], a0 + a1);
+    }
+    barrier();
+    uint base = sb * kQsbWords + kQsbCoeff;
+    for (uint k = 0u; k < 6u; ++k) {
+        uint idx = k * 64u + tid, g = idx >> 4u;
+        qsb[base + idx] = (group_layer(g) != 0u && s_sum[g] == 1u) ? 0u : s_q[idx];
+    }
+}

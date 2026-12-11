@@ -2166,6 +2166,27 @@ bool load_combo_a15_pair(const char* explicit_bin_path, std::vector<uint8_t>& f0
     return try_load_combo_a15_pair(explicit_bin_path, f0_yuv_1088, f1_yuv_1088);
 }
 
+// Records a T30 reconstruction (reference planes, superblocks, Metal slot hash) for the cross-backend check of the Vulkan
+// encoder: ULLC_T30_VEC_DIR=<dir> ullc_test_metal_encoder_m6; ullc_test_vulkan_tx_m8 --vec <file>.
+static void dump_t30_vector(const char* name, int w, int h, uint32_t delta_q4, uint32_t batch_h, bool excl_l2,
+                            uint64_t slot_hash, const uint8_t* y, const uint8_t* cb, const uint8_t* cr,
+                            const std::vector<QuantizedSuperblock>& sbs)
+{
+    const char* dir = std::getenv("ULLC_T30_VEC_DIR");
+    if (!dir) return;
+    FILE* fp = std::fopen((std::string(dir) + "/" + name).c_str(), "wb");
+    if (!fp) return;
+    const uint32_t hdr[8] = {0x56303454u, uint32_t(w), uint32_t(h), delta_q4, batch_h, 0xFFFFFFFFu, excl_l2 ? 1u : 0u, 0u};
+    const size_t ny = size_t(w) * size_t(h);
+    std::fwrite(hdr, sizeof(hdr), 1, fp);
+    std::fwrite(&slot_hash, sizeof(slot_hash), 1, fp);
+    std::fwrite(y, ny, 1, fp);
+    std::fwrite(cb, ny / 4u, 1, fp);
+    std::fwrite(cr, ny / 4u, 1, fp);
+    std::fwrite(sbs.data(), sizeof(QuantizedSuperblock), sbs.size(), fp);
+    std::fclose(fp);
+}
+
 UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
                                    const char* metal_shader_path)
 {
@@ -2318,6 +2339,8 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
             rep.cpu_fnv1a_combo);
         rep.max_err_unpack_420f = rep.max_err_obmc_combo;
         rep.metal_fnv1a_combo   = combo_out.dst_slot_fnv1a64;
+        dump_t30_vector("t30_combo.bin", W, H, combo_out.solved_delta_q4, 144u, true, rep.metal_fnv1a_combo,
+                        f0_y, f0_cb, f0_cr, combo_sbs);
 
         // ----------------------------------------------------------------------
         // 2) `T17` Counter-Moving `+-48 px` (`96 px` Head-On Shear, `256x128` = 64 SBs)
@@ -2418,6 +2441,8 @@ UllcT30Report run_silicon_test_t30(const char* pair_combo_bin_path,
             rep.max_err_recon_shear48,
             rep.cpu_fnv1a_shear48);
         rep.metal_fnv1a_shear48 = shear_out.dst_slot_fnv1a64;
+        dump_t30_vector("t30_shear48.bin", SW, SH, shear_out.solved_delta_q4, 64u, false, rep.metal_fnv1a_shear48,
+                        sh_ref_y.data(), sh_ref_cb.data(), sh_ref_cr.data(), shear_sbs);
 
         // ----------------------------------------------------------------------
         // 3) Measure full 1920x1080 hardware microsecond per-stage GPU profile

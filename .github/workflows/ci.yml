@@ -26,7 +26,7 @@ jobs:
       - name: Install toolchain & glslangValidator
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build llvm glslang-tools
+          sudo apt-get install -y build-essential cmake ninja-build llvm glslang-tools libvulkan-dev mesa-vulkan-drivers
 
       - name: Configure & Build
         run: |
@@ -41,6 +41,12 @@ jobs:
 
       - name: Validate Vulkan GLSL 32x16 Probe Shader (SPIR-V Vulkan 1.1)
         run: glslangValidator --target-env vulkan1.1 -V bench_gpu/shaders/obmc_fdct_probe.comp -o "$RUNNER_TEMP/probe.spv"
+
+      - name: Validate Vulkan TX Encoder Shaders (Gate M8)
+        run: |
+          for f in libullc/src/vulkan/shaders/*.comp; do
+            glslangValidator --target-env vulkan1.1 -V "$f" -o "$RUNNER_TEMP/tx.spv"
+          done
 
   macos:
     name: macOS Intel x86_64 (Build + Tests) + ARM64 No-FP Disasm (cross)

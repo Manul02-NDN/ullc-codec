@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tx_common.glsl"
+#include "tx_deblock.glsl"
+// k7c: horizontal edges y = 8, 16, ... except batch boundaries and the rolling wave boundary.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 5, std430) buffer Slots { uint slots[]; };
+layout(set = 0, binding = 7, std430) readonly buffer State { uint st[]; };
+void main() {
+    uint xw = gl_GlobalInvocationID.x, y = (gl_GlobalInvocationID.y + 1u) * 8u, sw = pc.width >> 2u;
+    if (xw >= sw || y + 2u > pc.height) return;
+    if (pc.batch_height > 0 && (int(y) % pc.batch_height) == 0) return;
+    if (pc.eff_y_clean >= 0 && int(y) == pc.eff_y_clean) return;
+    uint i = ((pc.dst_slot * frame_bytes()) >> 2u) + y * sw + xw;
+    uint w0 = slots[i - 2u * sw], w1 = slots[i - sw], w2 = slots[i], w3 = slots[i + sw];
+    int beta = db_beta(st[0]), tc = db_tc(st[0]);
+    uint o1 = 0u, o2 = 0u;
+    for (uint s = 0u; s < 32u; s += 8u) {
+        int p0 = int((w1 >> s) & 0xFFu), q0 = int((w2 >> s) & 0xFFu);
+        int d = deblock_d(int((w0 >> s) & 0xFFu), p0, q0, int((w3 >> s) & 0xFFu), beta, tc);
+        o1 |= uint(clamp(p0 + d, 0, 255)) << s;
+        o2 |= uint(clamp(q0 - d, 0, 255)) << s;
+    }
+    slots[i - sw] = o1;
+    slots[i]      = o2;
+}

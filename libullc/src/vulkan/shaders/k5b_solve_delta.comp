@@ -1,0 +1,62 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tx_common.glsl"
+// k5b (1 workgroup): sums the probe stripes, solves delta* (mirrors solve_frame_delta_q4), copies LUT[delta*] into the
+// frame state and clears the stripes for the next frame. Only the choice of delta* uses floating point; every step
+// word comes from the host-built LUT.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 2, std430) coherent buffer Probe { uint probe[]; };
+layout(set = 0, binding = 7, std430) buffer State { uint st[]; };
+layout(set = 0, binding = 8, std430) readonly buffer Lut { uint lut[]; };
+
+shared uint s_bits[12];
+shared uint s_delta;
+
+uint round_u16(float v) {
+    if (v < 1.0) return 1u;
+    if (v > 65535.0) return 65535u;
+    return uint(floor(v + 0.5));
+}
+
+uint solve(uint base, uint target) {
+    if (target == 0u) return pc.probe_q4[5];
+    uint r[6];
+    r[0] = max(s_bits[base], 1u);
+    for (uint i = 1u; i < 6u; ++i) r[i] = min(r[i - 1u], max(s_bits[base + i], 1u));
+    if (target >= r[0]) return pc.probe_q4[0];
+    if (target <= r[5]) return pc.probe_q4[5];
+    for (uint i = 0u; i < 5u; ++i) {
+        if (target <= r[i] && target >= r[i + 1u]) {
+            if (r[i] == r[i + 1u]) return pc.probe_q4[i];
+            float lr0 = log(float(r[i])), lr1 = log(float(r[i + 1u]));
+            float ld0 = log(float(pc.probe_q4[i])), ld1 = log(float(pc.probe_q4[i + 1u]));
+            float den = lr1 - lr0;
+            if (abs(den) < 1e-9) return pc.probe_q4[i];
+            float t = clamp((log(float(target)) - lr0) / den, 0.0, 1.0);
+            return clamp(round_u16(exp(ld0 + t * (ld1 - ld0))), pc.probe_q4[0], pc.probe_q4[5]);
+        }
+    }
+    return pc.probe_q4[2];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 12u) {
+        uint acc = 0u;
+        for (uint s = 0u; s < 32u; ++s) acc += probe[s * 16u + tid];
+        s_bits[tid] = max(acc, 1u);
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (uint k = tid; k < 512u; k += 64u) probe[k] = 0u;
+    if (tid == 0u) {
+        uint d = (pc.fixed_delta_q4 != 0u)
+               ? pc.fixed_delta_q4
+               : solve(((pc.flags & kFlagExclL2) != 0u) ? 6u : 0u, pc.target_bits);
+        s_delta = clamp(d, 16u, 768u);
+        st[0] = s_delta;
+        for (uint i = 0u; i < 12u; ++i) st[1u + i] = s_bits[i];
+    }
+    barrier();
+    if (tid < kLutWords) st[kStLut + tid] = lut[(s_delta - 16u) * kLutWords + tid];
+}

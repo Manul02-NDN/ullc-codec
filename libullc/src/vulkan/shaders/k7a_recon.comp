@@ -1,0 +1,193 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tx_common.glsl"
+// k7a: MMSE dequantization + integer IDCT + OBMC prediction, written straight into the destination reference slot.
+// The host guarantees dst_slot != ref_slot for every frame that contains inter superblocks.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 3, std140) uniform ProbeParams {
+    uvec4 u_dims;
+    uvec4 u_inv_delta_y_q16[6];
+    uvec4 u_delta_y_q4[6];
+    uvec4 u_inv_delta_uv_q16[6];
+    uvec4 u_delta_uv_q4[6];
+    uvec4 u_xi_theta_q16;
+    vec4  u_lambda_fdct_y[2];
+    vec4  u_lambda_fdct_uv[2];
+    uvec4 u_rans_lut[16];
+    uvec4 u_pos_of_rank[4];
+};
+layout(set = 0, binding = 5, std430) buffer Slots { uint slots[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Qsb { uint qsb[]; };
+layout(set = 0, binding = 7, std430) readonly buffer State { uint st[]; };
+
+shared int s_blk[768];
+
+int dequant(int q, uint dq4) {
+    if (q == 0 || dq4 == 0u) return 0;
+    uint p = uint(abs(q)) * dq4;                                  // < 2^31
+    uint lo20 = ((p & 15u) << 16u) + 2621u * dq4 + (1u << 19u);
+    uint r = min((p >> 4u) + (lo20 >> 20u), 32767u);
+    return (q < 0) ? -int(r) : int(r);
+}
+
+void idct8(inout int v[8]) {
+    const int kW1 = 11363, kW3 = 9633, kW5 = 6436, kW6 = 4433, kS6 = 10703, kW7 = 2260;
+    int p0 = v[0] + v[4], p1 = v[0] - v[4];
+    int p2 = (v[2] * kW6 - v[6] * kS6 + 4096) >> 13;
+    int p3 = (v[2] * kS6 + v[6] * kW6 + 4096) >> 13;
+    int s07 = p0 + p3, s34 = p0 - p3, s16 = p1 + p2, s25 = p1 - p2;
+    int d07 = (v[1] * kW1 + v[3] * kW3 + v[5] * kW5 + v[7] * kW7 + 4096) >> 13;
+    int d16 = (v[1] * kW3 - v[3] * kW7 - v[5] * kW1 - v[7] * kW5 + 4096) >> 13;
+    int d25 = (v[1] * kW5 - v[3] * kW1 + v[5] * kW7 + v[7] * kW3 + 4096) >> 13;
+    int d34 = (v[1] * kW7 - v[3] * kW5 + v[5] * kW3 - v[7] * kW1 + 4096) >> 13;
+    v[0] = (s07 + d07 + 4) >> 3; v[7] = (s07 - d07 + 4) >> 3;
+    v[1] = (s16 + d16 + 4) >> 3; v[6] = (s16 - d16 + 4) >> 3;
+    v[2] = (s25 + d25 + 4) >> 3; v[5] = (s25 - d25 + 4) >> 3;
+    v[3] = (s34 + d34 + 4) >> 3; v[4] = (s34 - d34 + 4) >> 3;
+}
+
+// Packed kCatmull4TapQ6 rows (int8 x 4, little endian)
+const uint kTaps[16] = uint[16](
+    0x00004000u, 0xFF053FFDu, 0xFE083EFCu, 0xFE0C3BFBu, 0xFE0F38FBu, 0xFD1434FBu, 0xFD192FFBu, 0xFC1F2AFBu,
+    0xFC2424FCu, 0xFB2A1FFCu, 0xFB2F19FDu, 0xFB3414FDu, 0xFB380FFEu, 0xFB3B0CFEu, 0xFC3E08FEu, 0xFD3F05FFu);
+int tap(uint ph, int i) { return (int(kTaps[ph] << uint(24 - i * 8))) >> 24; }
+
+int px(uint base, int w, int h, int x, int y) {
+    uint o = base + uint(clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1));
+    return int((slots[o >> 2u] >> ((o & 3u) * 8u)) & 0xFFu);
+}
+
+int sample_s6(uint base, int w, int h, int xq, int yq) {
+    xq = clamp(xq, 0, (w - 1) << 4);
+    yq = clamp(yq, 0, (h - 1) << 4);
+    int ix = xq >> 4, iy = yq >> 4;
+    uint fx = uint(xq & 15), fy = uint(yq & 15);
+    if (fx == 0u && fy == 0u) return px(base, w, h, ix, iy) << 6;
+    int r0 = (fy == 0u) ? 1 : 0, r1 = (fy == 0u) ? 2 : 4;
+    int acc = 32, rv = 0;
+    for (int r = r0; r < r1; ++r) {
+        int y = iy - 1 + r;
+        rv = (fx == 0u) ? (px(base, w, h, ix, y) << 6)
+                        : (tap(fx, 0) * px(base, w, h, ix - 1, y) + tap(fx, 1) * px(base, w, h, ix, y) +
+                           tap(fx, 2) * px(base, w, h, ix + 1, y) + tap(fx, 3) * px(base, w, h, ix + 2, y));
+        acc += tap(fy, r) * rv;
+    }
+    return (fy == 0u) ? rv : (acc >> 6);
+}
+
+ivec2 mv16(int bx, int by) {
+    bx = clamp(bx, 0, int(pc.sb_cols * 2u) - 1);
+    by = clamp(by, 0, int(pc.sb_rows) - 1);
+    uint w = qsb[(uint(by) * pc.sb_cols + uint(bx >> 1)) * kQsbWords + uint(bx & 1)];
+    return ivec2(lo16(w), hi16(w));
+}
+
+int edge_w(int d) { return (d < 4) ? int((0x08172E48u >> (uint(d) * 8u)) & 0xFFu) : 0; }
+
+uint add_clamped(uint pred, int b, int o) {
+    uint w = 0u;
+    for (int i = 0; i < 4; ++i) {
+        int v = clamp(int((pred >> uint(i * 8)) & 0xFFu) + s_blk[b * 64 + o + i], 0, 255);
+        w |= uint(v) << uint(i * 8);
+    }
+    return w;
+}
+
+void main() {
+    uint sb = gl_WorkGroupID.x;
+    if (sb >= pc.sb_cols * pc.sb_rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    int  sbx = int(sb % pc.sb_cols), sby = int(sb / pc.sb_cols);
+    int  W = int(pc.width), H = int(pc.height), CW = W >> 1, CH = H >> 1;
+    uint q0 = sb * kQsbWords;
+    uint hdr = qsb[q0 + 2u];
+    bool intra = ((hdr >> 8u) & 0xFFu) != 0u;
+    uint ref_slot = min(hdr & 0xFFu, 4u);
+
+    // Each invocation owns one radial rank of all 12 blocks
+    uint rk = tid, lay = (rk < 8u) ? 0u : ((rk < 32u) ? 1u : 2u);
+    uint pos = (u_pos_of_rank[rk >> 4u][(rk >> 2u) & 3u] >> ((rk & 3u) * 8u)) & 0xFFu;
+    bool drop = lay == 2u && (pc.flags & kFlagExclL2) != 0u;
+    uint dy  = (rk == 0u) ? st[kStLut + 8u] : st[kStLut + 9u + lay];
+    uint duv = st[kStLut + 12u + lay];
+    uint qc = q0 + kQsbCoeff;
+    uint wy = qc + ((rk >> 2u) * 32u + (rk & 3u) * 8u) / 2u;
+    uint wc = qc + ((16u + (rk >> 3u)) * 32u + (rk & 7u) * 4u) / 2u;
+    for (uint i = 0u; i < 6u; ++i) {
+        uint p = drop ? 0u : qsb[(i < 4u) ? (wy + i) : (wc + i - 4u)];
+        uint dq = (i < 4u) ? dy : duv;
+        s_blk[(i * 2u) * 64u + pos]      = dequant(lo16(p), dq);
+        s_blk[(i * 2u + 1u) * 64u + pos] = dequant(hi16(p), dq);
+    }
+    barrier();
+    for (uint t = tid; t < 96u; t += 64u) {           // columns first (edct8x8.cpp)
+        uint o = (t >> 3u) * 64u + (t & 7u);
+        int v[8];
+        for (uint i = 0u; i < 8u; ++i) v[i] = s_blk[o + i * 8u];
+        idct8(v);
+        for (uint i = 0u; i < 8u; ++i) s_blk[o + i * 8u] = v[i];
+    }
+    barrier();
+    for (uint t = tid; t < 96u; t += 64u) {
+        uint o = t * 8u;
+        int v[8];
+        for (uint i = 0u; i < 8u; ++i) v[i] = s_blk[o + i];
+        idct8(v);
+        for (uint i = 0u; i < 8u; ++i) s_blk[o + i] = clamp((v[i] + 2) >> 2, -32767, 32767);
+    }
+    barrier();
+
+    uint src = ref_slot * frame_bytes(), dst = pc.dst_slot * frame_bytes();
+    // Luma: 128 words of 4 pixels
+    for (uint k = 0u; k < 2u; ++k) {
+        uint wi = k * 64u + tid;
+        int  ly = int(wi >> 3u), lx = int(wi & 7u) * 4;
+        int  gx = sbx * 32 + lx, gy = sby * 16 + ly;
+        uint pred = 0x80808080u;
+        if (!intra) {
+            int sub = lx >> 4;
+            int bx = sbx * 2 + sub;
+            ivec2 mc = mv16(bx, sby), ml = mv16(bx - 1, sby), mr = mv16(bx + 1, sby);
+            ivec2 mt = mv16(bx, sby - 1), mb = mv16(bx, sby + 1);
+            if (mc == ivec2(0) && ml == mc && mr == mc && mt == mc && mb == mc) {
+                pred = slots[(src + uint(gy * W + gx)) >> 2u];
+            } else {
+                pred = 0u;
+                for (int i = 0; i < 4; ++i) {
+                    int c = (lx & 15) + i;
+                    int wl = edge_w(c), wr = edge_w(15 - c), wt = edge_w(ly), wb = edge_w(15 - ly);
+                    int X = (gx + i) << 4, Y = gy << 4;
+                    int acc = (256 - (wl + wr + wt + wb)) * sample_s6(src, W, H, X + mc.x * 4, Y + mc.y * 4);
+                    if (wl != 0) acc += wl * sample_s6(src, W, H, X + ml.x * 4, Y + ml.y * 4);
+                    if (wr != 0) acc += wr * sample_s6(src, W, H, X + mr.x * 4, Y + mr.y * 4);
+                    if (wt != 0) acc += wt * sample_s6(src, W, H, X + mt.x * 4, Y + mt.y * 4);
+                    if (wb != 0) acc += wb * sample_s6(src, W, H, X + mb.x * 4, Y + mb.y * 4);
+                    pred |= uint(clamp((acc + 8192) >> 14, 0, 255)) << uint(i * 8);
+                }
+            }
+        }
+        int b = (ly >> 3) * 4 + (lx >> 3);
+        slots[(dst + uint(gy * W + gx)) >> 2u] = add_clamped(pred, b, (ly & 7) * 8 + (lx & 7));
+    }
+    // Chroma: 32 words per plane
+    {
+        int pl = int(tid >> 5u), cy = int((tid & 31u) >> 2u), cx = int(tid & 3u) * 4;
+        int gx = sbx * 16 + cx, gy = sby * 8 + cy;
+        uint plane = uint(W * H + pl * ((W * H) >> 2));
+        uint pred = 0x80808080u;
+        if (!intra) {
+            ivec2 mv = mv16(sbx * 2 + (cx >> 3), sby);
+            if (mv == ivec2(0)) {
+                pred = slots[(src + plane + uint(gy * CW + gx)) >> 2u];
+            } else {
+                pred = 0u;
+                for (int i = 0; i < 4; ++i) {
+                    int s6 = sample_s6(src + plane, CW, CH, ((gx + i) << 4) + mv.x * 2, (gy << 4) + mv.y * 2);
+                    pred |= uint(clamp((s6 + 32) >> 6, 0, 255)) << uint(i * 8);
+                }
+            }
+        }
+        slots[(dst + plane + uint(gy * CW + gx)) >> 2u] =
+            add_clamped(pred, 8 + pl * 2 + (cx >> 3), cy * 8 + (cx & 7));
+    }
+}

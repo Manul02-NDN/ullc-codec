@@ -452,3 +452,35 @@ The PC figure has about `4 ms` of measuring resolution. One pause of `83 ms` (Pi
 **Not tested:** echo cancellation in the new intercom path (the app no longer enters `MODE_IN_COMMUNICATION`), and intercom switching on the iPhone.
 
 **Deferred to Gate M8:** HEVC fallback at `CRITICAL`, zero-copy `AHardwareBuffer`, quantization on the Vulkan GPU.
+
+## 13. Gate M8-A: Full-GPU Vulkan Encoder on Android
+
+**Status:** pixel parity certified on desktop Vulkan (test `T40`). The live path compiles into the Android app but **has not run on a phone yet**; speed on the phones is measured at the start of M8-B.
+
+**What used to run on the CPU in every frame**, and where it runs now:
+
+| Stage | Before | Gate M8-A |
+|---|---|---|
+| Intra/inter decision and residual | 3 CPU threads | GPU `k1` |
+| E-DCT and rate probe | GPU, then a blocking `vkWaitForFences` | GPU, no wait in the encoder thread |
+| Probe and coefficient readback | about `6 MB` per 1080p frame | none |
+| `Δ*` solve | CPU | GPU `k5b`; the step words come from a host-built `LUT[Δ]`, `Δ = 16..768` |
+| Quantization | 3 CPU threads, whole frame before the first packet | GPU `k6a` (batch 0) and `k6b` (batches 1..7) |
+| Reference slot and deblocking | CPU, background thread on the small cores | GPU `k7a` (dequantize, IDCT, OBMC), `k7b` (Pass V), `k7c` (Pass H) |
+| Reference slots | CPU memory | `DEVICE_LOCAL` |
+
+What stays on the CPU: the copy of the camera planes into the upload buffer (M8-B removes it with `AHardwareBuffer`), rANS4, FEC and sending.
+
+**Frame layout.** Three command buffers are submitted one after another, each with its own fence: (1) `k1`..`k6a`, (2) `k6b`, (3) `k7`. The sending thread starts rANS4 on batch 0 at the first fence. The GPU writes `QuantizedSuperblock` directly, so the struct is now 387 whole words (1548 bytes). If the Vulkan device is lost, the encoder goes on with the CPU path from a new anchor.
+
+**Test `T40`** (`ullc_test_vulkan_tx_m8`; the name `T39` was already taken in §12). Radeon RX 570, the PC's integrated Radeon, GeForce GTX 1070 Ti, each:
+
+| Check | Result |
+|---|---|
+| Superblocks, GPU against a scalar CPU reference (1080p and 720p, `ref_excludes_l2` 0 and 1, `Δ` from 16) | 94 080 compared, **0** different |
+| Reference slots Y/Cb/Cr, all five, incl. `±48 px` shear, random and out-of-frame motion vectors | **0 LSB** |
+| `Δ*` GPU against CPU | 112 solves, largest difference **0** (limit 1) |
+| Slot hash against Metal `T30`, 1080p frame | `90e56b57d3701ad6`, equal on Vulkan, Metal and CPU |
+| Slot hash against Metal `T30`, `±48 px` shear | `287e35ba36af885a`, equal on Vulkan, Metal and CPU |
+
+`T30` was recorded on an Apple silicon Mac with its synthetic frame pair (`ULLC_T30_VEC_DIR`).

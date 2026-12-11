@@ -1,0 +1,60 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tx_common.glsl"
+// k1: per-superblock inter/intra decision (same 4x4-subsampled SAD rule as the CPU path) and zero-MV residual.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Res   { uint res[]; };
+layout(set = 0, binding = 4, std430) readonly  buffer Cur   { uint cur[]; };
+layout(set = 0, binding = 5, std430) readonly  buffer Slots { uint slots[]; };
+layout(set = 0, binding = 6, std430) buffer Qsb { uint qsb[]; };
+
+shared uint s_inter;
+shared uint s_intra;
+
+void main() {
+    uint sb = gl_WorkGroupID.x;
+    if (sb >= pc.sb_cols * pc.sb_rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sbx = sb % pc.sb_cols, sby = sb / pc.sb_cols;
+    uint W = pc.width, H = pc.height;
+    uint ref_base = pc.ref_slot * frame_bytes();
+
+    if (tid == 0u) { s_inter = 0u; s_intra = 0u; }
+    barrier();
+
+    int  y0   = int(sby * 16u);
+    bool wave = (pc.flags & kFlagAnchor) != 0u || y0 == pc.eff_y_clean ||
+                (pc.eff_y_clean >= 0 && y0 == ((pc.eff_y_clean + 16) % int(H)));
+    if (!wave && tid < 32u) {
+        uint off = (sby * 16u + (tid >> 3u) * 4u) * W + sbx * 32u + (tid & 7u) * 4u;
+        int cv = int(cur[off >> 2u] & 0xFFu);
+        int rv = int(slots[(ref_base + off) >> 2u] & 0xFFu);
+        atomicAdd(s_inter, uint(abs(cv - rv)));
+        atomicAdd(s_intra, uint(abs(cv - 128)));
+    }
+    barrier();
+    bool intra = wave || (s_inter > s_intra + 64u);
+
+    for (uint k = 0u; k < 6u; ++k) {
+        uint idx = k * 64u + tid;
+        uint b = idx >> 5u, r = (idx & 31u) >> 2u, x2 = (idx & 3u) * 2u;
+        uint off;
+        if (b < 8u) {
+            off = (sby * 16u + (b >> 2u) * 8u + r) * W + sbx * 32u + (b & 3u) * 8u + x2;
+        } else {
+            uint pl = (b - 8u) >> 1u;
+            off = W * H + pl * ((W * H) >> 2u) + (sby * 8u + r) * (W >> 1u) + sbx * 16u + (b & 1u) * 8u + x2;
+        }
+        uint sh = (off & 2u) * 8u;
+        uint cw = cur[off >> 2u] >> sh;
+        uint pw = intra ? 0x8080u : (slots[(ref_base + off) >> 2u] >> sh);
+        res[sb * 384u + idx] = pack16(int(cw & 0xFFu) - int(pw & 0xFFu),
+                                      int((cw >> 8u) & 0xFFu) - int((pw >> 8u) & 0xFFu));
+    }
+    if (tid == 0u) {
+        uint q = sb * kQsbWords;
+        qsb[q]      = 0u;
+        qsb[q + 1u] = 0u;
+        qsb[q + 2u] = intra ? 0x100u : pc.ref_slot;
+    }
+}

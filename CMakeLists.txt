@@ -295,6 +295,7 @@ endif()
 if(ANDROID)
   add_library(ullc_android_tx STATIC
     libullc/src/transmitter/android_live_tx.cpp
+    libullc/src/vulkan/vulkan_tx_encoder.cpp
   )
   add_library(ULLC::android_tx ALIAS ullc_android_tx)
   set_target_properties(ullc_android_tx PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -302,7 +303,7 @@ if(ANDROID)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libullc/include>
   )
   target_compile_options(ullc_android_tx PRIVATE -Wall -Wextra -Werror)
-  target_link_libraries(ullc_android_tx PUBLIC ullc vulkan android log)
+  target_link_libraries(ullc_android_tx PUBLIC ullc android log dl)
 elseif(UNIX AND NOT IOS)
   add_library(ullc_android_tx STATIC
     libullc/src/transmitter/android_live_tx.cpp
@@ -377,5 +378,28 @@ if(APPLE)
       COMMAND ullc_test_metal_m6 --shader "${_ULLC_METAL_SHADER_SRC}" --full-selftest
     )
     set_tests_properties(ullc_test_metal_m6 PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+endif()
+
+# ==============================================================================
+# 10. Gate M8-A Vulkan full-GPU TX encoder, silicon test T40 (desktop Vulkan 1.1; needs only the Vulkan headers,
+#     the loader is opened at run time)
+# ==============================================================================
+if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT APPLE)
+  find_path(ULLC_VULKAN_INCLUDE_DIR vulkan/vulkan_core.h HINTS "$ENV{VULKAN_SDK}/Include" "$ENV{VULKAN_SDK}/include")
+  if(ULLC_VULKAN_INCLUDE_DIR)
+    add_executable(ullc_test_vulkan_tx_m8
+      bench_gpu/host/test_vulkan_tx_m8.cpp
+      libullc/src/vulkan/vulkan_tx_encoder.cpp
+    )
+    target_include_directories(ullc_test_vulkan_tx_m8 SYSTEM PRIVATE "${ULLC_VULKAN_INCLUDE_DIR}")
+    if(MSVC)
+      target_compile_options(ullc_test_vulkan_tx_m8 PRIVATE /W4 /WX /wd4324 /permissive-)
+    else()
+      target_compile_options(ullc_test_vulkan_tx_m8 PRIVATE -Wall -Wextra -Werror)
+    endif()
+    target_link_libraries(ullc_test_vulkan_tx_m8 PRIVATE ullc ${CMAKE_DL_LIBS})
+    add_test(NAME ullc_test_vulkan_tx_m8 COMMAND ullc_test_vulkan_tx_m8)
+    set_tests_properties(ullc_test_vulkan_tx_m8 PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
