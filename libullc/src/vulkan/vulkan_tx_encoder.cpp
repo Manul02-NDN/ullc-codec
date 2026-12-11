@@ -202,6 +202,7 @@ struct VulkanTxEncoder::Impl {
     VkShaderModule           k0_mod = VK_NULL_HANDLE;
     K0FormatKey              k0_fmt_key{};
     bool                     k0_fmt_valid = false;
+    bool                     ahb_foreign_q = false;
     VkSamplerYcbcrConversion k0_ycbcr = VK_NULL_HANDLE;
     VkSampler                k0_sampler = VK_NULL_HANDLE;
     VkDescriptorSetLayout    k0_dsl = VK_NULL_HANDLE;
@@ -397,6 +398,7 @@ struct VulkanTxEncoder::Impl {
             dev_exts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
             if (has_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
                 dev_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+                ahb_foreign_q = true;
             }
         }
         VkPhysicalDeviceSamplerYcbcrConversionFeatures enable_ycbcr{};
@@ -1134,14 +1136,16 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
     m.stamp(a, r, 0u);
 #if defined(__ANDROID__)
     if (ahb_entry != nullptr && !p.recon_only) {
+        // Gate M9.7: Acquire AHB image ownership from VK_QUEUE_FAMILY_FOREIGN_EXT (Camera2 ISP)
+        // using oldLayout = GENERAL so Mali L2/AFBC/SBWC tile caches are invalidated without discarding ISP contents!
         VkImageMemoryBarrier imb{};
         imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         imb.srcAccessMask = 0;
         imb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        imb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        imb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         imb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        imb.srcQueueFamilyIndex = m.ahb_foreign_q ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+        imb.dstQueueFamilyIndex = m.ahb_foreign_q ? m.qfam : VK_QUEUE_FAMILY_IGNORED;
         imb.image = ahb_entry->img;
         imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         imb.subresourceRange.levelCount = 1;
@@ -1156,6 +1160,21 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
         const uint32_t gx = ((p.width / 8u) + 15u) / 16u;
         const uint32_t gy = ((p.height / 2u) + 7u) / 8u;
         m.vkCmdDispatch(a, gx, gy, 1u);
+        // Release AHB image ownership back to VK_QUEUE_FAMILY_FOREIGN_EXT before AImage is returned to Camera2 ISP
+        VkImageMemoryBarrier rmb{};
+        rmb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        rmb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        rmb.dstAccessMask = 0;
+        rmb.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        rmb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rmb.srcQueueFamilyIndex = m.ahb_foreign_q ? m.qfam : VK_QUEUE_FAMILY_IGNORED;
+        rmb.dstQueueFamilyIndex = m.ahb_foreign_q ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+        rmb.image = ahb_entry->img;
+        rmb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        rmb.subresourceRange.levelCount = 1;
+        rmb.subresourceRange.layerCount = 1;
+        m.vkCmdPipelineBarrier(a, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                               0, 0, nullptr, 0, nullptr, 1, &rmb);
         m.barrier_compute(a);
     }
 #endif
