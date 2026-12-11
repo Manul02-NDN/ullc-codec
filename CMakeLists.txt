@@ -401,5 +401,17 @@ if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT APPLE)
     target_link_libraries(ullc_test_vulkan_tx_m8 PRIVATE ullc ${CMAKE_DL_LIBS})
     add_test(NAME ullc_test_vulkan_tx_m8 COMMAND ullc_test_vulkan_tx_m8)
     set_tests_properties(ullc_test_vulkan_tx_m8 PROPERTIES SKIP_RETURN_CODE 77)
+    if(WIN32 AND TARGET ullc_d3d11_receiver)
+      add_executable(ullc_test_e2e_t42
+        bench_gpu/host/test_e2e_t42.cpp
+        libullc/src/vulkan/vulkan_tx_encoder.cpp
+      )
+      target_include_directories(ullc_test_e2e_t42 SYSTEM PRIVATE "${ULLC_VULKAN_INCLUDE_DIR}")
+      if(MSVC)
+        target_compile_options(ullc_test_e2e_t42 PRIVATE /W4 /WX /wd4324 /permissive-)
+      endif()
+      target_link_libraries(ullc_test_e2e_t42 PRIVATE ullc ullc_d3d11_receiver d3d11 dxgi)
+      add_test(NAME ullc_test_e2e_t42 COMMAND ullc_test_e2e_t42)
+    endif()
   endif()
 endif()

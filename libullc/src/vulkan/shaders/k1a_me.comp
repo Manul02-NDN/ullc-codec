@@ -1,8 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "tx_common.glsl"
-// Gate M9.5 k1a: Fast 3-stage Motion Estimation (Coarse +-48x+-16 -> Fine +-3 -> QPel +-2)
-//   + Chroma-aware Intra/Inter decision + 5-row Rolling Refresh (<= 0.23 s full sweep @ 60 fps).
+// Gate M9.6 k1a: Anti-aliased 3-stage Motion Estimation (Coarse +-48x+-16 -> Fine +-3 -> QPel +-2)
+//   using coalesced shared-memory 16x16 luma cache (s_cur[64] = 256 px), 32-pt staggered coarse SAD,
+//   64-pt dense (2x2 grid) fine & qpel SAD, noise-aware Zero-MV gate, Chroma-aware Intra/Inter decision,
+//   and 2-row Rolling Refresh (<= 0.56 s full sweep @ 60 fps, low U0 overhead).
 // Writes finalized MVs into qsb[q+0..1] and Intra/ref_slot into qsb[q+2] BEFORE k1_residual runs,
 // guaranteeing 0 race and 0 LSB bit-exactness with k7a_recon, D3D11 HLSL, and rans4 Intra zero-MV decode!
 layout(local_size_x = 64) in;
@@ -11,7 +13,7 @@ layout(set = 0, binding = 5, std430) readonly buffer Slots { uint slots[]; };
 layout(set = 0, binding = 6, std430) buffer Qsb            { uint qsb[]; };
 
 shared uint s_best[64];
-shared int  s_cur[16];
+shared uint s_cur_u32[64]; // Full 16x16 current luma block (64 uint32 = 256 bytes, 1 coalesced load/thread!)
 shared uint s_zero_sad;
 shared uint s_cost_y;
 shared uint s_cost_ia_y;
@@ -19,13 +21,13 @@ shared uint s_cost_uv;
 shared uint s_cost_ia_uv;
 
 const int kCoarseDx[16] = int[16](
-    -48, -36, -24, -16, -12, -8, -4, 0, 4, 8, 12, 16, 24, 36, 48, 0
+    -42, -36, -30, -24, -18, -12, -6, 0, 6, 12, 18, 24, 30, 36, 42, 0
 );
-const int kCoarseDy[4] = int[4](-16, -8, 0, 8);
+const int kCoarseDy[4] = int[4](-12, -6, 0, 6);
 
-int load_cur_y(int W, int H, int x, int y) {
-    uint o = uint(clamp(y, 0, H - 1) * W + clamp(x, 0, W - 1));
-    return int((cur[o >> 2u] >> ((o & 3u) * 8u)) & 0xFFu);
+int cur_s(int c, int r) {
+    uint w = s_cur_u32[uint(r * 4 + (c >> 2))];
+    return int((w >> uint((c & 3) * 8)) & 0xFFu);
 }
 
 int load_ref_y(uint ref_base, int W, int H, int x, int y) {
@@ -47,10 +49,11 @@ int load_ref_uv(uint ref_base, int W, int H, int pl, int x, int y) {
     return int((slots[o >> 2u] >> ((o & 3u) * 8u)) & 0xFFu);
 }
 
-uint mv_pen(int vx_qpel, int vy_qpel) {
+// Penalty scaled to 64-sample SAD (prevents noisy false MVs while allowing real motion)
+uint mv_pen64(int vx_qpel, int vy_qpel) {
     if (vx_qpel == 0 && vy_qpel == 0) return 0u;
-    uint sub = (((vx_qpel | vy_qpel) & 3) != 0) ? 10u : 0u;
-    return 24u + sub + (uint(abs(vx_qpel) + abs(vy_qpel)) >> 2u);
+    uint sub = (((vx_qpel | vy_qpel) & 3) != 0) ? 24u : 0u;
+    return 96u + sub + (uint(abs(vx_qpel) + abs(vy_qpel)) >> 1u);
 }
 
 uint reduce_min64(uint tid, uint val) {
@@ -75,9 +78,9 @@ void main() {
     int y0_sb = sby * 16;
     bool wave = (pc.flags & kFlagAnchor) != 0u;
     if (!wave && pc.eff_y_clean >= 0) {
-        // 5-row Rolling Refresh sweep: clears any residual ghosting within <= 0.23 s @ 60 fps
+        // 2-row Rolling Refresh sweep: clears residual drift within <= 0.56 s @ 60 fps without starving U0 bitrate
         int d = (y0_sb - pc.eff_y_clean + H) % H;
-        wave = (d < 80); // 5 SB rows * 16 px = 80 px
+        wave = (d < 32); // 2 SB rows * 16 px = 32 px
     }
     if (wave) {
         if (tid == 0u) {
@@ -94,45 +97,50 @@ void main() {
         int bx0 = sbx * 32 + sub * 16;
         int by0 = sby * 16;
 
-        // Cache 4x4 subsampled current luma block in shared memory once (eliminates ~95% of cur[] reads)
-        // and compute (0,0) SAD in parallel across threads 0..15 for fast static-block early exit.
+        // 1 coalesced uint32 load per thread -> full 16x16 current block in shared memory!
+        int lr = int(tid >> 2u);
+        int lc4 = int(tid & 3u) * 4;
+        uint cur_off = uint((by0 + lr) * W + (bx0 + lc4));
+        s_cur_u32[tid] = cur[cur_off >> 2u];
         if (tid == 0u) s_zero_sad = 0u;
         barrier();
-        if (tid < 16u) {
-            int r = int(tid >> 2u) * 4;
-            int c = int(tid & 3u) * 4;
-            int cv = load_cur_y(W, H, bx0 + c, by0 + r);
-            s_cur[tid] = cv;
-            int rv0 = load_ref_y(ref_base, W, H, bx0 + c, by0 + r);
+
+        // Compute dense 64-sample (2x2 grid) SAD at (0,0) in 1 parallel wave across all 64 threads!
+        {
+            int r2 = int(tid >> 3u) * 2;
+            int c2 = int(tid & 7u) * 2;
+            int cv = cur_s(c2, r2);
+            int rv0 = load_ref_y(ref_base, W, H, bx0 + c2, by0 + r2);
             atomicAdd(s_zero_sad, uint(abs(cv - rv0)));
         }
         barrier();
 
-        // Static block fast path: avg diff <= 1.5 luma levels -> (0,0) MV immediately
-        if (s_zero_sad <= 24u) {
+        // Static / sensor-noise fast path: avg diff <= 3.0 luma levels over 64 samples -> (0,0) MV immediately!
+        if (s_zero_sad <= 192u) {
             final_vx[sub] = 0;
             final_vy[sub] = 0;
             continue;
         }
 
-        // Stage 1: 64-point coarse search (+-48 x +-16 px) in one parallel wave using shared s_cur[16]
+        // Stage 1: 64-point coarse search (+-48 x +-16 px) on 32 staggered anti-aliased samples (8 rows x 4 staggered cols)
         int cdx, cdy;
         if ((tid & 15u) < 15u) {
             cdx = kCoarseDx[tid & 15u];
             cdy = kCoarseDy[tid >> 4u];
         } else {
             uint k = tid >> 4u;
-            cdx = (k == 0u) ? -16 : ((k == 1u) ? -8 : ((k == 2u) ? 0 : 8));
-            cdy = 16;
+            cdx = (k == 0u) ? -12 : ((k == 1u) ? -6 : ((k == 2u) ? 0 : 6));
+            cdy = 12;
         }
         uint csad = 0u;
-        for (int i = 0; i < 16; ++i) {
-            int r = (i >> 2) * 4;
-            int c = (i & 3) * 4;
-            int rv = load_ref_y(ref_base, W, H, bx0 + c + cdx, by0 + r + cdy);
-            csad += uint(abs(s_cur[i] - rv));
+        for (int r = 0; r < 16; r += 2) {
+            int stag = (r & 2); // 0 on r=0,4,8,12; 2 on r=2,6,10,14 (breaks vertical & diagonal stripe aliasing!)
+            for (int c = stag; c < 16; c += 4) {
+                int rv = load_ref_y(ref_base, W, H, bx0 + c + cdx, by0 + r + cdy);
+                csad += uint(abs(cur_s(c, r) - rv));
+            }
         }
-        uint ccost = csad + mv_pen(cdx * 4, cdy * 4);
+        uint ccost = (csad << 1u) + mv_pen64(cdx * 4, cdy * 4);
         uint cwin = reduce_min64(tid, (ccost << 6u) | tid);
         uint ctid = cwin & 63u;
         int best_cx, best_cy;
@@ -141,11 +149,12 @@ void main() {
             best_cy = kCoarseDy[ctid >> 4u];
         } else {
             uint k = ctid >> 4u;
-            best_cx = (k == 0u) ? -16 : ((k == 1u) ? -8 : ((k == 2u) ? 0 : 8));
-            best_cy = 16;
+            best_cx = (k == 0u) ? -12 : ((k == 1u) ? -6 : ((k == 2u) ? 0 : 6));
+            best_cy = 12;
         }
 
         // Stage 2: 2-step fine full-pel search (9-pt stride-2 +-2, then 9-pt stride-1 +-1 -> covers +-3x+-3)
+        //          evaluated on 64 dense (2x2 grid) pixels!
         int best_fx = best_cx, best_fy = best_cy;
         for (int step = 2; step >= 1; --step) {
             uint fpack = 0xFFFFFFFFu;
@@ -153,13 +162,13 @@ void main() {
                 int fdx = best_fx + (int(tid % 3u) - 1) * step;
                 int fdy = best_fy + (int(tid / 3u) - 1) * step;
                 uint fsad = 0u;
-                for (int i = 0; i < 16; ++i) {
-                    int r = (i >> 2) * 4;
-                    int c = (i & 3) * 4;
-                    int rv = load_ref_y(ref_base, W, H, bx0 + c + fdx, by0 + r + fdy);
-                    fsad += uint(abs(s_cur[i] - rv));
+                for (int r = 0; r < 16; r += 2) {
+                    for (int c = 0; c < 16; c += 2) {
+                        int rv = load_ref_y(ref_base, W, H, bx0 + c + fdx, by0 + r + fdy);
+                        fsad += uint(abs(cur_s(c, r) - rv));
+                    }
                 }
-                uint fcost = fsad + mv_pen(fdx * 4, fdy * 4);
+                uint fcost = fsad + mv_pen64(fdx * 4, fdy * 4);
                 fpack = (fcost << 6u) | tid;
             }
             uint fwin = reduce_min64(tid, fpack);
@@ -169,6 +178,7 @@ void main() {
         }
 
         // Stage 3: 2-step fractional refinement (9-pt half-pel +-2 qpel, then 9-pt qpel +-1) + (0,0) check
+        //          evaluated on 64 dense (2x2 grid) pixels!
         int best_qx = clamp(best_fx * 4, -252, 252);
         int best_qy = clamp(best_fy * 4, -252, 252);
         for (int qstep = 2; qstep >= 1; --qstep) {
@@ -186,22 +196,22 @@ void main() {
                 int w00 = (4 - fx) * (4 - fy), w10 = fx * (4 - fy);
                 int w01 = (4 - fx) * fy,       w11 = fx * fy;
                 uint qsad = 0u;
-                for (int i = 0; i < 16; ++i) {
-                    int r = (i >> 2) * 4;
-                    int c = (i & 3) * 4;
-                    int rx = bx0 + c + ix, ry = by0 + r + iy;
-                    int p;
-                    if (fx == 0 && fy == 0) {
-                        p = load_ref_y(ref_base, W, H, rx, ry);
-                    } else {
-                        p = (w00 * load_ref_y(ref_base, W, H, rx,     ry)
-                           + w10 * load_ref_y(ref_base, W, H, rx + 1, ry)
-                           + w01 * load_ref_y(ref_base, W, H, rx,     ry + 1)
-                           + w11 * load_ref_y(ref_base, W, H, rx + 1, ry + 1) + 8) >> 4;
+                for (int r = 0; r < 16; r += 2) {
+                    for (int c = 0; c < 16; c += 2) {
+                        int rx = bx0 + c + ix, ry = by0 + r + iy;
+                        int p;
+                        if (fx == 0 && fy == 0) {
+                            p = load_ref_y(ref_base, W, H, rx, ry);
+                        } else {
+                            p = (w00 * load_ref_y(ref_base, W, H, rx,     ry)
+                               + w10 * load_ref_y(ref_base, W, H, rx + 1, ry)
+                               + w01 * load_ref_y(ref_base, W, H, rx,     ry + 1)
+                               + w11 * load_ref_y(ref_base, W, H, rx + 1, ry + 1) + 8) >> 4;
+                        }
+                        qsad += uint(abs(cur_s(c, r) - p));
                     }
-                    qsad += uint(abs(s_cur[i] - p));
                 }
-                uint qcost = qsad + mv_pen(vx_q, vy_q);
+                uint qcost = qsad + mv_pen64(vx_q, vy_q);
                 qpack = (qcost << 6u) | tid;
             }
             uint qwin = reduce_min64(tid, qpack);
@@ -229,7 +239,8 @@ void main() {
         int ly = int(tid >> 3u) * 4;
         int sub = lx >> 4;
         int gx = sbx * 32 + lx, gy = sby * 16 + ly;
-        int cv = load_cur_y(W, H, gx, gy);
+        uint o = uint(gy * W + gx);
+        int cv = int((cur[o >> 2u] >> ((o & 3u) * 8u)) & 0xFFu);
         int rv = load_ref_y(ref_base, W, H, gx + (final_vx[sub] >> 2), gy + (final_vy[sub] >> 2));
         atomicAdd(s_cost_y, uint(abs(cv - rv)));
         atomicAdd(s_cost_ia_y, uint(abs(cv - 128)));
@@ -249,7 +260,7 @@ void main() {
 
     uint inter_tot = s_cost_y + 2u * s_cost_uv;
     uint intra_tot = s_cost_ia_y + 2u * s_cost_ia_uv;
-    bool intra = (inter_tot > intra_tot + 64u) || (s_cost_uv > s_cost_ia_uv + 48u);
+    bool intra = (inter_tot > intra_tot + 64u) || (s_cost_uv > s_cost_ia_uv + 64u);
 
     if (tid == 0u) {
         if (intra) {

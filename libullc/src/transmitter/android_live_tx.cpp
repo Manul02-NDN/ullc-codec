@@ -1491,8 +1491,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
             prev_dst_slot = dst_slot;
 
-            // Gate M9.5: 5-row Rolling Refresh sweep (68 / 5 = 14 frames = 0.23 s <= 0.25 s @ 60 fps)
-            const int eff_y_clean = is_anchor ? -1 : int(((fid * 5u) % uint32_t(SB_ROWS)) * 16u);
+            // Gate M9.6: 2-row Rolling Refresh sweep (68 / 2 = 34 frames = 0.56 s @ 60 fps, low U0 overhead)
+            const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
             // Gate M5.2 2.4: When ON AIR and recent CS0 L2 channel is clean (>= 8 frames with 0 lost L2 SBs),
             // disable `ref_excludes_l2` (`false`) so reference bank includes full L2 detail; under Preview or loss, `true`!
             const bool clean_l2_chan = (impl_->consecutive_clean_l2_frames.load(std::memory_order_relaxed) >= 8u);
