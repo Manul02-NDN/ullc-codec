@@ -519,3 +519,41 @@ What stays on the CPU: the copy of the camera planes into the upload buffer (M8-
 - **Galaxy S21:** `18 964` frames, **`13` partial (`0.1%`)**, `0.01%` late drops, **`8 762/8 762` hash matches (0 drift)** across hot `1080p60 → 720p30` thermal step at `t=2 m` (`SKIN 36.9 → 44.1 °C`, `bat 35.5 → 41.4 °C`, never `CRITICAL`), `5/5` clean slots, `0` IDR.
 - **Pixel 8 Pro:** `27 773` frames, **`132` partial (`0.5%`)**, `0.04%` late drops, `3/35 918` busy drops, **`11 803/11 803` hash matches (0 drift)** across hot `1080p60 → 720p30` thermal step at `t≈5.5 m` (`bat 41.8 → 43.2 °C`, never `CRITICAL`), `5/5` clean slots, `0` IDR.
 - **GTX 1070 Ti (2× simultaneous receivers):** `~0.79 ms` GPU recon at 1080p60 / `~0.50 ms` at 720p30, `53..81%` load at 2×1080p60 (low P-state clock) → `21..25%` at 2×720p30, `1 388 MiB` VRAM, `56..62 °C`, `0` GPU overload drops.
+
+---
+
+## 14. Gate M9 — Director 2×2 Quad Multiview, End-to-End Health Telemetry, Touch Lock & Post-M8-B Studio Lip-Sync
+
+### 14.1. 2×2 Quad Multiview Architecture (`LanVid-Monitor`)
+- **Single-window D3D11 SwapChain (`DXGI_PRESENT_ALLOW_TEARING`)** with instant switching between **Solo** (1 camera fullscreen) and **2×2 Quad Multiview** (up to 4 simultaneous cameras):
+  - Keys `1..4` or clicking any assigned tile expands that camera into Solo at **0 ms** (zero receiver restart, reusing the already-bound KMT shared texture ring); keys `G` / `0` / `Esc` or the rounded **`2x2 Grid`** pill in the auto-hiding top bar return to the 2×2 grid.
+- **Strict 1.0× network traffic (Secondary Zero-Copy + Primary Failover):**
+  - Each of the 4 tiles owns an independent `UllcD3d11ReceiverEngine` keyed by `stream_id`. When `obs-lanvid` already owns a camera, the corresponding tile attaches in **Secondary Zero-Copy** mode (reads the 8-slot BGRA8 KMT ring + `UllcLiveStats` from `Local\LanVidUllcRing_<sid>`, zero extra UDP sockets and zero extra LVSP TCP connections). If OBS is closed or does not hold that camera, the tile promotes seamlessly to **Primary** via `Local\LanVidUllcOwner_<sid>`.
+  - Aspect ratio `16:9` is preserved per tile (`fit_aspect` letterbox/pillarbox across `1080p` and thermally downscaled `720p`), and `VideoTexture::update_ullc_d3d11` automatically reopens KMT handles on `ring_generation` increments.
+  - Empty slots (when fewer than 4 cameras are discovered via `_lanvid._tcp`) allocate no receiver engine and render a static dark waiting card (`"Очікування камери..."` / `"Waiting for camera..."`).
+- **Minimalist per-tile HUD:** thin Tally border (Red = `ON AIR` / PGM, Green = `PREVIEW` / PVW, Neutral Gray = `STANDBY`), compact rounded status pill (slot index, camera name, resolution/FPS, wire bitrate, `SHM`/`PRI` role, battery % + charging flag, thermal warning badge `SEV`/`CRIT`), and live vertical Peak/RMS dBFS mic audio level meter (green → amber at `-12 dBFS` → red clip at `-1.5 dBFS`).
+
+### 14.2. End-to-End Battery/Thermal Telemetry, Touch Lock & Auto-Diagnostics
+- **Backward-compatible LVSP & SHM transport:**
+  - `LV_UllcEpochInfo::reserved` (`uint16_t`, wire bytes `22..23`) carries packed camera battery telemetry (`bit 8` = `valid`, `bit 7` = `charging`, `bits [6:0]` = `battery_pct 0..100`) populated from Android `BatteryManager` and iOS `UIDevice.current.batteryLevel`/`batteryState` alongside `thermal_level` (`0..4`).
+  - `UllcLiveStats` in `Local\LanVidUllcRing_<sid>` publishes `battery_pct`, `battery_charging`, `obs_tally_state`, `audio_peak_dbfs_x10`, `audio_rms_dbfs_x10`, and `diag_flags` (`bit 0` = integrated iGPU while discrete GPU present, `bit 1` = Windows `QWAVE` service stopped) at 10 Hz so both `obs-lanvid` and `LanVid-Monitor` Secondary tiles show identical health, audio levels, and warnings (`<= 15%` battery or `thermal >= SEVERE`).
+- **PC Auto-Diagnostics (`obs-lanvid` + `LanVid-Monitor`):**
+  1. **UDP Blocked (`> 1.5 s`):** LVSP connected with `0` UDP packets on `51220–51235` → warns to check Windows Firewall or router AP Isolation.
+  2. **Integrated iGPU with discrete GPU present:** DXGI adapter check (`<= 1 GiB` VRAM selected while a `>= 2 GiB` discrete adapter exists) → warns to select High-Performance GPU.
+  3. **QWAVE stopped:** Windows SCM `QueryServiceStatus("QWAVE") != SERVICE_RUNNING` → warns that reverse `C(t)` feedback lacks CS6 / DSCP 48 priority.
+- **Mobile Production UX (Android Jetpack Compose & iOS SwiftUI):**
+  - Rounded **Touch Lock** button on the viewfinder (hold ~1 s to unlock): absorbs accidental taps on lens, stop, settings, and gestures while keeping Tally frame border and compact status pill visible.
+  - Lab/bench tools (`.y4m` capture, selftest, ASIC replay) remain collapsed under **Developer Tools** (`Інструменти розробника`).
+- **Android Hardware AEC (Intercom):** `AudioInputStreamer` explicitly attaches `AcousticEchoCanceler.create(recorder.audioSessionId)` (`enabled = true`) on `VOICE_COMMUNICATION` capture alongside the pre-warmed `USAGE_VOICE_COMMUNICATION` loudspeaker `IntercomAudioOut`, preventing acoustic feedback during active PTT/IFB.
+
+### 14.3. Post-M8-B Studio Lip-Sync Calibration Passport (Photon-to-OBS PGM)
+
+| Camera Profile | Capture + HAL ($t_{\text{hal}}$ P50) | Encoder (GPU + rANS4 overlapped) | Wi-Fi + QDel P99 | D3D11 Recon + KMT | OBS Compositor | **Total Photon-to-OBS PGM** | `align_frames` vs Fastest | External Audio Bus (X32 / REAPER) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **iPhone 13 mini** (Metal 1080p60) | ~14.7 ms | ~8.5 ms (`tx_crit` 3.7 ms) | ~5.0 ms | ~1.5 ms | ~3.4 ms | **~33–42 ms** (typ. **42 ms**) | `+1` fr (vs Pixel 8 Pro) / `+1..2` (vs S21 120→60) | **+40 ms** (all-iOS) |
+| **Pixel 8 Pro** (VK+AHB 1080p60) | 38.4 ms | ~10.5 ms (GPU 8.2 + rANS4 4.4) | ~5.0 ms | ~1.5 ms | ~3.4 ms | **~59 ms** *(was ~74 ms in M7.1)* | `0` fr (reference) | **+58–60 ms** (iOS `+1 fr` + Pixel 8 Pro) |
+| **Galaxy S21** (VK+AHB HS 120→60) | 49.7 ms | ~8.5 ms (GPU 5.0 + rANS4 4.5) | ~5.0 ms | ~1.5 ms | ~3.4 ms | **~68 ms** | `0` fr (slowest) | **+65–68 ms** (mixed w/ S21 120→60) |
+| **Galaxy S21** (VK+AHB HS 240→60) | 30.6 ms | ~9.5 ms (GPU 6.5 + rANS4 4.5) | ~5.0 ms | ~1.5 ms | ~3.4 ms | **~50 ms** | `0..+1` fr | **+50–58 ms** |
+
+- **Key Post-M8-B Change:** Reducing Android VK+AHB encoder latency by ~15 ms brings Pixel 8 Pro down to **~59 ms** (only **~17 ms** behind iPhone 13 mini's ~42 ms), so **`align_frames = +1`** (16.7 ms) on iPhone now aligns iOS + Android flagships within `±1 ms` (down from `+2` frames in M7.1).
+- **Internal LVSP Camera Microphone Alignment:** `obs-lanvid` drains 48 kHz stereo PCM16 from the Multi-Cam Hub (:5006) with monotonic 100 ms drift clamping (`obs_source_output_audio`) and applies `mic_sync_offset_ms` (`obs_source_set_sync_offset`), keeping base A/V skew within `±10 ms` at calibrated trim.

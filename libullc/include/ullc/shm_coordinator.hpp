@@ -225,10 +225,16 @@ struct UllcLiveStats {
     uint16_t bound_udp_port               = 0u;
     uint8_t  effective_tally              = 0u;    // 0 = PreviewOffAir, 1 = ProgramOnAir
     uint8_t  epoch_id                     = 0u;
-    uint8_t  thermal_level                = 0u;    // Android PowerManager.THERMAL_STATUS_*
-    uint8_t  firewall_or_isolation_blocked = 0u;   // 1 if LVSP confirmed >=60 TX frames & 0 UDP rx for >=1.0s!
+    uint8_t  thermal_level                = 0u;    // Android PowerManager.THERMAL_STATUS_* / iOS thermalState
+    uint8_t  firewall_or_isolation_blocked = 0u;   // 1 if LVSP connected & 0 UDP rx for >= 1.5 s
     uint8_t  qos2_cs6_active              = 0u;
+    uint8_t  battery_pct                  = 255u;  // 0..100, 255 = unknown
+    uint8_t  battery_charging             = 0u;    // 1 = charging/full
+    uint8_t  obs_tally_state              = 0u;    // 0 = STANDBY, 1 = PREVIEW, 2 = PROGRAM (ON AIR)
+    uint8_t  diag_flags                   = 0u;    // bit0 = iGPU with discrete present, bit1 = QWAVE service stopped
     uint8_t  reserved_pad[3]{};
+    int16_t  audio_peak_dbfs_x10          = -1200; // -120.0 .. 0.0 dBFS * 10
+    int16_t  audio_rms_dbfs_x10           = -1200; // -120.0 .. 0.0 dBFS * 10
 };
 
 struct alignas(64) UllcShmRingLayout {

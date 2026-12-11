@@ -118,7 +118,14 @@ struct UllcD3d11ReceiverStats {
     uint32_t frame_height                  = 1080u;
     uint8_t  epoch_id                      = 0u;
     uint8_t  thermal_level                 = 0u;
+    uint8_t  battery_pct                   = 255u; // 0..100, 255 = unknown
+    bool     battery_charging              = false;
+    uint8_t  obs_tally_state               = 0u;   // 0=Standby, 1=Preview, 2=Program
+    float    audio_peak_dbfs               = -120.0f;
+    float    audio_rms_dbfs                = -120.0f;
     bool     firewall_or_isolation_blocked = false;
+    bool     gpu_is_integrated_with_discrete = false;
+    bool     qwave_service_stopped         = false;
     uint32_t takeover_events               = 0u;
     double   last_takeover_ms              = 0.0;
     uint64_t adapter_luid                  = 0ull;
@@ -221,6 +228,12 @@ public:
     // Updates camera's confirmed transmitted frame count from LVSP control channel for Firewall / AP-Isolation detection
     void notify_lvsp_camera_tx_frames(uint64_t tx_frames_sent) noexcept;
 
+    // Gate M9: Updates camera battery state (0..100, 255=unknown), live LVSP mic Peak/RMS dBFS,
+    // and LVSP control-channel connection state (starts 1.5 s UDP-blocked timer even before first epoch).
+    void notify_battery_status(uint8_t battery_pct, bool charging) noexcept;
+    void notify_audio_levels(float peak_dbfs, float rms_dbfs) noexcept;
+    void notify_lvsp_connected(bool connected) noexcept;
+
     // Gate M6 §2.3: Pins reverse `QoS2 CS6 C(t)` routing to the camera's canonical control port (`LVSP_ULLC_START_ACK`)
     // so 4-socket Darwin `FixedDscpSocketBank` U2 (CS0) / U1 (CS1) source ports can never hijack `ctrl_peer`!
     void notify_camera_ctrl_port(uint16_t canonical_ctrl_port) noexcept;
@@ -250,6 +263,12 @@ public:
 
     // Helper: extracts packed 64-bit `AdapterLuid` from any existing `ID3D11Device*` (e.g. OBS `gs_get_device_obj()`)
     static uint64_t query_device_luid(void* id3d11_device_ptr) noexcept;
+
+    // Gate M9 auto-diagnostics helpers (safe to call from OBS or Monitor before/without an active stream):
+    // 1) Returns true if the specified adapter LUID is an integrated GPU while a discrete GPU (>= 2 GB VRAM) exists.
+    static bool check_gpu_is_integrated_with_discrete(uint64_t adapter_luid) noexcept;
+    // 2) Returns true if the Windows QWAVE service is installed/present but not in SERVICE_RUNNING state.
+    static bool check_qwave_service_stopped() noexcept;
 
 private:
     // Async halves of `reconstruct_frame_gpu`: the live RX thread submits a frame, keeps receiving, and publishes the

@@ -7,6 +7,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
+#include <winsvc.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -311,6 +312,14 @@ struct UllcD3d11ReceiverEngine::Impl {
     std::atomic<uint32_t>    pending_ext_height_{0u};
     std::atomic<bool>        has_pending_ext_epoch_{false};
     std::atomic<uint8_t>     cam_thermal_level_{0u};
+    std::atomic<uint8_t>     cam_battery_pct_{255u};
+    std::atomic<uint8_t>     cam_battery_charging_{0u};
+    std::atomic<int16_t>     audio_peak_dbfs_x10_{-1200};
+    std::atomic<int16_t>     audio_rms_dbfs_x10_{-1200};
+    std::atomic<bool>        lvsp_connected_{false};
+    std::atomic<uint64_t>    lvsp_connected_since_ns_{0ull};
+    std::atomic<bool>        gpu_is_igpu_with_dgpu_{false};
+    std::atomic<bool>        qwave_stopped_{false};
     std::atomic<uint32_t>    cam_t_hal_p50_us_{42860u};
     std::atomic<uint16_t>    camera_ctrl_port_{0u};
     std::thread              rx_thread_;
@@ -683,6 +692,12 @@ struct UllcD3d11ReceiverEngine::Impl {
         char utf8_name[256]{};
         ::WideCharToMultiByte(CP_UTF8, 0, adesc.Description, -1, utf8_name, sizeof(utf8_name), nullptr, nullptr);
         adapter_desc_ = utf8_name;
+        gpu_is_igpu_with_dgpu_.store(
+            UllcD3d11ReceiverEngine::check_gpu_is_integrated_with_discrete(adapter_luid_),
+            std::memory_order_relaxed);
+        qwave_stopped_.store(
+            UllcD3d11ReceiverEngine::check_qwave_service_stopped(),
+            std::memory_order_relaxed);
 
         const D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         D3D_FEATURE_LEVEL got_fl = D3D_FEATURE_LEVEL_11_0;
@@ -760,6 +775,50 @@ uint64_t UllcD3d11ReceiverEngine::query_device_luid(void* id3d11_device_ptr) noe
     DXGI_ADAPTER_DESC desc{};
     if (FAILED(adapter->GetDesc(&desc))) return 0ull;
     return pack_luid(desc.AdapterLuid);
+}
+
+bool UllcD3d11ReceiverEngine::check_gpu_is_integrated_with_discrete(uint64_t adapter_luid) noexcept {
+    if (adapter_luid == 0ull) return false;
+    ComPtr<IDXGIFactory1> fac1;
+    if (FAILED(::CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(fac1.GetAddressOf())))) {
+        return false;
+    }
+    bool selected_is_igpu = false;
+    bool has_discrete_gpu = false;
+    constexpr SIZE_T kIgpuVramMax = SIZE_T(1024ull) * 1024ull * 1024ull;  // <= 1 GB dedicated VRAM
+    constexpr SIZE_T kDgpuVramMin = SIZE_T(2048ull) * 1024ull * 1024ull;  // >= 2 GB dedicated VRAM
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter1> cand;
+        if (fac1->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(cand->GetDesc1(&desc))) continue;
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u || desc.VendorId == 0x1414u) continue;
+        const uint64_t luid = pack_luid(desc.AdapterLuid);
+        const bool is_igpu = (desc.DedicatedVideoMemory <= kIgpuVramMax);
+        const bool is_dgpu = (desc.DedicatedVideoMemory >= kDgpuVramMin);
+        if (luid == adapter_luid) {
+            selected_is_igpu = is_igpu;
+        } else if (is_dgpu) {
+            has_discrete_gpu = true;
+        }
+    }
+    return selected_is_igpu && has_discrete_gpu;
+}
+
+bool UllcD3d11ReceiverEngine::check_qwave_service_stopped() noexcept {
+    SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = ::OpenServiceW(scm, L"QWAVE", SERVICE_QUERY_STATUS);
+    if (!svc) {
+        ::CloseServiceHandle(scm);
+        return true;
+    }
+    SERVICE_STATUS st{};
+    const BOOL ok = ::QueryServiceStatus(svc, &st);
+    ::CloseServiceHandle(svc);
+    ::CloseServiceHandle(scm);
+    if (!ok) return false;
+    return (st.dwCurrentState != SERVICE_RUNNING);
 }
 
 bool UllcD3d11ReceiverEngine::init_gpu_only(uint32_t width, uint32_t visible_height, uint64_t required_luid) {
@@ -1227,9 +1286,16 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                     cur_rx_pkts = impl_->stats_.rx_packets;
                 }
-                if (cam_tx >= 60ull && t_sess > 0ull && now_ns > t_sess &&
-                    (now_ns - t_sess) >= 1'000'000'000ULL && cur_rx_pkts == 0ull) {
-                    fw_blocked = true;
+                if (cur_rx_pkts == 0ull) {
+                    if (cam_tx >= 60ull && t_sess > 0ull && now_ns > t_sess &&
+                        (now_ns - t_sess) >= 1'500'000'000ULL) {
+                        fw_blocked = true;
+                    } else if (impl_->lvsp_connected_.load(std::memory_order_acquire)) {
+                        const uint64_t t_conn = impl_->lvsp_connected_since_ns_.load(std::memory_order_acquire);
+                        if (t_conn > 0ull && now_ns > t_conn && (now_ns - t_conn) >= 1'500'000'000ULL) {
+                            fw_blocked = true;
+                        }
+                    }
                 }
             }
 
@@ -1251,8 +1317,17 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 impl_->stats_.ring_generation               = cur_ring_gen;
                 impl_->stats_.epoch_id                      = cur_epoch_id;
                 impl_->stats_.thermal_level                 = impl_->cam_thermal_level_.load(std::memory_order_relaxed);
+                impl_->stats_.battery_pct                   = impl_->cam_battery_pct_.load(std::memory_order_relaxed);
+                impl_->stats_.battery_charging              = (impl_->cam_battery_charging_.load(std::memory_order_relaxed) != 0u);
+                impl_->stats_.obs_tally_state               = impl_->local_obs_tally_.load(std::memory_order_relaxed);
+                const int16_t peak_x10                      = impl_->audio_peak_dbfs_x10_.load(std::memory_order_relaxed);
+                const int16_t rms_x10                       = impl_->audio_rms_dbfs_x10_.load(std::memory_order_relaxed);
+                impl_->stats_.audio_peak_dbfs               = float(peak_x10) * 0.1f;
+                impl_->stats_.audio_rms_dbfs                = float(rms_x10) * 0.1f;
+                impl_->stats_.gpu_is_integrated_with_discrete = impl_->gpu_is_igpu_with_dgpu_.load(std::memory_order_relaxed);
+                impl_->stats_.qwave_service_stopped         = impl_->qwave_stopped_.load(std::memory_order_relaxed);
                 impl_->stats_.cam_t_hal_p50_ms              = double(impl_->cam_t_hal_p50_us_.load(std::memory_order_relaxed)) * 1e-3;
-                impl_->stats_.estimated_photon_to_obs_ms    = impl_->stats_.cam_t_hal_p50_ms + 3.33 + 12.12 +
+                impl_->stats_.estimated_photon_to_obs_ms    = impl_->stats_.cam_t_hal_p50_ms + 10.0 +
                                                               std::max(4.5, impl_->stats_.qdel_p99_ms) +
                                                               (impl_->stats_.last_gpu_recon_us * 1e-3) + 3.40;
                 impl_->stats_.firewall_or_isolation_blocked = fw_blocked;
@@ -1277,6 +1352,13 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 ls.thermal_level                 = impl_->stats_.thermal_level;
                 ls.firewall_or_isolation_blocked = fw_blocked ? 1u : 0u;
                 ls.qos2_cs6_active               = impl_->stats_.qos2_cs6_active ? 1u : 0u;
+                ls.battery_pct                   = impl_->stats_.battery_pct;
+                ls.battery_charging              = impl_->stats_.battery_charging ? 1u : 0u;
+                ls.obs_tally_state               = impl_->stats_.obs_tally_state;
+                ls.diag_flags                    = (impl_->stats_.gpu_is_integrated_with_discrete ? 1u : 0u) |
+                                                   (impl_->stats_.qwave_service_stopped ? 2u : 0u);
+                ls.audio_peak_dbfs_x10           = peak_x10;
+                ls.audio_rms_dbfs_x10            = rms_x10;
             }
             impl_->shm_ring_.publish_live_stats(ls);
         };
@@ -2087,6 +2169,27 @@ void UllcD3d11ReceiverEngine::notify_lvsp_camera_tx_frames(uint64_t tx_frames_se
     }
 }
 
+void UllcD3d11ReceiverEngine::notify_battery_status(uint8_t battery_pct, bool charging) noexcept {
+    impl_->cam_battery_pct_.store(battery_pct, std::memory_order_relaxed);
+    impl_->cam_battery_charging_.store(charging ? 1u : 0u, std::memory_order_relaxed);
+}
+
+void UllcD3d11ReceiverEngine::notify_audio_levels(float peak_dbfs, float rms_dbfs) noexcept {
+    const float cp = std::clamp(peak_dbfs, -120.0f, 0.0f);
+    const float cr = std::clamp(rms_dbfs, -120.0f, 0.0f);
+    impl_->audio_peak_dbfs_x10_.store(static_cast<int16_t>(cp * 10.0f), std::memory_order_relaxed);
+    impl_->audio_rms_dbfs_x10_.store(static_cast<int16_t>(cr * 10.0f), std::memory_order_relaxed);
+}
+
+void UllcD3d11ReceiverEngine::notify_lvsp_connected(bool connected) noexcept {
+    const bool prev = impl_->lvsp_connected_.exchange(connected, std::memory_order_acq_rel);
+    if (connected && !prev) {
+        impl_->lvsp_connected_since_ns_.store(mono_qpc_ns(), std::memory_order_release);
+    } else if (!connected) {
+        impl_->lvsp_connected_since_ns_.store(0ull, std::memory_order_release);
+    }
+}
+
 void UllcD3d11ReceiverEngine::notify_camera_ctrl_port(uint16_t canonical_ctrl_port) noexcept {
     impl_->camera_ctrl_port_.store(canonical_ctrl_port, std::memory_order_release);
     if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
@@ -2173,9 +2276,16 @@ UllcD3d11ReceiverStats UllcD3d11ReceiverEngine::stats() const noexcept {
             out.effective_tally               = ls.effective_tally;
             out.epoch_id                      = ls.epoch_id;
             out.thermal_level                 = ls.thermal_level;
+            out.battery_pct                   = ls.battery_pct;
+            out.battery_charging              = (ls.battery_charging != 0u);
+            out.obs_tally_state               = ls.obs_tally_state;
+            out.audio_peak_dbfs               = float(ls.audio_peak_dbfs_x10) * 0.1f;
+            out.audio_rms_dbfs                = float(ls.audio_rms_dbfs_x10) * 0.1f;
             out.firewall_or_isolation_blocked = (ls.firewall_or_isolation_blocked != 0u);
+            out.gpu_is_integrated_with_discrete = ((ls.diag_flags & 1u) != 0u);
+            out.qwave_service_stopped         = ((ls.diag_flags & 2u) != 0u);
             out.qos2_cs6_active               = (ls.qos2_cs6_active != 0u);
-            out.estimated_photon_to_obs_ms    = out.cam_t_hal_p50_ms + 3.33 + 12.12 +
+            out.estimated_photon_to_obs_ms    = out.cam_t_hal_p50_ms + 10.0 +
                                                 std::max(4.5, out.qdel_p99_ms) +
                                                 (out.last_gpu_recon_us * 1e-3) + 3.40;
         }
