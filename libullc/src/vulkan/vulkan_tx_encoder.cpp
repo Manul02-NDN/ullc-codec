@@ -216,7 +216,7 @@ struct VulkanTxEncoder::Impl {
     VkPipelineLayout      layout = VK_NULL_HANDLE;
     VkDescriptorPool      dpool = VK_NULL_HANDLE;
     VkCommandPool         cpool = VK_NULL_HANDLE;
-    enum Pipe : size_t { kResidual, kEdct, kProbe, kSolve, kQuant, kRecon, kDeblockV, kDeblockH, kPipeCount };
+    enum Pipe : size_t { kMe, kResidual, kEdct, kProbe, kSolve, kQuant, kRecon, kDeblockV, kDeblockH, kPipeCount };
     std::array<VkShaderModule, kPipeCount> mods{};
     std::array<VkPipeline, kPipeCount>     pipes{};
 
@@ -479,7 +479,8 @@ struct VulkanTxEncoder::Impl {
         plci.pushConstantRangeCount = 1;
         plci.pPushConstantRanges = &pcr;
         if (vkCreatePipelineLayout(dev, &plci, nullptr, &layout) != VK_SUCCESS) return false;
-        if (!make_pipe(kResidual, kK1ResidualSpv, kK1ResidualSpvWords) ||
+        if (!make_pipe(kMe, kK1aMeSpv, kK1aMeSpvWords) ||
+            !make_pipe(kResidual, kK1ResidualSpv, kK1ResidualSpvWords) ||
             !make_pipe(kEdct, kEdctOnlySpv, kEdctOnlySpvWordCount) ||
             !make_pipe(kProbe, kProbeOnlySpv, kProbeOnlySpvWordCount) ||
             !make_pipe(kSolve, kK5bSolveDeltaSpv, kK5bSolveDeltaSpvWords) ||
@@ -1160,6 +1161,8 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
 #endif
     m.bind(a, r, pc);
     if (!p.recon_only) {
+        m.dispatch(a, Impl::kMe, total, 1u);
+        m.barrier_compute(a);
         m.dispatch(a, Impl::kResidual, total, 1u);
         m.barrier_compute(a);
         m.dispatch(a, Impl::kEdct, total, 1u);
@@ -1241,6 +1244,7 @@ bool VulkanTxEncoder::wait_batch0(int ring) noexcept {
     impl_->release_ring_ahb(r);
     std::lock_guard<std::mutex> lk(r.inv_mu);
     if (!r.inv_b0) {
+        impl_->sync_range(r.state, 0, kStateWords * sizeof(uint32_t), true);
         impl_->sync_range(r.qsb, 0, VkDeviceSize(r.b0_sb) * sizeof(QuantizedSuperblock), true);
         r.inv_b0 = true;
     }

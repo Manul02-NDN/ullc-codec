@@ -994,6 +994,260 @@ void send_test_frame(ConnectedDscpTransport& tx, EwRlcEncoder& fec, uint16_t sid
 }
 
 // ==========================================================================
+// 6g) Gate M9.5 T41: Packet-Loss Visual Integrity (3% and 8% UDP loss)
+//     Sends a moving 1080p stream under 3% and 8% UDP packet loss into the
+//     D3D11 receiver, reads back the exact KMT BGRA8 output texture OBS sees,
+//     and verifies:
+//       1) 0 neon-green (Cb≈0,Cr≈0) and 0 neon-magenta (Cb≈255,Cr≈255) blocks;
+//       2) partial frames NEVER corrupt clean reference slot 0 in VRAM;
+//       3) instant 0-LSB recovery on clean Inter frames as soon as loss stops.
+// ==========================================================================
+int run_t41_packet_loss_visual_integrity() {
+    constexpr int W = 1920, AH = 1088, VH = 1080;
+    constexpr int TOTAL_SB = (W / 32) * (AH / 16);
+
+    for (const uint32_t loss_pct : {3u, 8u}) {
+        const uint16_t sid = static_cast<uint16_t>(4100u + loss_pct);
+        const std::string sfx = "m95_t41_" + std::to_string(loss_pct);
+
+        UllcD3d11ReceiverEngine eng{};
+        UllcD3d11ReceiverConfig cfg{};
+        cfg.listen_port       = 0u;
+        cfg.stream_id         = sid;
+        cfg.width             = W;
+        cfg.visible_height    = VH;
+        cfg.shm_tag_suffix    = sfx;
+        cfg.compute_slot_hash = true;
+        if (!eng.start(cfg) || !eng.is_primary()) {
+            std::fprintf(stderr, "[FAIL] T41 (%u%% loss): receiver start failed!\n", loss_pct);
+            return 1;
+        }
+        const uint16_t port = eng.bound_udp_port();
+        const uint64_t luid = eng.adapter_luid();
+
+        // Helper D3D11 device on the same adapter to open the exact KMT BGRA8 texture OBS reads.
+        ComPtr<IDXGIFactory1> fac;
+        ComPtr<IDXGIAdapter1> adp;
+        (void)::CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(fac.GetAddressOf()));
+        for (UINT i = 0; fac; ++i) {
+            ComPtr<IDXGIAdapter1> cand;
+            if (fac->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 d{};
+            if (SUCCEEDED(cand->GetDesc1(&d))) {
+                const uint64_t cl = (uint64_t(uint32_t(d.AdapterLuid.HighPart)) << 32u) | uint64_t(d.AdapterLuid.LowPart);
+                if (cl == luid) { adp = cand; break; }
+            }
+        }
+        ComPtr<ID3D11Device> rdev;
+        ComPtr<ID3D11DeviceContext> rctx;
+        const D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        if (!adp || FAILED(::D3D11CreateDevice(adp.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1u,
+                                               D3D11_SDK_VERSION, &rdev, nullptr, &rctx))) {
+            std::fprintf(stderr, "[FAIL] T41 (%u%% loss): helper D3D11 device creation failed!\n", loss_pct);
+            eng.stop();
+            return 1;
+        }
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = W;
+        sd.Height = VH;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(rdev->CreateTexture2D(&sd, nullptr, &staging))) {
+            std::fprintf(stderr, "[FAIL] T41 (%u%% loss): staging texture creation failed!\n", loss_pct);
+            eng.stop();
+            return 1;
+        }
+
+        ConnectedDscpTransport tx{};
+        (void)tx.open_connected("127.0.0.1", port);
+        EwRlcEncoder fec{};
+        std::vector<QuantizedSuperblock> sbs(static_cast<size_t>(TOTAL_SB));
+        ReferenceSlotBank bank(W, AH);
+        std::array<std::vector<uint8_t>, 5> cy, ccb, ccr;
+        for (size_t sl = 0; sl < 5u; ++sl) {
+            cy[sl].assign(size_t(W * AH), 128u);
+            ccb[sl].assign(size_t((W / 2) * (AH / 2)), 128u);
+            ccr[sl].assign(size_t((W / 2) * (AH / 2)), 128u);
+        }
+
+        auto send_with_loss = [&](uint32_t fid, bool is_anc, uint32_t dst_slot, uint32_t drop_pct) -> uint32_t {
+            uint8_t hello[20]{};
+            hello[0] = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u;
+            hello[4] = static_cast<uint8_t>(sid & 0xFFu); hello[5] = static_cast<uint8_t>((sid >> 8u) & 0xFFu);
+            const uint16_t cp = tx.canonical_ctrl_port();
+            hello[6] = uint8_t(cp); hello[7] = uint8_t(cp >> 8u);
+            hello[10] = static_cast<uint8_t>(0x80u | dst_slot);
+            hello[11] = static_cast<uint8_t>(fid & 0xFFu);
+            (void)tx.send_one(hello, sizeof(hello), 48u);
+            fec.reset_frame(fid);
+            std::array<std::vector<AlfPacket>, 8> pkts;
+            std::array<std::vector<EwRlcRepairPacket>, 8> reps;
+            const uint8_t flg = is_anc ? kAlfInFlagAnchor : 0u;
+            const int eff_y = is_anc ? -1 : 32;
+            for (uint8_t b = 0u; b < 8u; ++b) {
+                const uint16_t sb0 = static_cast<uint16_t>(b * 540u);
+                const uint16_t cnt = (b == 7u) ? 300u : 540u;
+                encode_batch_rans4_alf({&sbs[sb0], cnt}, fid, b, sb0, 112u, int16_t(eff_y), flg, 8u, pkts[b]);
+                for (auto& pkt : pkts[b]) stamp_alf_epoch_and_res(pkt, 1u, false);
+                fec.encode_batch(pkts[b], fid, sid, b, (b == 7u), reps[b]);
+            }
+            uint32_t dropped = 0u;
+            uint32_t idx = 0u;
+            for (uint8_t b = 0u; b < 8u; ++b) {
+                for (const auto& pkt : pkts[b]) {
+                    ++idx;
+                    if (drop_pct > 0u && ((fid * 2654435761u + idx * 40503u) % 100u) < drop_pct) {
+                        ++dropped;
+                        continue;
+                    }
+                    (void)tx.send_one(pkt.bytes.data(), pkt.size, 32u);
+                }
+                for (const auto& rp : reps[b]) {
+                    ++idx;
+                    if (drop_pct > 0u) {
+                        // Drop repair packets in the same burst window so real unrecovered SB losses occur.
+                        if (((fid * 2654435761u + idx * 40503u) % 100u) < (drop_pct * 4u)) {
+                            ++dropped;
+                            continue;
+                        }
+                    }
+                    (void)tx.send_one(rp.bytes.data(), rp.size, 32u);
+                }
+            }
+            return dropped;
+        };
+
+        auto inspect_kmt_neon_blocks = [&](uint64_t last_seq, uint32_t& neon_g, uint32_t& neon_m) -> bool {
+            UllcSharedGpuSlot sl{};
+            if (!eng.acquire_latest_shared_frame(last_seq, sl) || sl.dxgi_shared_handle == 0ull) return false;
+            ComPtr<ID3D11Texture2D> kmt_tex;
+            if (FAILED(rdev->OpenSharedResource(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(sl.dxgi_shared_handle)),
+                                                __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(kmt_tex.GetAddressOf()))) || !kmt_tex) {
+                return false;
+            }
+            rctx->CopyResource(staging.Get(), kmt_tex.Get());
+            rctx->Flush();
+            D3D11_MAPPED_SUBRESOURCE ms{};
+            if (FAILED(rctx->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &ms))) return false;
+            neon_g = 0u;
+            neon_m = 0u;
+            for (int by = 0; by < VH / 8; ++by) {
+                for (int bx = 0; bx < W / 8; ++bx) {
+                    uint32_t sr = 0u, sg = 0u, sb = 0u;
+                    for (int dy = 0; dy < 8; ++dy) {
+                        const uint8_t* row = static_cast<const uint8_t*>(ms.pData) + size_t(by * 8 + dy) * ms.RowPitch + size_t(bx * 8) * 4u;
+                        for (int dx = 0; dx < 8; ++dx) {
+                            sb += row[dx * 4 + 0];
+                            sg += row[dx * 4 + 1];
+                            sr += row[dx * 4 + 2];
+                        }
+                    }
+                    const uint32_t mr = sr >> 6, mg = sg >> 6, mb = sb >> 6;
+                    if (mg > 140u && mr < 25u && mb < 25u) ++neon_g;
+                    if (mr > 180u && mb > 180u && mg < 35u) ++neon_m;
+                }
+            }
+            rctx->Unmap(staging.Get(), 0u);
+            return true;
+        };
+
+        uint64_t last_seq = 0ull;
+        uint32_t total_dropped = 0u, partial_frames = 0u, neon_g_max = 0u, neon_m_max = 0u;
+        uint32_t fid = 4100u + loss_pct * 100u;
+
+        // Frame 0: clean Anchor into slot 0.
+        const uint64_t exp0 = prepare_and_reconstruct_t27_cpu_frame(W, AH, kDefaultBatchHeightPx, int(loss_pct), 0,
+                                                                    sbs, bank, cy, ccb, ccr);
+        {
+            const uint64_t prev = eng.stats().frames_reconstructed;
+            (void)send_with_loss(++fid, true, 0u, 0u);
+            const uint64_t dl = mono_ns() + 2'000'000'000ULL;
+            while (mono_ns() < dl && eng.stats().frames_reconstructed <= prev) ::Sleep(1);
+            const auto st = eng.stats();
+            if (st.frames_reconstructed <= prev || st.last_slot_fnv1a64 != exp0) {
+                std::fprintf(stderr, "[FAIL] T41 (%u%% loss): anchor frame 0 mismatch (GPU=0x%016llX CPU=0x%016llX)\n",
+                             loss_pct, static_cast<unsigned long long>(st.last_slot_fnv1a64), static_cast<unsigned long long>(exp0));
+                eng.stop();
+                return 1;
+            }
+        }
+
+        // Frames 1..6: loss burst into slot 1 (slot 0 stays clean reference).
+        // On frame 6, also inject a guaranteed-partial frame targeting slot 0 (drop batch 0 completely)
+        // to prove skip_slot_writeback NEVER overwrites clean slot 0 in VRAM.
+        for (int f = 1; f <= 6; ++f) {
+            (void)prepare_and_reconstruct_t27_cpu_frame(W, AH, kDefaultBatchHeightPx, int(loss_pct), f,
+                                                        sbs, bank, cy, ccb, ccr);
+            total_dropped += send_with_loss(++fid, false, 1u, loss_pct);
+            ::Sleep(25); // let receiver assemble & flush partial frame
+            uint32_t ng = 0u, nm = 0u;
+            if (inspect_kmt_neon_blocks(last_seq, ng, nm)) {
+                UllcSharedGpuSlot sl{};
+                if (eng.acquire_latest_shared_frame(last_seq, sl)) last_seq = sl.frame_seq;
+                neon_g_max = std::max(neon_g_max, ng);
+                neon_m_max = std::max(neon_m_max, nm);
+            }
+        }
+        // Guaranteed-partial frame targeting slot 0 (50% loss -> unhealable by FEC -> must NOT overwrite slot 0!).
+        {
+            (void)prepare_and_reconstruct_t27_cpu_frame(W, AH, kDefaultBatchHeightPx, int(loss_pct), 6,
+                                                        sbs, bank, cy, ccb, ccr);
+            total_dropped += send_with_loss(++fid, false, 0u, 50u);
+            ::Sleep(25);
+            uint32_t ng = 0u, nm = 0u;
+            if (inspect_kmt_neon_blocks(last_seq, ng, nm)) {
+                UllcSharedGpuSlot sl{};
+                if (eng.acquire_latest_shared_frame(last_seq, sl)) last_seq = sl.frame_seq;
+                neon_g_max = std::max(neon_g_max, ng);
+                neon_m_max = std::max(neon_m_max, nm);
+            }
+        }
+        partial_frames = static_cast<uint32_t>(eng.stats().frames_partial);
+
+        // Frames 7..9: loss stops (0% loss). Re-send clean Inter frames referencing slot 0 (which MUST still be pristine!).
+        for (int f = 7; f <= 9; ++f) {
+            const uint64_t exp = prepare_and_reconstruct_t27_cpu_frame(W, AH, kDefaultBatchHeightPx, int(loss_pct), f,
+                                                                       sbs, bank, cy, ccb, ccr);
+            const uint64_t prev = eng.stats().frames_reconstructed;
+            (void)send_with_loss(++fid, false, 1u, 0u);
+            const uint64_t dl = mono_ns() + 2'000'000'000ULL;
+            while (mono_ns() < dl && eng.stats().frames_reconstructed <= prev) ::Sleep(1);
+            const auto st = eng.stats();
+            if (st.frames_reconstructed <= prev || st.last_slot_fnv1a64 != exp) {
+                std::fprintf(stderr, "[FAIL] T41 (%u%% loss): clean recovery frame %d corrupted (GPU=0x%016llX CPU=0x%016llX)!\n",
+                             loss_pct, f, static_cast<unsigned long long>(st.last_slot_fnv1a64), static_cast<unsigned long long>(exp));
+                eng.stop();
+                return 1;
+            }
+            uint32_t ng = 0u, nm = 0u;
+            if (inspect_kmt_neon_blocks(last_seq, ng, nm)) {
+                UllcSharedGpuSlot sl{};
+                if (eng.acquire_latest_shared_frame(last_seq, sl)) last_seq = sl.frame_seq;
+                neon_g_max = std::max(neon_g_max, ng);
+                neon_m_max = std::max(neon_m_max, nm);
+            }
+        }
+
+        eng.stop();
+        if (neon_g_max != 0u || neon_m_max != 0u) {
+            std::fprintf(stderr, "[FAIL] T41 (%u%% loss): neon chroma artifacts detected in KMT BGRA8 (green=%u, magenta=%u)!\n",
+                         loss_pct, neon_g_max, neon_m_max);
+            return 1;
+        }
+        std::printf("[PASS] T41 (%u%% UDP loss): dropped=%u pkts, partial_frames=%u, KMT neon_green=%u, neon_magenta=%u, "
+                    "clean slot 0 untouched, instant 0-LSB recovery verified\n",
+                    loss_pct, total_dropped, partial_frames, neon_g_max, neon_m_max);
+    }
+    return 0;
+}
+
+// ==========================================================================
 // 6f) Gate M5.2 T37: Dual-GPU Yield Rule (needs >= 2 hardware adapters; SKIP otherwise, e.g. CI/WARP)
 //     Primary (LanVid Monitor role) runs on adapter A (this run's adapter). An OBS-role engine starts with
 //     `obs_required_luid` = adapter B: the Primary must yield, re-init D3D11 on B, the stream must resume on
@@ -2567,6 +2821,9 @@ int main(int argc, char** argv) {
                     "%u registry samples), removing the Primary source kept :%u and handed over in-process, last source -> LVSP_STOP\n",
                     fb_total, reg_samples, unsigned(port38));
     }
+
+    // 6g) Gate M9.5 T41: Packet-Loss Visual Integrity (3% & 8% UDP loss, 0 neon chroma spikes, 0 slot corruption)
+    if (run_t41_packet_loss_visual_integrity() != 0) return 1;
 
     // 7) Gate M6.1 T32: Chaotic Primary/Secondary Process Churn (20 cycles, random 0..200 ms, 60 fps input)
     if (run_t32_chaotic_churn(exe_path, static_cast<uint32_t>(::GetTickCount64() | 1ull), 20, warp_adapter ? 8.0 : 1.0) != 0) return 1;

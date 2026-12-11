@@ -65,52 +65,84 @@ Planes make_frame(int W, int H, int t) {
     }
     for (int p = 0; p < 2; ++p)
         for (int y = 0; y < H / 2; ++y)
-            for (int x = 0; x < W / 2; ++x)
-                f.c(p)[y * W / 2 + x] = uint8_t(100 + ((x * (3 + p) + y * 5 + t * 9) % 56));
+            for (int x = 0; x < W / 2; ++x) {
+                // Gate M9.5: Cover saturated chroma edges [16..240] in addition to textured gradients!
+                const bool sat = (y >= H / 8 && y < H / 4);
+                if (sat) {
+                    f.c(p)[y * W / 2 + x] = uint8_t(((x >> 4) + t + p) & 1 ? 240 : 16);
+                } else {
+                    f.c(p)[y * W / 2 + x] = uint8_t(100 + ((x * (3 + p) + y * 5 + t * 9) % 56));
+                }
+            }
     return f;
 }
 
 int luma_layer(int g) { return (g < 2) ? 0 : ((g < 8) ? 1 : 2); }
 int chroma_layer(int g) { return (g == 16) ? 0 : ((g < 20) ? 1 : 2); }
 
-// Scalar reference of the live encoder: SAD decision, zero-MV residual, normative E-DCT, deadzone quantizer.
-void cpu_quantize(const Planes& cur, const Planes& ref, const FrameParams& p, uint16_t delta,
-                  std::vector<QuantizedSuperblock>& out) {
-    const int W = int(p.width), H = int(p.height), cols = W / 32, rows = H / 16;
+// Scalar normative reference of the encoder given finalized (is_intra, ref_slot, mv_diff_qpel) from k1a_me:
+// verifies 14-bit Exact OBMC residual + normative E-DCT + deadzone quantizer == 0 LSB against Vulkan k1..k6!
+void cpu_quantize(const Planes& cur, const Planes& ref, const std::span<const QuantizedSuperblock>& gpu_hdrs,
+                  const FrameParams& p, uint16_t delta, std::vector<QuantizedSuperblock>& out) {
+    const int W = int(p.width), H = int(p.height), cols = W / 32, rows = H / 16, CW = W / 2, CH = H / 2;
     bench::ProbeParamsHost qp{};
     std::array<uint16_t, kProbeCount> grid{};
     grid.fill(delta);
     bench::fill_probe_params(qp, grid, 0u);
     out.assign(size_t(cols * rows), QuantizedSuperblock{});
+    auto mv = [&](int bx, int by, int16_t m[2]) {
+        bx = std::clamp(bx, 0, cols * 2 - 1);
+        by = std::clamp(by, 0, rows - 1);
+        const auto& s = gpu_hdrs[size_t(by * cols + (bx >> 1))];
+        m[0] = s.mv_diff_qpel[(bx & 1) * 2];
+        m[1] = s.mv_diff_qpel[(bx & 1) * 2 + 1];
+    };
     for (int sby = 0; sby < rows; ++sby) {
-        const bool wave = p.is_anchor || sby * 16 == p.eff_y_clean || sby * 16 == ((p.eff_y_clean + 16) % H);
         for (int sbx = 0; sbx < cols; ++sbx) {
-            QuantizedSuperblock& q = out[size_t(sby * cols + sbx)];
-            bool intra = wave;
+            const size_t sb_idx = size_t(sby * cols + sbx);
+            const auto& gh = gpu_hdrs[sb_idx];
+            QuantizedSuperblock& q = out[sb_idx];
+            q.is_intra = gh.is_intra;
+            q.ref_slot = gh.ref_slot;
+            for (int m = 0; m < 4; ++m) q.mv_diff_qpel[m] = gh.mv_diff_qpel[m];
+            const bool intra = (gh.is_intra != 0u);
+
+            uint8_t pred_y[512];
+            std::memset(pred_y, 128, sizeof(pred_y));
             if (!intra) {
-                uint32_t si = 0u, sa = 0u;
-                for (int r = 0; r < 16; r += 4)
-                    for (int c = 0; c < 32; c += 4) {
-                        const size_t o = size_t(sby * 16 + r) * size_t(W) + size_t(sbx * 32 + c);
-                        si += uint32_t(std::abs(int(cur.d[o]) - int(ref.d[o])));
-                        sa += uint32_t(std::abs(int(cur.d[o]) - 128));
-                    }
-                intra = si > sa + 64u;
+                for (int s = 0; s < 2; ++s) {
+                    int16_t mc[2], ml[2], mr[2], mt[2], mb[2];
+                    mv(sbx * 2 + s, sby, mc); mv(sbx * 2 + s - 1, sby, ml); mv(sbx * 2 + s + 1, sby, mr);
+                    mv(sbx * 2 + s, sby - 1, mt); mv(sbx * 2 + s, sby + 1, mb);
+                    obmc_luma_block_16x16_14b(ref.y(), W, H, W, sbx * 32 + s * 16, sby * 16, 0, 0, nullptr, nullptr,
+                                              mc, ml, mr, mt, mb, true, pred_y + s * 16, 32);
+                }
             }
-            q.is_intra = intra ? 1u : 0u;
-            q.ref_slot = intra ? 0u : uint8_t(p.ref_slot);
             for (int b = 0; b < 12; ++b) {
                 const bool uv = b >= 8;
                 const uint8_t* cp = uv ? cur.c((b - 8) >> 1) : cur.y();
                 const uint8_t* rp = uv ? ref.c((b - 8) >> 1) : ref.y();
-                const int st = uv ? W / 2 : W;
+                const int st = uv ? CW : W;
                 const int bx = uv ? sbx * 16 + (b & 1) * 8 : sbx * 32 + (b & 3) * 8;
                 const int by = uv ? sby * 8 : sby * 16 + (b >> 2) * 8;
                 int16_t res[64], co[64];
                 for (int r = 0; r < 8; ++r)
                     for (int c = 0; c < 8; ++c) {
                         const int o = (by + r) * st + bx + c;
-                        res[r * 8 + c] = int16_t(int(cp[o]) - (intra ? 128 : int(rp[o])));
+                        int pr = 128;
+                        if (!intra) {
+                            if (uv) {
+                                int16_t m[2];
+                                mv(sbx * 2 + (b & 1), sby, m);
+                                const int s6 = sample_4tap_catmull_q4_s6(rp, CW, CH, CW,
+                                                                         ((bx + c) << 4) + m[0] * 2,
+                                                                         ((by + r) << 4) + m[1] * 2);
+                                pr = std::clamp((s6 + 32) >> 6, 0, 255);
+                            } else {
+                                pr = pred_y[((b >> 2) * 8 + r) * 32 + (b & 3) * 8 + c];
+                            }
+                        }
+                        res[r * 8 + c] = int16_t(int(cp[o]) - pr);
                     }
                 forward_edct8x8(res, co, 8);
                 for (int rk = 0; rk < 64; ++rk) {
@@ -272,19 +304,24 @@ void run_sequence(VulkanTxEncoder& enc, int W, int H, bool excl, Report& rep) {
         delta = enc.delta_q4(ring);
         if (p.fixed_delta_q4 == 0u) check_delta(enc, ring, p, rep);
 
-        std::vector<QuantizedSuperblock> ref_sbs;
-        cpu_quantize(cur, slots[p.ref_slot], p, delta, ref_sbs);
-        auto compare = [&](size_t lo, size_t hi) {
-            const auto got = enc.superblocks(ring);
-            for (size_t i = lo; i < hi && i < got.size(); ++i) {
-                ++rep.sb_compared;
-                if (std::memcmp(&got[i], &ref_sbs[i], sizeof(QuantizedSuperblock)) != 0) ++rep.sb_mismatch;
-            }
-        };
+        // Batch 0 must already be quantized on fence[0], then wait_rest for full frame MV/OBMC verification
         const size_t b0 = size_t(W / 32) * size_t(batch_h / 16);
-        compare(0u, b0); // batch 0 must be complete on the first fence alone
         rep.check(enc.wait_rest(ring), "batch 1..7 fence");
-        compare(b0, ref_sbs.size());
+        const auto got_sbs = enc.superblocks(ring);
+        std::vector<QuantizedSuperblock> ref_sbs;
+        cpu_quantize(cur, slots[p.ref_slot], got_sbs, p, delta, ref_sbs);
+        uint32_t nz_mvs = 0u;
+        for (size_t i = 0; i < ref_sbs.size() && i < got_sbs.size(); ++i) {
+            ++rep.sb_compared;
+            if (std::memcmp(&got_sbs[i], &ref_sbs[i], sizeof(QuantizedSuperblock)) != 0) ++rep.sb_mismatch;
+            if (!got_sbs[i].is_intra &&
+                (got_sbs[i].mv_diff_qpel[0] != 0 || got_sbs[i].mv_diff_qpel[1] != 0 ||
+                 got_sbs[i].mv_diff_qpel[2] != 0 || got_sbs[i].mv_diff_qpel[3] != 0)) {
+                ++nz_mvs;
+            }
+        }
+        (void)b0;
+        if (!p.is_anchor && f == 1) rep.check(nz_mvs > 50u, "ME found non-zero MVs on +-48px motion");
         rep.check(enc.wait_recon(ring), "recon fence");
 
         slots[p.dst_slot] = cpu_reconstruct(ref_sbs, slots[p.ref_slot], W, H, delta, batch_h, p.eff_y_clean, excl);

@@ -236,17 +236,20 @@ struct UllcD3d11ReceiverEngine::Impl {
     bool        software_adapter_ = false; // WARP / Microsoft Basic Render Driver (VendorId 0x1414, e.g. CI runners)
     std::string adapter_desc_{};
 
+    static constexpr size_t kInFlightBufs = 3u; // Strictly isolated per-frame upload buffers for 3-frame GPU pool
+    std::mutex                        d3d_ctx_mu_;
     ComPtr<ID3D11Device>              dev_;
     ComPtr<ID3D11DeviceContext>       ctx_;
     ComPtr<ID3D11ComputeShader>       cs_recon_;
     ComPtr<ID3D11ComputeShader>       cs_deblock_v_;
     ComPtr<ID3D11ComputeShader>       cs_deblock_h_;
-    ComPtr<ID3D11Buffer>              cb_params_;
+    std::array<ComPtr<ID3D11Buffer>, kInFlightBufs>             cb_params_{};
 
-    ComPtr<ID3D11Buffer>              buf_q_packed_;
-    ComPtr<ID3D11ShaderResourceView>  srv_q_packed_;
-    ComPtr<ID3D11Buffer>              buf_sb_meta_;
-    ComPtr<ID3D11ShaderResourceView>  srv_sb_meta_;
+    std::array<ComPtr<ID3D11Buffer>, kInFlightBufs>             buf_q_packed_{};
+    std::array<ComPtr<ID3D11ShaderResourceView>, kInFlightBufs> srv_q_packed_{};
+    std::array<ComPtr<ID3D11Buffer>, kInFlightBufs>             buf_sb_meta_{};
+    std::array<ComPtr<ID3D11ShaderResourceView>, kInFlightBufs> srv_sb_meta_{};
+    uint32_t                                                    in_flight_cursor_ = 0u;
 
     ComPtr<ID3D11Buffer>              buf_slot_y_;
     ComPtr<ID3D11UnorderedAccessView> uav_slot_y_;
@@ -515,8 +518,10 @@ struct UllcD3d11ReceiverEngine::Impl {
         if (!dev_) return false;
         stg_y_.Reset();
         stg_uv_.Reset();
-        buf_q_packed_.Reset();  srv_q_packed_.Reset();
-        buf_sb_meta_.Reset();   srv_sb_meta_.Reset();
+        for (size_t i = 0; i < kInFlightBufs; ++i) {
+            buf_q_packed_[i].Reset();  srv_q_packed_[i].Reset();
+            buf_sb_meta_[i].Reset();   srv_sb_meta_[i].Reset();
+        }
         buf_slot_y_.Reset();    uav_slot_y_.Reset();
         buf_slot_cb_.Reset();   uav_slot_cb_.Reset();
         buf_slot_cr_.Reset();   uav_slot_cr_.Reset();
@@ -542,8 +547,11 @@ struct UllcD3d11ReceiverEngine::Impl {
         const uint32_t luma_px    = width_ * aligned_height_;
         const uint32_t chroma_px  = (width_ / 2u) * (aligned_height_ / 2u);
 
-        if (!create_structured_srv(4u, total_sb * 384u, buf_q_packed_, srv_q_packed_)) return false;
-        if (!create_structured_srv(sizeof(SbMetaGpu), total_sb, buf_sb_meta_, srv_sb_meta_)) return false;
+        for (size_t i = 0; i < kInFlightBufs; ++i) {
+            if (!create_structured_srv(4u, total_sb * 384u, buf_q_packed_[i], srv_q_packed_[i])) return false;
+            if (!create_structured_srv(sizeof(SbMetaGpu), total_sb, buf_sb_meta_[i], srv_sb_meta_[i])) return false;
+        }
+        in_flight_cursor_ = 0u;
 
         if (!create_structured_uav(kReferenceSlotCount * luma_px, buf_slot_y_, uav_slot_y_)) return false;
         if (!create_structured_uav(kReferenceSlotCount * chroma_px, buf_slot_cb_, uav_slot_cb_)) return false;
@@ -732,7 +740,10 @@ struct UllcD3d11ReceiverEngine::Impl {
         cbd.ByteWidth = sizeof(ReconCBufferCpu);
         cbd.Usage     = D3D11_USAGE_DEFAULT;
         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        if (FAILED(dev_->CreateBuffer(&cbd, nullptr, &cb_params_))) return false;
+        for (size_t i = 0; i < kInFlightBufs; ++i) {
+            cb_params_[i].Reset();
+            if (FAILED(dev_->CreateBuffer(&cbd, nullptr, &cb_params_[i]))) return false;
+        }
 
         if (!allocate_frame_resources(width, visible_height)) return false;
 
@@ -881,22 +892,29 @@ bool UllcD3d11ReceiverEngine::poll_frame_gpu(uint32_t ring, bool block, double& 
     if (!impl_->ctx_ || ring >= uint32_t(Impl::kRing) || !impl_->ring_q_event_[ring]) return true;
     BOOL ev_done = FALSE;
     for (;;) {
-        const HRESULT hr = impl_->ctx_->GetData(impl_->ring_q_event_[ring].Get(), &ev_done, sizeof(ev_done),
-                                                block ? 0u : UINT(D3D11_ASYNC_GETDATA_DONOTFLUSH));
-        if (hr == S_OK) break;
-        if (hr != S_FALSE) return true; // device lost: never wedge the caller on a dead query
+        HRESULT hr = S_FALSE;
+        {
+            std::lock_guard<std::mutex> dlk(impl_->d3d_ctx_mu_);
+            hr = impl_->ctx_->GetData(impl_->ring_q_event_[ring].Get(), &ev_done, sizeof(ev_done),
+                                      block ? 0u : UINT(D3D11_ASYNC_GETDATA_DONOTFLUSH));
+        }
+        if (hr == S_OK && ev_done != FALSE) break;
+        if (hr != S_OK && hr != S_FALSE) return true; // device lost: never wedge the caller on a dead query
         if (!block) return false;
         ::SwitchToThread();
     }
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
-    for (int spin = 0; spin < 4096; ++spin) {
-        if (impl_->ctx_->GetData(impl_->ring_q_disjoint_[ring].Get(), &dj, sizeof(dj), 0u) != S_FALSE) break;
-    }
-    if (!dj.Disjoint && dj.Frequency > 0ull) {
-        UINT64 t0 = 0ull, t1 = 0ull;
-        if (impl_->ctx_->GetData(impl_->ring_q_t0_[ring].Get(), &t0, sizeof(t0), 0u) == S_OK &&
-            impl_->ctx_->GetData(impl_->ring_q_t1_[ring].Get(), &t1, sizeof(t1), 0u) == S_OK && t1 >= t0) {
-            out_gpu_us = (static_cast<double>(t1 - t0) * 1e6) / static_cast<double>(dj.Frequency);
+    {
+        std::lock_guard<std::mutex> dlk(impl_->d3d_ctx_mu_);
+        for (int spin = 0; spin < 4096; ++spin) {
+            if (impl_->ctx_->GetData(impl_->ring_q_disjoint_[ring].Get(), &dj, sizeof(dj), 0u) != S_FALSE) break;
+        }
+        if (!dj.Disjoint && dj.Frequency > 0ull) {
+            UINT64 t0 = 0ull, t1 = 0ull;
+            if (impl_->ctx_->GetData(impl_->ring_q_t0_[ring].Get(), &t0, sizeof(t0), 0u) == S_OK &&
+                impl_->ctx_->GetData(impl_->ring_q_t1_[ring].Get(), &t1, sizeof(t1), 0u) == S_OK && t1 >= t0) {
+                out_gpu_us = (static_cast<double>(t1 - t0) * 1e6) / static_cast<double>(dj.Frequency);
+            }
         }
     }
     return true;
@@ -913,15 +931,25 @@ bool UllcD3d11ReceiverEngine::submit_frame_gpu(
     bool     ref_excludes_l2,
     bool     gmc_identity,
     bool     use_single_step,
-    uint32_t& out_ring)
+    uint32_t& out_ring,
+    bool     skip_slot_writeback,
+    const bool* clean_slot_mask)
 {
     const uint32_t total_sb = impl_->sb_cols_ * impl_->sb_rows_;
     if (!impl_->dev_ || frame_sbs.size() < total_sb || cur_slot >= 5u || fallback_slot >= 5u) return false;
 
-    // 1) Pack quantized coefficients & superblock metadata into contiguous upload arrays
+    // 1) Pack quantized coefficients & superblock metadata into contiguous upload arrays.
+    //    Gate M9.5: explicitly zero dirty SB coefficients AND guard Inter ref_slot against dirty/uninitialized slots
+    //    so lost packets NEVER produce neon green/magenta Intra-0-chroma squares or error propagation!
     for (uint32_t sb = 0u; sb < total_sb; ++sb) {
         const QuantizedSuperblock& qsb = frame_sbs[sb];
-        const bool is_dirty = slot_bank && (slot_bank->state(int(cur_slot), int(sb)) == SuperblockCleanState::Dirty);
+        bool is_dirty = slot_bank && (slot_bank->state(int(cur_slot), int(sb)) == SuperblockCleanState::Dirty);
+        uint32_t ref_slot = uint32_t(qsb.ref_slot) & 7u;
+        if (ref_slot >= 5u) ref_slot = fallback_slot;
+        if (!is_dirty && !qsb.is_intra && clean_slot_mask != nullptr && !clean_slot_mask[ref_slot]) {
+            // Reference slot is not clean on RX (desync after loss): conceal cleanly from fallback_slot!
+            is_dirty = true;
+        }
 
         int32_t* dst_q = &impl_->cpu_q_upload_[size_t(sb) * 384u];
         if (!is_dirty) {
@@ -930,19 +958,21 @@ bool UllcD3d11ReceiverEngine::submit_frame_gpu(
                 const uint32_t hi = static_cast<uint16_t>(qsb.q[p * 2u + 1u]);
                 dst_q[p] = static_cast<int32_t>(lo | (hi << 16u));
             }
+        } else {
+            std::memset(dst_q, 0, 384u * sizeof(int32_t));
         }
 
-        const uint32_t mv0 = uint32_t(uint16_t(qsb.mv_diff_qpel[0])) | (uint32_t(uint16_t(qsb.mv_diff_qpel[1])) << 16u);
-        const uint32_t mv1 = uint32_t(uint16_t(qsb.mv_diff_qpel[2])) | (uint32_t(uint16_t(qsb.mv_diff_qpel[3])) << 16u);
-        const uint32_t flg = (qsb.is_intra ? 1u : 0u)
+        const uint32_t mv0 = is_dirty ? 0u : (uint32_t(uint16_t(qsb.mv_diff_qpel[0])) | (uint32_t(uint16_t(qsb.mv_diff_qpel[1])) << 16u));
+        const uint32_t mv1 = is_dirty ? 0u : (uint32_t(uint16_t(qsb.mv_diff_qpel[2])) | (uint32_t(uint16_t(qsb.mv_diff_qpel[3])) << 16u));
+        const uint32_t flg = (qsb.is_intra && !is_dirty ? 1u : 0u)
                            | (is_dirty ? 2u : 0u)
                            | (gmc_identity ? 4u : 0u)
-                           | ((uint32_t(qsb.ref_slot) & 7u) << 8u);
+                           | (ref_slot << 8u);
         impl_->cpu_meta_upload_[sb] = SbMetaGpu{int32_t(mv0), int32_t(mv1), int32_t(flg), 0};
     }
 
-    impl_->ctx_->UpdateSubresource(impl_->buf_q_packed_.Get(), 0u, nullptr, impl_->cpu_q_upload_.data(), 0u, 0u);
-    impl_->ctx_->UpdateSubresource(impl_->buf_sb_meta_.Get(), 0u, nullptr, impl_->cpu_meta_upload_.data(), 0u, 0u);
+    const uint32_t ibuf = impl_->in_flight_cursor_ % uint32_t(Impl::kInFlightBufs);
+    impl_->in_flight_cursor_ = (impl_->in_flight_cursor_ + 1u) % uint32_t(Impl::kInFlightBufs);
 
     const uint16_t base_freq_q4 = static_cast<uint16_t>(
         std::clamp<uint32_t>(uint32_t(frame_delta_q4) * 32u, 1u, 65535u));
@@ -966,17 +996,20 @@ bool UllcD3d11ReceiverEngine::submit_frame_gpu(
     cb.frame_delta_q4  = frame_delta_q4;
     cb.batch_height_px = batch_height_px;
     cb.eff_y_clean     = eff_y_clean;
-    cb.ref_excludes_l2 = ref_excludes_l2 ? 1u : 0u;
+    cb.ref_excludes_l2 = (ref_excludes_l2 ? 1u : 0u) | (skip_slot_writeback ? 2u : 0u);
     cb.use_single_step = use_single_step ? 1u : 0u;
     for (size_t i = 0; i < 16u; ++i) cb.pos_of_rank_words[i] = impl_->packed_pos_lut_[i];
 
-    impl_->ctx_->UpdateSubresource(impl_->cb_params_.Get(), 0u, nullptr, &cb, 0u, 0u);
+    std::lock_guard<std::mutex> dlk(impl_->d3d_ctx_mu_);
+    impl_->ctx_->UpdateSubresource(impl_->buf_q_packed_[ibuf].Get(), 0u, nullptr, impl_->cpu_q_upload_.data(), 0u, 0u);
+    impl_->ctx_->UpdateSubresource(impl_->buf_sb_meta_[ibuf].Get(), 0u, nullptr, impl_->cpu_meta_upload_.data(), 0u, 0u);
+    impl_->ctx_->UpdateSubresource(impl_->cb_params_[ibuf].Get(), 0u, nullptr, &cb, 0u, 0u);
 
     out_ring            = impl_->ring_cursor_ % uint32_t(Impl::kRing);
     impl_->ring_cursor_ = (impl_->ring_cursor_ + 1u) % uint32_t(Impl::kRing);
 
-    ID3D11Buffer* cbs[1] = {impl_->cb_params_.Get()};
-    ID3D11ShaderResourceView* srvs[2] = {impl_->srv_q_packed_.Get(), impl_->srv_sb_meta_.Get()};
+    ID3D11Buffer* cbs[1] = {impl_->cb_params_[ibuf].Get()};
+    ID3D11ShaderResourceView* srvs[2] = {impl_->srv_q_packed_[ibuf].Get(), impl_->srv_sb_meta_[ibuf].Get()};
     ID3D11UnorderedAccessView* bgra_uav = impl_->direct_shared_uav_
                                               ? impl_->shared_uav_[out_ring].Get()
                                               : impl_->internal_uav_view_.Get();
@@ -1426,12 +1459,13 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
 
         // ---- Async GPU completion: publish + C(t) once the GPU finished a submitted frame ----
         struct PendingGpuFrame {
-            uint32_t ring = 0u, frame_id = 0u, dst_slot = 0u, total_sb = 0u, width = 0u, vis_h = 0u, ring_gen = 0u;
+            uint32_t ring = 0u, frame_id = 0u, dst_slot = 0u, ack_slot = 0u, total_sb = 0u, width = 0u, vis_h = 0u, ring_gen = 0u;
             uint16_t clean_cnt = 0u, missing_l2 = 0u, hold = 0u;
             uint64_t echo_ns = 0ull, echo_rx_ns = 0ull, b0_rx_ns = 0ull;
             bool     anchor = false, ref_excl_l2 = false;
             uint8_t  epoch = 0u;
         };
+        std::array<bool, 5> slot_is_clean{true, false, false, false, false};
         static constexpr size_t kMaxGpuInFlight = 3u; // << kRing: a slot being written is never the one a consumer reads
         // A software rasterizer (WARP) runs every queued frame on the same CPU cores as this thread, the camera socket
         // and a Secondary waiting to take over: queueing more than one frame only adds CPU backlog that outlives stop().
@@ -1487,9 +1521,10 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 UllcCtrlFeedbackWire fb{};
                 fb.acked_frame_id   = pf.frame_id;
                 fb.stream_id        = impl_->cfg_.stream_id;
-                fb.acked_slot       = static_cast<uint8_t>(pf.dst_slot);
+                // Gate M9.5: NEVER acknowledge a partial frame's slot as clean!
+                fb.acked_slot       = static_cast<uint8_t>(pf.ack_slot);
                 fb.tally_on_air     = cur_air;
-                fb.clean_sb_count   = pf.clean_cnt;
+                fb.clean_sb_count   = (pf.clean_cnt == pf.total_sb) ? pf.clean_cnt : 0u;
                 fb.lost_l2_pkts     = pf.missing_l2;
                 fb.tx_hold_delay_us = assign.tx_hold_delay_us;
                 // DLSR-style echo: add the receiver's own hold (beacon arrival -> this send) to the camera's timestamp,
@@ -1607,26 +1642,36 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 has_cur_frame = false;
                 return;
             }
+            const bool frame_fully_clean = (clean_cnt == total_sb);
             const int32_t batch_h_px = (impl_->visible_height_ <= 720u) ? 96 : kDefaultBatchHeightPx;
             const uint64_t recon_t0 = mono_qpc_ns();
             uint32_t out_ring = 0u;
+            // Gate M9.5: skip_slot_writeback = !frame_fully_clean so partial frames NEVER corrupt VRAM reference slots!
             const bool sub_ok = submit_frame_gpu(cur_sbs, &slot_bank, dst_slot, prev_clean_slot,
                                                  cur_delta_q4, batch_h_px, cur_eff_y_clean,
-                                                 cur_ref_excl_l2, true, false, out_ring);
+                                                 cur_ref_excl_l2, true, false, out_ring,
+                                                 !frame_fully_clean, slot_is_clean.data());
             {
                 const double wall_us = static_cast<double>(mono_qpc_ns() - recon_t0) * 1e-3;
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                 impl_->stats_.max_recon_wall_us = std::max(impl_->stats_.max_recon_wall_us, wall_us);
             }
             if (sub_ok) {
-                if (clean_cnt == total_sb) {
+                if (frame_fully_clean) {
+                    if (cur_is_anchor && dst_slot == 0u) {
+                        slot_is_clean = {true, false, false, false, false};
+                    } else {
+                        slot_is_clean[dst_slot] = true;
+                    }
                     prev_clean_slot = dst_slot;
                 }
                 if (cur_b0_rx_ns != 0ull && now_ns >= cur_b0_rx_ns && qdel_samples_us.size() < 256u) {
                     qdel_samples_us.push_back(static_cast<uint32_t>((now_ns - cur_b0_rx_ns) / 1000ULL));
                 }
                 PendingGpuFrame pf{};
-                pf.ring = out_ring; pf.frame_id = cur_frame_id; pf.dst_slot = dst_slot; pf.total_sb = total_sb;
+                pf.ring = out_ring; pf.frame_id = cur_frame_id; pf.dst_slot = dst_slot;
+                pf.ack_slot = frame_fully_clean ? dst_slot : prev_clean_slot;
+                pf.total_sb = total_sb;
                 pf.width = impl_->width_; pf.vis_h = impl_->visible_height_; pf.ring_gen = cur_ring_gen;
                 pf.clean_cnt = clean_cnt; pf.missing_l2 = missing_l2_cnt; pf.hold = eff_hold;
                 pf.echo_ns = eff_echo; pf.echo_rx_ns = eff_echo_rx; pf.b0_rx_ns = cur_b0_rx_ns;

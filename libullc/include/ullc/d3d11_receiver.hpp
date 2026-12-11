@@ -276,7 +276,8 @@ private:
     bool submit_frame_gpu(std::span<const QuantizedSuperblock> frame_sbs, const ReferenceSlotBank* slot_bank,
                           uint32_t cur_slot, uint32_t fallback_slot, uint16_t frame_delta_q4, int32_t batch_height_px,
                           int32_t eff_y_clean, bool ref_excludes_l2, bool gmc_identity, bool use_single_step,
-                          uint32_t& out_ring);
+                          uint32_t& out_ring, bool skip_slot_writeback = false,
+                          const bool* clean_slot_mask = nullptr);
     bool poll_frame_gpu(uint32_t ring, bool block, double& out_gpu_us) noexcept;
 
     struct Impl;

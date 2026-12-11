@@ -1,60 +1,141 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "tx_common.glsl"
-// k1: per-superblock inter/intra decision (same 4x4-subsampled SAD rule as the CPU path) and zero-MV residual.
+// Gate M9.5 k1: Exact 14-bit OBMC + 4-tap Catmull-Rom residual matching k7a_recon, D3D11 HLSL & scalar CPU (0 LSB).
+// Reads immutable MVs & Intra flags finalized by k1a_me.comp in qsb[sb*kQsbWords + 0..2].
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) writeonly buffer Res   { uint res[]; };
 layout(set = 0, binding = 4, std430) readonly  buffer Cur   { uint cur[]; };
 layout(set = 0, binding = 5, std430) readonly  buffer Slots { uint slots[]; };
-layout(set = 0, binding = 6, std430) buffer Qsb { uint qsb[]; };
+layout(set = 0, binding = 6, std430) readonly  buffer Qsb   { uint qsb[]; };
 
-shared uint s_inter;
-shared uint s_intra;
+// Identical to k7a_recon.comp and ullc_recon_cs50.hlsl (0 LSB)
+const uint kTaps[16] = uint[16](
+    0x00004000u, 0xFF053FFDu, 0xFE083EFCu, 0xFE0C3BFBu, 0xFE0F38FBu, 0xFD1434FBu, 0xFD192FFBu, 0xFC1F2AFBu,
+    0xFC2424FCu, 0xFB2A1FFCu, 0xFB2F19FDu, 0xFB3414FDu, 0xFB380FFEu, 0xFB3B0CFEu, 0xFC3E08FEu, 0xFD3F05FFu);
+int tap(uint ph, int i) { return (int(kTaps[ph] << uint(24 - i * 8))) >> 24; }
+int edge_w(int d) { return (d < 4) ? int((0x08172E48u >> (uint(d) * 8u)) & 0xFFu) : 0; }
+
+int px_slot(uint base, int w, int h, int x, int y) {
+    uint o = base + uint(clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1));
+    return int((slots[o >> 2u] >> ((o & 3u) * 8u)) & 0xFFu);
+}
+
+int sample_s6(uint base, int w, int h, int xq, int yq) {
+    xq = clamp(xq, 0, (w - 1) << 4);
+    yq = clamp(yq, 0, (h - 1) << 4);
+    int ix = xq >> 4, iy = yq >> 4;
+    uint fx = uint(xq & 15), fy = uint(yq & 15);
+    if (fx == 0u && fy == 0u) return px_slot(base, w, h, ix, iy) << 6;
+    int r0 = (fy == 0u) ? 1 : 0, r1 = (fy == 0u) ? 2 : 4;
+    int acc = 32, rv = 0;
+    for (int r = r0; r < r1; ++r) {
+        int y = iy - 1 + r;
+        rv = (fx == 0u) ? (px_slot(base, w, h, ix, y) << 6)
+                        : (tap(fx, 0) * px_slot(base, w, h, ix - 1, y) + tap(fx, 1) * px_slot(base, w, h, ix, y) +
+                           tap(fx, 2) * px_slot(base, w, h, ix + 1, y) + tap(fx, 3) * px_slot(base, w, h, ix + 2, y));
+        acc += tap(fy, r) * rv;
+    }
+    return (fy == 0u) ? rv : (acc >> 6);
+}
+
+ivec2 mv16(int bx, int by) {
+    bx = clamp(bx, 0, int(pc.sb_cols * 2u) - 1);
+    by = clamp(by, 0, int(pc.sb_rows) - 1);
+    uint w = qsb[(uint(by) * pc.sb_cols + uint(bx >> 1)) * kQsbWords + uint(bx & 1)];
+    return ivec2(lo16(w), hi16(w));
+}
+
+int obmc_luma_px(uint ref_base, int W, int H, int sbx, int sby, int lx, int ly,
+                 ivec2 mc, ivec2 ml, ivec2 mr, ivec2 mt, ivec2 mb, bool all_z) {
+    int gx = sbx * 32 + lx, gy = sby * 16 + ly;
+    if (all_z) return px_slot(ref_base, W, H, gx, gy);
+    int c = lx & 15;
+    int wl = edge_w(c), wr = edge_w(15 - c), wt = edge_w(ly), wb = edge_w(15 - ly);
+    int X = gx << 4, Y = gy << 4;
+    int sc = sample_s6(ref_base, W, H, X + mc.x * 4, Y + mc.y * 4);
+    int w_self = 256 - (wl + wr + wt + wb);
+    int acc = 0;
+    if (wl != 0) { if (ml == mc) w_self += wl; else acc += wl * sample_s6(ref_base, W, H, X + ml.x * 4, Y + ml.y * 4); }
+    if (wr != 0) { if (mr == mc) w_self += wr; else acc += wr * sample_s6(ref_base, W, H, X + mr.x * 4, Y + mr.y * 4); }
+    if (wt != 0) { if (mt == mc) w_self += wt; else acc += wt * sample_s6(ref_base, W, H, X + mt.x * 4, Y + mt.y * 4); }
+    if (wb != 0) { if (mb == mc) w_self += wb; else acc += wb * sample_s6(ref_base, W, H, X + mb.x * 4, Y + mb.y * 4); }
+    acc += w_self * sc;
+    return clamp((acc + 8192) >> 14, 0, 255);
+}
 
 void main() {
     uint sb = gl_WorkGroupID.x;
     if (sb >= pc.sb_cols * pc.sb_rows) return;
     uint tid = gl_LocalInvocationID.x;
-    uint sbx = sb % pc.sb_cols, sby = sb / pc.sb_cols;
-    uint W = pc.width, H = pc.height;
-    uint ref_base = pc.ref_slot * frame_bytes();
+    int sbx = int(sb % pc.sb_cols), sby = int(sb / pc.sb_cols);
+    int W = int(pc.width), H = int(pc.height), CW = W >> 1, CH = H >> 1;
 
-    if (tid == 0u) { s_inter = 0u; s_intra = 0u; }
-    barrier();
+    uint q0 = sb * kQsbWords;
+    uint hdr = qsb[q0 + 2u];
+    bool intra = ((hdr >> 8u) & 0xFFu) != 0u;
+    uint ref_slot = min(hdr & 0xFFu, 4u);
+    uint ref_base = ref_slot * frame_bytes();
 
-    int  y0   = int(sby * 16u);
-    bool wave = (pc.flags & kFlagAnchor) != 0u || y0 == pc.eff_y_clean ||
-                (pc.eff_y_clean >= 0 && y0 == ((pc.eff_y_clean + 16) % int(H)));
-    if (!wave && tid < 32u) {
-        uint off = (sby * 16u + (tid >> 3u) * 4u) * W + sbx * 32u + (tid & 7u) * 4u;
-        int cv = int(cur[off >> 2u] & 0xFFu);
-        int rv = int(slots[(ref_base + off) >> 2u] & 0xFFu);
-        atomicAdd(s_inter, uint(abs(cv - rv)));
-        atomicAdd(s_intra, uint(abs(cv - 128)));
+    // Preload MVs for left (sub=0) and right (sub=1) 16x16 sub-blocks + their 4 neighbors
+    ivec2 mc0 = ivec2(0), ml0 = ivec2(0), mr0 = ivec2(0), mt0 = ivec2(0), mb0 = ivec2(0);
+    ivec2 mc1 = ivec2(0), ml1 = ivec2(0), mr1 = ivec2(0), mt1 = ivec2(0), mb1 = ivec2(0);
+    bool all_z0 = true, all_z1 = true;
+    if (!intra) {
+        int bx0 = sbx * 2;
+        mc0 = mv16(bx0, sby); ml0 = mv16(bx0 - 1, sby); mr0 = mv16(bx0 + 1, sby);
+        mt0 = mv16(bx0, sby - 1); mb0 = mv16(bx0, sby + 1);
+        all_z0 = (mc0 == ivec2(0) && ml0 == ivec2(0) && mr0 == ivec2(0) && mt0 == ivec2(0) && mb0 == ivec2(0));
+
+        int bx1 = bx0 + 1;
+        mc1 = mr0; ml1 = mc0; mr1 = mv16(bx1 + 1, sby);
+        mt1 = mv16(bx1, sby - 1); mb1 = mv16(bx1, sby + 1);
+        all_z1 = (mc1 == ivec2(0) && ml1 == ivec2(0) && mr1 == ivec2(0) && mt1 == ivec2(0) && mb1 == ivec2(0));
     }
-    barrier();
-    bool intra = wave || (s_inter > s_intra + 64u);
 
     for (uint k = 0u; k < 6u; ++k) {
         uint idx = k * 64u + tid;
         uint b = idx >> 5u, r = (idx & 31u) >> 2u, x2 = (idx & 3u) * 2u;
+        int p0 = 128, p1 = 128;
         uint off;
         if (b < 8u) {
-            off = (sby * 16u + (b >> 2u) * 8u + r) * W + sbx * 32u + (b & 3u) * 8u + x2;
+            int lx = int((b & 3u) * 8u + x2);
+            int ly = int((b >> 2u) * 8u + r);
+            off = uint((sby * 16 + ly) * W + sbx * 32 + lx);
+            if (!intra) {
+                if (lx < 16) {
+                    p0 = obmc_luma_px(ref_base, W, H, sbx, sby, lx,     ly, mc0, ml0, mr0, mt0, mb0, all_z0);
+                    p1 = obmc_luma_px(ref_base, W, H, sbx, sby, lx + 1, ly, mc0, ml0, mr0, mt0, mb0, all_z0);
+                } else {
+                    p0 = obmc_luma_px(ref_base, W, H, sbx, sby, lx,     ly, mc1, ml1, mr1, mt1, mb1, all_z1);
+                    p1 = obmc_luma_px(ref_base, W, H, sbx, sby, lx + 1, ly, mc1, ml1, mr1, mt1, mb1, all_z1);
+                }
+            }
         } else {
             uint pl = (b - 8u) >> 1u;
-            off = W * H + pl * ((W * H) >> 2u) + (sby * 8u + r) * (W >> 1u) + sbx * 16u + (b & 1u) * 8u + x2;
+            uint sub = b & 1u;
+            int ux = int(sub * 8u + x2);
+            int uy = int(r);
+            uint plane_off = uint(W * H) + pl * (uint(W * H) >> 2u);
+            off = plane_off + uint((sby * 8 + uy) * CW + sbx * 16 + ux);
+            if (!intra) {
+                ivec2 mv = (sub == 0u) ? mc0 : mc1;
+                int gx = sbx * 16 + ux, gy = sby * 8 + uy;
+                if (mv == ivec2(0)) {
+                    p0 = px_slot(ref_base + plane_off, CW, CH, gx,     gy);
+                    p1 = px_slot(ref_base + plane_off, CW, CH, gx + 1, gy);
+                } else {
+                    int s0 = sample_s6(ref_base + plane_off, CW, CH, (gx << 4) + mv.x * 2,       (gy << 4) + mv.y * 2);
+                    int s1 = sample_s6(ref_base + plane_off, CW, CH, ((gx + 1) << 4) + mv.x * 2, (gy << 4) + mv.y * 2);
+                    p0 = clamp((s0 + 32) >> 6, 0, 255);
+                    p1 = clamp((s1 + 32) >> 6, 0, 255);
+                }
+            }
         }
         uint sh = (off & 2u) * 8u;
         uint cw = cur[off >> 2u] >> sh;
-        uint pw = intra ? 0x8080u : (slots[(ref_base + off) >> 2u] >> sh);
-        res[sb * 384u + idx] = pack16(int(cw & 0xFFu) - int(pw & 0xFFu),
-                                      int((cw >> 8u) & 0xFFu) - int((pw >> 8u) & 0xFFu));
-    }
-    if (tid == 0u) {
-        uint q = sb * kQsbWords;
-        qsb[q]      = 0u;
-        qsb[q + 1u] = 0u;
-        qsb[q + 2u] = intra ? 0x100u : pc.ref_slot;
+        int c0 = int(cw & 0xFFu);
+        int c1 = int((cw >> 8u) & 0xFFu);
+        res[sb * 384u + idx] = pack16(c0 - p0, c1 - p1);
     }
 }

@@ -7,12 +7,62 @@
 // inside the receiver, dirty SBs per missing layer, GPU recon time and the max RX-thread stall in GPU wait.
 #include "ullc/d3d11_receiver.hpp"
 
+#include <d3d11.h>
+#include <wrl/client.h>
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
+#include <vector>
+
+namespace {
+bool dump_kmt_ppm(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t kmt_handle,
+                  const std::string& path, uint32_t& out_w, uint32_t& out_h) {
+    if (!dev || !ctx || kmt_handle == 0u) return false;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> shared;
+    if (FAILED(dev->OpenSharedResource(reinterpret_cast<HANDLE>(uintptr_t(kmt_handle)),
+                                       __uuidof(ID3D11Texture2D),
+                                       reinterpret_cast<void**>(shared.GetAddressOf()))) || !shared) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC sd{};
+    shared->GetDesc(&sd);
+    out_w = sd.Width;
+    out_h = sd.Height;
+    D3D11_TEXTURE2D_DESC td = sd;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    td.MiscFlags = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> stg;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &stg)) || !stg) return false;
+    ctx->CopyResource(stg.Get(), shared.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(ctx->Map(stg.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
+    std::ofstream f(path, std::ios::binary);
+    if (!f.is_open()) { ctx->Unmap(stg.Get(), 0); return false; }
+    char hdr[64];
+    const int hlen = std::snprintf(hdr, sizeof(hdr), "P6\n%u %u\n255\n", sd.Width, sd.Height);
+    f.write(hdr, hlen);
+    std::vector<uint8_t> row(size_t(sd.Width) * 3u);
+    for (uint32_t y = 0; y < sd.Height; ++y) {
+        const uint8_t* src = static_cast<const uint8_t*>(map.pData) + size_t(y) * size_t(map.RowPitch);
+        for (uint32_t x = 0; x < sd.Width; ++x) {
+            row[x * 3u + 0u] = src[x * 4u + 2u]; // R
+            row[x * 3u + 1u] = src[x * 4u + 1u]; // G
+            row[x * 3u + 2u] = src[x * 4u + 0u]; // B
+        }
+        f.write(reinterpret_cast<const char*>(row.data()), std::streamsize(row.size()));
+    }
+    ctx->Unmap(stg.Get(), 0);
+    return true;
+}
+} // namespace
 
 int main(int argc, char** argv) {
     ullc::UllcD3d11ReceiverConfig cfg{};
@@ -22,6 +72,8 @@ int main(int argc, char** argv) {
     cfg.shm_tag_suffix = "rxprobe";
     int seconds = 20;
     int tally = 2;
+    std::string dump_dir;
+    int dump_max = 12;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto nxt = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : "0"; };
@@ -30,8 +82,13 @@ int main(int argc, char** argv) {
         else if (a == "--seconds") seconds = std::atoi(nxt());
         else if (a == "--luid") cfg.obs_required_luid = std::strtoull(nxt(), nullptr, 0);
         else if (a == "--tally") tally = std::atoi(nxt());
-        else if (a == "--tag") cfg.shm_tag_suffix = nxt();
+        else if (a == "--tag") {
+            const std::string tv = nxt();
+            cfg.shm_tag_suffix = (tv == "none" || tv == "-") ? "" : tv;
+        }
         else if (a == "--hash") cfg.compute_slot_hash = std::atoi(nxt()) != 0; // reference-slot drift audit against the sender
+        else if (a == "--dump-dir") dump_dir = nxt();
+        else if (a == "--dump-max") dump_max = std::atoi(nxt());
     }
     ullc::UllcD3d11ReceiverEngine eng;
     if (!eng.start(cfg)) {
@@ -48,10 +105,43 @@ int main(int argc, char** argv) {
                 eng.is_primary() ? 1 : 0, tally);
     std::fflush(stdout);
 
+    Microsoft::WRL::ComPtr<ID3D11Device> dump_dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> dump_ctx;
+    if (!dump_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(dump_dir, ec);
+        const D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+        (void)::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                  D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2,
+                                  D3D11_SDK_VERSION, &dump_dev, &got, &dump_ctx);
+    }
+
     ullc::UllcD3d11ReceiverStats p{};
     uint64_t tot_frames = 0, tot_partial = 0, tot_alf = 0, tot_late = 0;
+    uint64_t last_dumped_seq = 0;
+    int dumped_cnt = 0;
     for (int s = 0; s < seconds; ++s) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        for (int sub = 0; sub < 5; ++sub) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (dump_dev && dumped_cnt < dump_max) {
+                ullc::UllcSharedGpuSlot sl{};
+                if (eng.acquire_latest_shared_frame(last_dumped_seq, sl) && sl.dxgi_shared_handle != 0) {
+                    last_dumped_seq = sl.frame_seq;
+                    char fn[256];
+                    std::snprintf(fn, sizeof(fn), "%s\\kmt_%03d_fid%u_c%u_%u.ppm",
+                                  dump_dir.c_str(), dumped_cnt, sl.protocol_frame_id,
+                                  unsigned(sl.clean_sbs), unsigned(sl.total_sbs));
+                    uint32_t dw = 0, dh = 0;
+                    if (dump_kmt_ppm(dump_dev.Get(), dump_ctx.Get(),
+                                     static_cast<uint32_t>(sl.dxgi_shared_handle), fn, dw, dh)) {
+                        ++dumped_cnt;
+                        std::printf("[rx_probe] DUMPED %s (%ux%u)\n", fn, dw, dh);
+                        std::fflush(stdout);
+                    }
+                }
+            }
+        }
         const auto st = eng.stats();
         const uint64_t fr = st.frames_reconstructed - p.frames_reconstructed;
         const uint64_t pa = st.frames_partial - p.frames_partial;

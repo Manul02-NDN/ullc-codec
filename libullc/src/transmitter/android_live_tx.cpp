@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -879,12 +880,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const uint16_t batch_stride = job.is_720p ? 240u : 540u;
             const uint16_t last_cnt     = job.is_720p ? 120u : 300u;
 
-            uint64_t frame_intra_sbs = 0ull;
+            std::atomic<uint64_t> frame_intra_sbs_atomic{0ull};
             const uint64_t frame_total_sbs = uint64_t(job_sbs.size());
-            for (const auto& q : job_sbs) frame_intra_sbs += q.is_intra ? 1ull : 0ull;
             rans_pool.run_3way([&](int wid) {
                 const int b0 = (wid == 0) ? 0 : (wid == 1 ? 3 : 6);
                 const int b1 = (wid == 0) ? 3 : (wid == 1 ? 6 : 8);
+                uint64_t local_intra = 0ull;
                 for (int b = b0; b < b1; ++b) {
                     const uint16_t sb0 = static_cast<uint16_t>(b * batch_stride);
                     const uint16_t cnt = (b == 7) ? last_cnt : batch_stride;
@@ -895,6 +896,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         return;
                     }
 #endif
+                    for (uint16_t i = 0u; i < cnt; ++i) {
+                        local_intra += job_sbs[sb0 + i].is_intra ? 1ull : 0ull;
+                    }
                     encode_batch_rans4_alf({&job_sbs[sb0], cnt}, job.frame_id, static_cast<uint8_t>(b), sb0,
                                            job.delta_q4, job.eff_y_clean, job.pkt_flags, 8u,
                                            batch_pkts[b]);
@@ -904,7 +908,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         }
                     }
                 }
+                frame_intra_sbs_atomic.fetch_add(local_intra, std::memory_order_relaxed);
             });
+            const uint64_t frame_intra_sbs = frame_intra_sbs_atomic.load(std::memory_order_relaxed);
             if (gpu_lost.load(std::memory_order_relaxed)) {
                 impl_->force_anchor_req.store(true, std::memory_order_release);
                 continue;
@@ -1485,7 +1491,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
             prev_dst_slot = dst_slot;
 
-            const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
+            // Gate M9.5: 5-row Rolling Refresh sweep (68 / 5 = 14 frames = 0.23 s <= 0.25 s @ 60 fps)
+            const int eff_y_clean = is_anchor ? -1 : int(((fid * 5u) % uint32_t(SB_ROWS)) * 16u);
             // Gate M5.2 2.4: When ON AIR and recent CS0 L2 channel is clean (>= 8 frames with 0 lost L2 SBs),
             // disable `ref_excludes_l2` (`false`) so reference bank includes full L2 detail; under Preview or loss, `true`!
             const bool clean_l2_chan = (impl_->consecutive_clean_l2_frames.load(std::memory_order_relaxed) >= 8u);
@@ -1564,14 +1571,38 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 if (lease) {
                     const uint64_t t_prep0 = mono_ns();
                     if (use_ahb) {
-                        // Gate M8-B: zero-copy AHardwareBuffer — only wait for Camera2 acquire fence (no CPU memcpy!)
+                        // Gate M9.5: Wait strictly for Camera2 ISP acquire fence (loop on EINTR, 250 ms deadline).
+                        // NEVER submit k0_ahb_to_planar on unfinished AFBC/SBWC tiles!
+                        bool fence_ok = true;
                         if (ahb_frame.acquire_fence_fd >= 0) {
-                            struct pollfd pfd{};
-                            pfd.fd = ahb_frame.acquire_fence_fd;
-                            pfd.events = POLLIN;
-                            (void)::poll(&pfd, 1, 50);
+                            const uint64_t dl_ns = mono_ns() + 250'000'000ULL;
+                            int prc = 0;
+                            while (true) {
+                                const uint64_t now_f = mono_ns();
+                                const int rem_ms = (now_f < dl_ns) ? int((dl_ns - now_f) / 1'000'000ULL) + 1 : 0;
+                                struct pollfd pfd{};
+                                pfd.fd = ahb_frame.acquire_fence_fd;
+                                pfd.events = POLLIN;
+                                prc = ::poll(&pfd, 1, rem_ms);
+                                if (prc > 0) {
+                                    fence_ok = (pfd.revents & (POLLERR | POLLNVAL)) == 0;
+                                    break;
+                                }
+                                if (prc == 0) {
+                                    fence_ok = false;
+                                    break;
+                                }
+                                if (errno != EINTR) {
+                                    fence_ok = false;
+                                    break;
+                                }
+                            }
                             ::close(ahb_frame.acquire_fence_fd);
                             ahb_frame.acquire_fence_fd = -1;
+                        }
+                        if (!fence_ok) {
+                            Impl::release_ahb_frame(ahb_frame);
+                            lease.reset();
                         }
                     } else {
                         uint8_t* const up_y  = vk->input_planes(ring);

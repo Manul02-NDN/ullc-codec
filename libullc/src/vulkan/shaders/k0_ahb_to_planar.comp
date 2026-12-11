@@ -19,18 +19,20 @@ layout(push_constant) uniform K0Push {
     uint src_h;   // visible AHB height (e.g. 1080 or 720)
 } pc;
 
-uint rgb_to_y(vec3 c) {
+uint rgb_to_y(vec3 raw_c) {
+    vec3 c = clamp(raw_c, 0.0, 1.0);
     float y = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    return uint(clamp(round(y * 255.0), 0.0, 255.0));
+    return uint(clamp(round(y * 255.0), 0.0, 255.0)) & 0xFFu;
 }
 
-void rgb_to_cbcr(vec3 c, out uint cb, out uint cr) {
+void rgb_to_cbcr(vec3 raw_c, out uint cb, out uint cr) {
+    vec3 c = clamp(raw_c, 0.0, 1.0);
     float y = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
     // Exact full-range BT.709: when R == G == B, (B - Y) == 0 and (R - Y) == 0 => Cb == 128, Cr == 128.
     float u = (c.b - y) * 0.53890925; // 0.5 / (1.0 - 0.0722)
     float v = (c.r - y) * 0.63500127; // 0.5 / (1.0 - 0.2126)
-    cb = uint(clamp(round(u * 255.0 + 128.0), 0.0, 255.0));
-    cr = uint(clamp(round(v * 255.0 + 128.0), 0.0, 255.0));
+    cb = uint(clamp(round(u * 255.0 + 128.0), 0.0, 255.0)) & 0xFFu;
+    cr = uint(clamp(round(v * 255.0 + 128.0), 0.0, 255.0)) & 0xFFu;
 }
 
 void main() {

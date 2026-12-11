@@ -331,7 +331,7 @@ void cs_recon_idct_obmc(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
         int dq1  = dequant_exact_cs50(q1, dy_q4, g_theta_q16);
         gs_dsp_blk[bp * 2u + 0u][pos] = dq0;
         gs_dsp_blk[bp * 2u + 1u][pos] = dq1;
-        bool drop_ref = (g_ref_excludes_l2 != 0u) && (lay_y == 2u);
+        bool drop_ref = ((g_ref_excludes_l2 & 1u) != 0u) && (lay_y == 2u);
         gs_ref_blk[bp * 2u + 0u][pos] = drop_ref ? 0 : dq0;
         gs_ref_blk[bp * 2u + 1u][pos] = drop_ref ? 0 : dq1;
     }
@@ -343,7 +343,7 @@ void cs_recon_idct_obmc(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
                       ? g_dy_l1_q4
                       : ((lay_uv == 0u) ? g_duv_l0_q4 : ((lay_uv == 1u) ? g_duv_l1_q4 : g_duv_l2_q4));
     uint uv_pair_base = qbase + ((g_uv * 32u + (tid & 7u) * 4u) >> 1u);
-    bool drop_uv_ref  = (g_ref_excludes_l2 != 0u) && (lay_uv == 2u);
+    bool drop_uv_ref  = ((g_ref_excludes_l2 & 1u) != 0u) && (lay_uv == 2u);
 
     [unroll]
     for (uint up = 0u; up < 2u; ++up) {
@@ -561,7 +561,7 @@ void cs_deblock_pass_v(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThreadID)
         u_scratch_y[row_ref + x]      = q0;
     }
 
-    if (g_ref_excludes_l2 != 0u) {
+    if ((g_ref_excludes_l2 & 1u) != 0u) {
         uint row_dsp = y * g_width;
         uint p1 = u_disp_luma[row_dsp + x - 2u];
         uint p0 = u_disp_luma[row_dsp + x - 1u];
@@ -614,7 +614,7 @@ void cs_deblock_pass_h_to_bgra(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThre
         u_scratch_y[im1] = p0;
         u_scratch_y[i0]  = q0;
 
-        if (g_ref_excludes_l2 != 0u) {
+        if ((g_ref_excludes_l2 & 1u) != 0u) {
             uint dp1 = u_disp_luma[im2];
             uint dp0 = u_disp_luma[im1];
             uint dq0 = u_disp_luma[i0];
@@ -629,6 +629,10 @@ void cs_deblock_pass_h_to_bgra(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThre
     }
 
     // Commit finished disjoint strip `y in [y_begin .. y_end)` into `u_slot_luma/cb/cr[g_cur_slot]` & emit BT.709 BGRA8!
+    // Gate M9.5: bit 1 of g_ref_excludes_l2 (`skip_slot_wb`) prevents partial/corrupted frames from overwriting
+    // clean reference slots in VRAM while still rendering the concealed BGRA8 output to OBS.
+    bool skip_slot_wb = (g_ref_excludes_l2 & 2u) != 0u;
+    bool excl_l2      = (g_ref_excludes_l2 & 1u) != 0u;
     uint num_strips = (g_height >> 3u) - 1u;
     uint y_begin    = (strip == 0u) ? 0u : (y_edge - 4u);
     uint y_end      = (strip + 1u == num_strips) ? g_height : (y_edge + 4u);
@@ -637,18 +641,20 @@ void cs_deblock_pass_h_to_bgra(uint3 gid : SV_GroupID, uint3 tid3 : SV_GroupThre
 
     for (uint y = y_begin; y < y_end; ++y) {
         uint ref_px = u_scratch_y[y * g_width + x];
-        u_slot_luma[slot_base + y * g_width + x] = ref_px;
+        if (!skip_slot_wb) {
+            u_slot_luma[slot_base + y * g_width + x] = ref_px;
+        }
 
         uint uv_local = (y >> 1u) * uv_w + (x >> 1u);
         uint cb_u8    = u_scratch_cb[uv_local];
         uint cr_u8    = u_scratch_cr[uv_local];
-        if (((x & 1u) == 0u) && ((y & 1u) == 0u)) {
+        if (!skip_slot_wb && ((x & 1u) == 0u) && ((y & 1u) == 0u)) {
             u_slot_cb[uv_base + uv_local] = cb_u8;
             u_slot_cr[uv_base + uv_local] = cr_u8;
         }
 
         if (y < g_visible_height) {
-            int yv = (int)((g_ref_excludes_l2 != 0u) ? u_disp_luma[y * g_width + x] : ref_px);
+            int yv = (int)(excl_l2 ? u_disp_luma[y * g_width + x] : ref_px);
             int cb = (int)cb_u8 - 128;
             int cr = (int)cr_u8 - 128;
 
