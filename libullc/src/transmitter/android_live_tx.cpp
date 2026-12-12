@@ -257,6 +257,11 @@ struct UllcAndroidLiveTransmitter::Impl {
     AhbFrame          in_ahb_frame{};
     std::atomic<bool> vk_ahb_supported{false};
     std::atomic<bool> ahb_cache_clear_req{false};
+    std::mutex              ahb_flush_mu;
+    std::condition_variable ahb_flush_done_cv;
+    uint64_t                ahb_flush_req_gen = 0ull;
+    uint64_t                ahb_flush_ack_gen = 0ull;
+    std::atomic<bool>       enc_thread_alive{false};
 
     // Sensors & Pre-Ignition + CameraIntrinsicMatrix (updated on lens switch!)
     struct CameraIntrinsicMatrix {
@@ -575,6 +580,11 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->in_enc_waiting  = false;
     impl_->in_direct_ready = false;
     impl_->in_direct_busy  = false;
+    if (impl_->in_ahb_ready) {
+        Impl::release_ahb_frame(impl_->in_ahb_frame);
+        impl_->in_ahb_frame = Impl::AhbFrame{};
+        impl_->in_ahb_ready = false;
+    }
     impl_->in_work_hint.store(false, std::memory_order_relaxed);
     impl_->tx_has_job      = false;
     impl_->tx_job          = Impl::EncodedFrameJob{};
@@ -660,8 +670,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         impl_->tx_socket_init_done.store(true, std::memory_order_release);
 
         EwRlcEncoder fec_enc{};
-        // Preview parity profile (Darwin TX parity): EW-RLC emits ~15 repairs per frame regardless of rate, ~25% of
-        // 35 Mbit/s but ~70% of 12 Mbit/s. U0 stays covered by W_01 + the tail flush (Invariant 2 kept).
+        // Balanced studio ON-AIR FEC profile (~15 repairs/frame = ~7.5 Mbps, leaving +47.5 Mbps pure video payload at 55M!):
+        // 1 W_0 parity on every batch + cumulative W_01 (U0+U1) parity every 2nd batch + 1 W_0 + 2 W_01 tail-flush parities.
+        EwRlcConfig on_air_fec_cfg{};
+        on_air_fec_cfg.u0_parities_per_batch   = 1u;
+        on_air_fec_cfg.u01_period_batches      = 2u;
+        on_air_fec_cfg.tail_flush_u0_parities  = 1u;
+        on_air_fec_cfg.tail_flush_u01_parities = 2u;
+        // Preview parity profile (Darwin TX parity): lightweight protection for 12 Mbit/s Eco Preview.
         EwRlcConfig preview_fec_cfg{};
         preview_fec_cfg.u0_parities_per_batch   = 0u;
         preview_fec_cfg.u01_period_batches      = 4u;
@@ -1060,7 +1076,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             uint64_t frame_pkts = 0ull, frame_reps = 0ull, frame_inj_drop = 0ull, frame_bytes = 0ull;
             uint64_t frame_layer_bytes[3] = {0ull, 0ull, 0ull}, frame_fec_bytes = 0ull;
             if (fec_profile_air != job.tally_air) {
-                fec_enc.set_config((job.tally_air != 0u) ? EwRlcConfig{} : preview_fec_cfg);
+                fec_enc.set_config((job.tally_air != 0u) ? on_air_fec_cfg : preview_fec_cfg);
                 fec_profile_air = job.tally_air;
                 dq4_sat_frames  = 0u;
                 l2_cut          = false;
@@ -1085,7 +1101,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
                 for (const auto& p : pkts) {
                     const SubbandLayer layer = p.layer();
-                    const uint8_t dscp = p.dscp();
+                    // Use FlatCs4 for ON-AIR so U0, U1, U2, and FEC share a single FIFO WMM AC_VI hardware queue:
+                    // prevents Wi-Fi routers from reordering U0(frame N+1) ahead of L2(frame N)!
+                    const uint8_t dscp = p.dscp(DscpProfile::FlatCs4);
                     if (in_loss_win && layer != SubbandLayer::L2_Detail) {
                         drop_rng ^= drop_rng << 13u; drop_rng ^= drop_rng >> 17u; drop_rng ^= drop_rng << 5u;
                         if ((drop_rng % 100u) < impl_->cfg.loss_inject_pct) {
@@ -1116,8 +1134,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             poll_feedback_ct();
 
             // Closed wire-rate loop (Darwin TX parity): EMA of the real wire bytes per frame vs this tally state's
-            // target. Integral step ~0.03/frame (~0.5 s), frozen while the solver is pinned at a LUT end.
-            if (job.target_frame_bytes != 0u && frame_bytes > 0ull) {
+            // target. Skip rare All-Intra Anchor frames (which get a 2.4x quality boost) so they never depress rc_corr!
+            const bool job_is_anchor = (job.pkt_flags & kAlfInFlagAnchor) != 0u;
+            if (!job_is_anchor && job.target_frame_bytes != 0u && frame_bytes > 0ull) {
                 const int rc_idx = (job.tally_air != 0u) ? 1 : 0;
                 double& ema = rc_wire_ema[rc_idx];
                 ema = (ema <= 0.0) ? double(frame_bytes) : (0.9 * ema + 0.1 * double(frame_bytes));
@@ -1332,14 +1351,53 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
         double sum_gpu_ms = 0.0, sum_tot_ms = 0.0;
         uint64_t last_vk_keepwarm_ns = mono_ns();
+        impl_->enc_thread_alive.store(true, std::memory_order_release);
+        struct EncThreadExitGuard {
+            Impl* m;
+            ~EncThreadExitGuard() {
+                m->enc_thread_alive.store(false, std::memory_order_release);
+                std::lock_guard<std::mutex> flk(m->ahb_flush_mu);
+                m->ahb_flush_ack_gen = m->ahb_flush_req_gen;
+                m->ahb_flush_done_cv.notify_all();
+            }
+        } enc_exit_guard{impl_.get()};
+
+        auto service_pending_ahb_flush = [&]() {
+            uint64_t target_gen = 0ull;
+            {
+                std::lock_guard<std::mutex> flk(impl_->ahb_flush_mu);
+                if (impl_->ahb_flush_req_gen <= impl_->ahb_flush_ack_gen) return;
+                target_gen = impl_->ahb_flush_req_gen;
+            }
+            Impl::AhbFrame dropped{};
+            {
+                std::lock_guard<std::mutex> ilk(impl_->in_mu);
+                if (impl_->in_ahb_ready) {
+                    dropped = impl_->in_ahb_frame;
+                    impl_->in_ahb_frame = Impl::AhbFrame{};
+                    impl_->in_ahb_ready = false;
+                }
+            }
+            Impl::release_ahb_frame(dropped);
+#if defined(__ANDROID__)
+            if (vk) vk->clear_ahb_cache();
+#endif
+            impl_->ahb_cache_clear_req.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> flk(impl_->ahb_flush_mu);
+                impl_->ahb_flush_ack_gen = std::max(impl_->ahb_flush_ack_gen, target_gen);
+            }
+            impl_->ahb_flush_done_cv.notify_all();
+        };
 
         while (impl_->running.load(std::memory_order_acquire)) {
-            // Gate M5.2 4.1: Warm Standby (> 1.5 s without C(t) or LVSP keepalive):
-            // stops Vulkan keepwarm & frame encoding while keeping camera preview open; resumes < 100 ms on wake!
+            service_pending_ahb_flush();
+            // Gate M5.2 4.1: Warm Standby (> 8.0 s without C(t) or LVSP keepalive):
+            // stops Vulkan keepwarm & frame encoding while keeping camera preview open; resumes < 15 ms on ULHI/C(t) wake!
             const uint64_t now_chk = mono_ns();
             if (impl_->cfg.enable_warm_standby) {
                 const uint64_t last_peer = impl_->last_peer_alive_ns.load(std::memory_order_acquire);
-                if (now_chk > last_peer && (now_chk - last_peer) > 1'500'000'000ULL) {
+                if (now_chk > last_peer && (now_chk - last_peer) > 8'000'000'000ULL) {
                     if (!impl_->in_warm_standby.exchange(true, std::memory_order_acq_rel)) {
                         std::lock_guard<std::mutex> slk(impl_->stats_mu);
                         impl_->stats.warm_standby = true;
@@ -1355,7 +1413,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                         }
                         impl_->in_cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
                             return !impl_->in_warm_standby.load(std::memory_order_acquire) ||
-                                   !impl_->running.load(std::memory_order_acquire);
+                                   !impl_->running.load(std::memory_order_acquire) ||
+                                   impl_->in_work_hint.load(std::memory_order_acquire);
                         });
                     }
                     Impl::release_ahb_frame(stale_ahb);
@@ -1372,6 +1431,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 vk->clear_ahb_cache();
             }
 #endif
+            service_pending_ahb_flush();
             if (prev_enc_start_ns != 0ull) {
                 const uint64_t since_prev = mono_ns() - prev_enc_start_ns;
                 if (since_prev >= 11'500'000ULL && since_prev <= 18'500'000ULL) {
@@ -1803,8 +1863,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
                 release_direct_cam();
 
-                if (is_anchor) cur_delta_q4 = std::max<uint16_t>(cur_delta_q4, 160u);
-                const double rc_corr_enc = double(impl_->rc_corr_milli[tally_air ? 1 : 0].load(std::memory_order_relaxed)) * 1e-3;
+                if (is_anchor) cur_delta_q4 = std::max<uint16_t>(std::min<uint16_t>(cur_delta_q4, 144u), 72u);
+                const double rc_corr_enc  = double(impl_->rc_corr_milli[tally_air ? 1 : 0].load(std::memory_order_relaxed)) * 1e-3;
+                const double anchor_boost = is_anchor ? 2.40 : 1.00;
                 vktx::FrameParams fp{};
                 fp.width            = uint32_t(W);
                 fp.height           = uint32_t(H);
@@ -1820,8 +1881,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 fp.probe_sub_shift  = thermal_severe ? 3u : 2u;
                 fp.frame_phase      = fid & 7u;
                 fp.target_total_bits = static_cast<uint32_t>(
-                    std::max(10000.0, target_frame_bytes * rc_corr_enc * 8.0 * 0.82));
-                fp.target_reliable_bits = static_cast<uint32_t>(double(fp.target_total_bits) * 0.72);
+                    std::max(10000.0, target_frame_bytes * anchor_boost * rc_corr_enc * 8.0 * 0.88));
+                fp.target_reliable_bits = static_cast<uint32_t>(double(fp.target_total_bits) * 0.84);
 
                 const uint64_t t_sub0 = mono_ns();
                 bool submitted_ok = false;
@@ -2206,6 +2267,39 @@ void UllcAndroidLiveTransmitter::clear_ahb_cache() noexcept {
     impl_->ahb_cache_clear_req.store(true, std::memory_order_release);
     impl_->in_work_hint.store(true, std::memory_order_release);
     impl_->in_cv.notify_one();
+}
+
+void UllcAndroidLiveTransmitter::flush_and_clear_ahb() noexcept {
+    Impl::AhbFrame dropped{};
+    {
+        std::lock_guard<std::mutex> ilk(impl_->in_mu);
+        if (impl_->in_ahb_ready) {
+            dropped = impl_->in_ahb_frame;
+            impl_->in_ahb_frame = Impl::AhbFrame{};
+            impl_->in_ahb_ready = false;
+        }
+    }
+    Impl::release_ahb_frame(dropped);
+
+    if (!impl_->running.load(std::memory_order_acquire) || !impl_->enc_thread_alive.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    uint64_t req_gen = 0ull;
+    {
+        std::lock_guard<std::mutex> flk(impl_->ahb_flush_mu);
+        req_gen = ++impl_->ahb_flush_req_gen;
+    }
+    impl_->in_work_hint.store(true, std::memory_order_release);
+    impl_->in_cv.notify_all();
+    impl_->tx_space_cv.notify_all();
+
+    std::unique_lock<std::mutex> flk(impl_->ahb_flush_mu);
+    impl_->ahb_flush_done_cv.wait_for(flk, std::chrono::milliseconds(1500), [&]() {
+        return impl_->ahb_flush_ack_gen >= req_gen ||
+               !impl_->running.load(std::memory_order_acquire) ||
+               !impl_->enc_thread_alive.load(std::memory_order_acquire);
+    });
 }
 
 bool UllcAndroidLiveTransmitter::push_camera_ahb(void* ahb,

@@ -764,7 +764,20 @@ public:
             }
         }
 
-        if (n_active == 0u) return out;
+        if (n_active == 0u) {
+            // Even before the Primary's first packet/heartbeat arrives, honor fresh OBS ProgramOnAir tally!
+            for (auto& e : tbl_->entries) {
+                if (e.stream_id.load(std::memory_order_acquire) == stream_id) {
+                    const uint64_t thb = e.tally_heartbeat_ns.load(std::memory_order_acquire);
+                    const bool tally_fresh = (thb != 0ull) && (now_ns <= thb || (now_ns - thb) <= kStaleTimeoutNs);
+                    if (tally_fresh && e.obs_tally_state.load(std::memory_order_relaxed) >= 2u) {
+                        out.effective_tally = TallyState::ProgramOnAir;
+                    }
+                    break;
+                }
+            }
+            return out;
+        }
         std::sort(active_ids.begin(), active_ids.begin() + n_active);
         n_active = static_cast<size_t>(std::unique(active_ids.begin(), active_ids.begin() + n_active) - active_ids.begin());
 

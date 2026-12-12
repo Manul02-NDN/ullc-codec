@@ -111,7 +111,7 @@ struct SbMetaGpu {
 // Partial-frame deadline from a frame's first datagram (see the quiet-gap / next-frame finalize paths in the RX loop)
 constexpr uint64_t kPartialFrameDeadlineNs = 40'000'000ULL;
 // Minimum silence before the quiet-gap finalize gives up on a frame whose L0 is complete (see the RX loop).
-constexpr uint64_t kQuietGapUpperLayersNs = 4'000'000ULL;
+constexpr uint64_t kQuietGapUpperLayersNs = 8'000'000ULL;
 constexpr uint32_t kUllcHelloMagic = 0x49484C55u; // "ULHI" optional sender ctrl-port + applied_hold_us beacon
 // "ULWK": 8-byte loopback datagram a Secondary process (e.g. `obs64.exe` next to a `LanVidMonitor.exe` Primary) sends
 // to the Primary's bound UDP port after an OBS tally change. It only wakes the Primary's IOCP wait so the urgent
@@ -1276,6 +1276,23 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         std::vector<uint32_t> qdel_samples_us;
         qdel_samples_us.reserve(128u);
 
+        // Wi-Fi Overlap Assembly Window (< 100 ms budget): buffers up to 8.5 ms of early Frame N+1 packets
+        // while delayed tail / EW-RLC repair packets of Frame N finish arriving over 802.11ac/ax!
+        static constexpr uint64_t kNextFrameOverlapGraceNs = 8'500'000ULL;
+        static constexpr size_t   kMaxNextFrameStash       = 112u;
+        struct StashedDatagram {
+            bool     is_fec = false;
+            uint32_t fid    = 0u;
+            uint16_t len    = 0u;
+            uint64_t rx_ns  = 0ull;
+            std::array<uint8_t, kEwRlcMaxWireBytes> bytes{};
+        };
+        std::vector<StashedDatagram> next_stash;
+        next_stash.reserve(64u);
+        uint64_t next_stash_first_ns = 0ull;
+        bool     replaying_stash     = false;
+        std::function<void(uint64_t)> flush_next_stash_fn;
+
         std::function<void(bool)> drain_gpu_pending_fwd; // bound to `drain_gpu_pending` once it is defined below
         auto apply_resolution_or_epoch_change = [&](uint8_t new_epoch, uint32_t new_w, uint32_t new_h, bool from_lvsp_ctrl) {
             const uint32_t aligned_w = (new_w + 31u) & ~31u;
@@ -1321,6 +1338,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             last_finalized_fid = 0u;
             reset_all_slot_states();
             hello_ring = {};
+            next_stash.clear();
+            next_stash_first_ns = 0ull;
             if (UllcShmRingLayout* rh = impl_->shm_ring_.raw_header()) {
                 rh->active_epoch_id.store(cur_epoch_id, std::memory_order_release);
             }
@@ -1372,8 +1391,11 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             }
 
             UllcLiveStats ls{};
+            const auto live_assign = impl_->tdma_reg_.compute_assignment(impl_->cfg_.stream_id, now_ns);
             {
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                impl_->stats_.effective_tally     = (live_assign.effective_tally == TallyState::ProgramOnAir) ? 1u : 0u;
+                impl_->stats_.active_tdma_hold_us = live_assign.tx_hold_delay_us;
                 const uint64_t df = impl_->stats_.frames_reconstructed - prev_rate_frames;
                 prev_rate_frames  = impl_->stats_.frames_reconstructed;
                 if (dt_s > 0.02) {
@@ -1870,9 +1892,11 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             const uint8_t flg  = dgram[19];
             const bool is_anc  = (flg & 1u) != 0u;
             if (fid == 1u && is_anc && last_finalized_fid > 1u) {
-                last_finalized_fid = 0u; // Sender restarted cleanly at frame 1
+                last_finalized_fid  = 0u; // Sender restarted cleanly at frame 1
                 reset_all_slot_states();
-                hello_ring = {};
+                hello_ring          = {};
+                next_stash.clear();
+                next_stash_first_ns = 0ull;
             }
             if (fid <= last_finalized_fid) {
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
@@ -1929,6 +1953,105 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             }
         };
 
+        auto process_alf_dgram = [&](const uint8_t* ptr, size_t len, uint64_t rx_ns) {
+            AlfPacket src_pkt{};
+            src_pkt.size = static_cast<uint16_t>(len);
+            std::memcpy(src_pkt.bytes.data(), ptr, len);
+
+            ingest_alf({ptr, len}, rx_ns);
+
+            recovered_pkts.clear();
+            fec_dec.observe_source_packet(src_pkt, recovered_pkts);
+            for (const auto& rp : recovered_pkts) {
+                ingest_alf({rp.bytes.data(), rp.size}, rx_ns);
+            }
+            if (!recovered_pkts.empty()) {
+                std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
+            }
+            // Zero-wait immediate completion: reconstruct & publish the instant all 4080 SBs arrive!
+            if (has_cur_frame && cur_b7_expect_mask != 0u && all_sbs_complete()) {
+                const uint64_t fin_ns = mono_qpc_ns();
+                finalize_current_frame(fin_ns, 0);
+                if (!replaying_stash && !next_stash.empty() && flush_next_stash_fn) {
+                    flush_next_stash_fn(fin_ns);
+                }
+            }
+        };
+
+        auto process_fec_dgram = [&](const uint8_t* ptr, size_t len, uint64_t rx_ns) {
+            const uint32_t rfid = read_u32_le(ptr + 4u);
+            if (rfid <= last_finalized_fid) return;
+            if (has_cur_frame && rfid > cur_frame_id) {
+                finalize_current_frame(rx_ns, 1);
+                begin_new_frame(rfid, rx_ns);
+            } else if (!has_cur_frame) {
+                begin_new_frame(rfid, rx_ns);
+            }
+            if (rfid == cur_frame_id) {
+                recovered_pkts.clear();
+                if (fec_dec.ingest_repair_packet({ptr, len}, recovered_pkts)) {
+                    for (const auto& rp : recovered_pkts) {
+                        ingest_alf({rp.bytes.data(), rp.size}, rx_ns);
+                    }
+                    if (!recovered_pkts.empty()) {
+                        std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                        impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
+                    }
+                    if (has_cur_frame && all_sbs_complete()) {
+                        const uint64_t fin_ns = mono_qpc_ns();
+                        finalize_current_frame(fin_ns, 0);
+                        if (!replaying_stash && !next_stash.empty() && flush_next_stash_fn) {
+                            flush_next_stash_fn(fin_ns);
+                        }
+                    }
+                }
+            }
+        };
+
+        flush_next_stash_fn = [&](uint64_t now_ns) {
+            if (replaying_stash || next_stash.empty()) return;
+            replaying_stash = true;
+            std::vector<StashedDatagram> replay;
+            replay.swap(next_stash);
+            next_stash_first_ns = 0ull;
+            for (const auto& sd : replay) {
+                if (sd.fid <= last_finalized_fid) continue;
+                if (sd.is_fec) process_fec_dgram(sd.bytes.data(), sd.len, sd.rx_ns);
+                else process_alf_dgram(sd.bytes.data(), sd.len, sd.rx_ns);
+            }
+            replaying_stash = false;
+            if (has_cur_frame && cur_b7_expect_mask != 0u && all_sbs_complete()) {
+                finalize_current_frame(now_ns, 0);
+            }
+        };
+
+        auto try_stash_early_next_frame = [&](bool is_fec, uint32_t pkt_fid, const uint8_t* ptr, size_t len, uint64_t rx_ns) -> bool {
+            if (!has_cur_frame || pkt_fid <= cur_frame_id) return false;
+            const uint8_t pkt_ep = is_fec ? cur_epoch_id : unpack_alf_epoch_id({ptr, len});
+            const bool same_ep = (!epoch_initialized || pkt_ep == 0u || pkt_ep == cur_epoch_id);
+            const bool is_restart = (!is_fec && pkt_fid == 1u && ((ptr[19] & 1u) != 0u));
+            if (same_ep && !is_restart && pkt_fid == cur_frame_id + 1u &&
+                !all_sbs_complete() &&
+                (rx_ns >= cur_first_rx_ns) && ((rx_ns - cur_first_rx_ns) < 26'000'000ULL) &&
+                next_stash.size() < kMaxNextFrameStash &&
+                (next_stash_first_ns == 0ull || (rx_ns >= next_stash_first_ns && (rx_ns - next_stash_first_ns) < kNextFrameOverlapGraceNs))) {
+                if (next_stash_first_ns == 0ull) next_stash_first_ns = rx_ns;
+                StashedDatagram sd{};
+                sd.is_fec = is_fec;
+                sd.fid    = pkt_fid;
+                sd.len    = static_cast<uint16_t>(len);
+                sd.rx_ns  = rx_ns;
+                std::memcpy(sd.bytes.data(), ptr, len);
+                next_stash.push_back(sd);
+                return true;
+            }
+            // Grace expired or >= 2 frames ahead: finalize current frame and replay stashed Frame N+1 packets first!
+            finalize_current_frame(rx_ns, 1);
+            flush_next_stash_fn(rx_ns);
+            return false;
+        };
+
         std::array<Win32UdpIocpRxPool::ReceivedDatagram, Win32UdpIocpRxPool::kMaxBatch> batch{};
         bool was_secondary = true;
 
@@ -1960,6 +2083,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     cur_sbs.assign(total_sb, QuantizedSuperblock{});
                     reset_all_slot_states();
                     hello_ring = {};
+                    next_stash.clear();
+                    next_stash_first_ns = 0ull;
                     {
                         std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                         impl_->stats_.adapter_luid = impl_->adapter_luid_;
@@ -2041,6 +2166,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 if (sock_open && bound_port != 0u) {
                     impl_->shm_ring_.set_bound_udp_port(bound_port);
                     impl_->bound_port_atomic_.store(bound_port, std::memory_order_release);
+                    impl_->tdma_reg_.heartbeat_stream_owner(impl_->cfg_.stream_id, mono_qpc_ns());
                 }
                 const double to_ms = static_cast<double>(mono_qpc_ns() - t_try) * 1e-6;
                 {
@@ -2109,17 +2235,19 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 // L0 and FEC travel in AC_VI, but L2 (ON AIR: CS0) and L1 + L2 (Preview: CS1 / CS0) use lower Wi-Fi access
                 // categories and may still be queued in the radio after batch 7. So when L0 is complete, wait for
                 // kQuietGapUpperLayersNs of silence; a frame without its L0 (takeover mid-frame, real loss) goes at once.
-                if (has_cur_frame && cur_b7_expect_mask != 0u &&
+                if (has_cur_frame && !next_stash.empty() && next_stash_first_ns != 0ull &&
+                    (rx_ns >= next_stash_first_ns) && ((rx_ns - next_stash_first_ns) >= kNextFrameOverlapGraceNs)) {
+                    finalize_current_frame(rx_ns, 1);
+                    flush_next_stash_fn(rx_ns);
+                }
+                if (has_cur_frame && next_stash.empty() && cur_b7_expect_mask != 0u &&
                     (cur_b7_done_mask & cur_b7_expect_mask) == cur_b7_expect_mask &&
                     ((rx_ns - last_dgram_ns) >= kQuietGapUpperLayersNs || !all_sbs_have(1u))) {
                     finalize_current_frame(rx_ns, 2);
                 }
-                // Stalled-stream guard: a camera sends its batches in order, so while it keeps streaming the next frame's
-                // first packet (or the quiet gap after batch 7) finalizes a lossy frame. This deadline only fires when the
-                // sender itself pauses mid-frame (encoder hiccup > 16 ms) or stops: waiting up to 40 ms turns a late
-                // frame into a complete one instead of publishing a concealed partial.
                 if (has_cur_frame && (rx_ns - cur_first_rx_ns) >= kPartialFrameDeadlineNs) {
                     finalize_current_frame(rx_ns, 3);
+                    flush_next_stash_fn(rx_ns);
                 }
                 impl_->tdma_reg_.heartbeat_stream_owner(impl_->cfg_.stream_id, rx_ns);
                 publish_10hz_live_stats(rx_ns);
@@ -2155,11 +2283,13 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         if (cport != 0u) ctrl_peer.sin_port = htons(cport);
                         apply_pinned_ctrl_port(ctrl_peer);
                         have_peer = true;
+                        const bool is_idle_probe = ((ptr[10] & 0x80u) == 0u);
+                        bool sent_ulhi_ct = false;
                         // Gate M9.9 Requirement 2.2: 30-byte V2 ULHI carries tx_slot_hash16[0..4] at bytes 20..29.
                         // Catch 100%-lost frames immediately by checking non-in-flight slots for hash divergence!
                         if (len >= 30u) {
                             uint8_t inflight_mask = 0u;
-                            if ((ptr[10] & 0x80u) != 0u) {
+                            if (!is_idle_probe) {
                                 inflight_mask |= static_cast<uint8_t>(1u << ((ptr[10] & 0x07u) % 5u));
                             }
                             if (has_cur_frame) {
@@ -2185,7 +2315,13 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                             }
                             if (inv_ulhi) {
                                 (void)send_feedback_ct_v2(last_finalized_fid, 0xFFu, 0u, 0u, cur_echo_tx_ns, cur_echo_rx_ns, 0ull, cur_epoch_id, false, rx_ns);
+                                sent_ulhi_ct = true;
                             }
+                        }
+                        // Immediately answer idle / Warm-Standby / startup ULHI probes so transmitters wake in < 5 ms
+                        // and learn exact Tally + RTT before Frame 1 (eliminating Warm-Standby mutual deadlock!).
+                        if (is_idle_probe && !sent_ulhi_ct) {
+                            (void)send_feedback_ct_v2(last_finalized_fid, 0xFFu, 0u, 0u, cur_echo_tx_ns, cur_echo_rx_ns, 0ull, cur_epoch_id, false, rx_ns);
                         }
                     } else if (magic == kUllcWakeMagic) {
                         accum_wire_bytes -= len; // Cross-process tally wake: `check_and_send_urgent_tally_c` above did the work
@@ -2209,25 +2345,11 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                             ++impl_->stats_.rx_packets;
                             ++impl_->stats_.alf_rx_pkts;
                         }
-                        AlfPacket src_pkt{};
-                        src_pkt.size = static_cast<uint16_t>(len);
-                        std::memcpy(src_pkt.bytes.data(), ptr, len);
-
-                        ingest_alf({ptr, len}, rx_ns);
-
-                        recovered_pkts.clear();
-                        fec_dec.observe_source_packet(src_pkt, recovered_pkts);
-                        for (const auto& rp : recovered_pkts) {
-                            ingest_alf({rp.bytes.data(), rp.size}, rx_ns);
-                        }
-                        if (!recovered_pkts.empty()) {
-                            std::lock_guard<std::mutex> lk(impl_->stats_mu_);
-                            impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
-                        }
-                        // Zero-wait immediate completion: reconstruct & publish the instant all 4080 SBs arrive!
-                        // Batch 7 is sent last, but L1/L2 may travel in a lower Wi-Fi access category and land behind it.
-                        if (has_cur_frame && cur_b7_expect_mask != 0u && all_sbs_complete()) {
-                            finalize_current_frame(mono_qpc_ns(), 0);
+                        if (len >= kAlfHeaderBytes) {
+                            const uint32_t afid = read_u32_le(ptr + 4u);
+                            if (!try_stash_early_next_frame(false, afid, ptr, len, rx_ns)) {
+                                process_alf_dgram(ptr, len, rx_ns);
+                            }
                         }
                     } else if (magic == kEwRlcMagicVer && len <= kEwRlcMaxWireBytes) {
                         if (!have_peer) {
@@ -2239,28 +2361,10 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                             std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                             ++impl_->stats_.rx_packets;
                         }
-                        const uint32_t rfid = read_u32_le(ptr + 4u);
-                        if (rfid > last_finalized_fid) {
-                            if (has_cur_frame && rfid > cur_frame_id) {
-                                finalize_current_frame(rx_ns, 1);
-                                begin_new_frame(rfid, rx_ns);
-                            } else if (!has_cur_frame) {
-                                begin_new_frame(rfid, rx_ns);
-                            }
-                            if (rfid == cur_frame_id) {
-                                recovered_pkts.clear();
-                                if (fec_dec.ingest_repair_packet({ptr, len}, recovered_pkts)) {
-                                    for (const auto& rp : recovered_pkts) {
-                                        ingest_alf({rp.bytes.data(), rp.size}, rx_ns);
-                                    }
-                                    if (!recovered_pkts.empty()) {
-                                        std::lock_guard<std::mutex> lk(impl_->stats_mu_);
-                                        impl_->stats_.fec_recovered_pkts += recovered_pkts.size();
-                                    }
-                                    if (has_cur_frame && all_sbs_complete()) {
-                                        finalize_current_frame(mono_qpc_ns(), 0);
-                                    }
-                                }
+                        if (len >= 8u) {
+                            const uint32_t rfid = read_u32_le(ptr + 4u);
+                            if (!try_stash_early_next_frame(true, rfid, ptr, len, rx_ns)) {
+                                process_fec_dgram(ptr, len, rx_ns);
                             }
                         }
                     }

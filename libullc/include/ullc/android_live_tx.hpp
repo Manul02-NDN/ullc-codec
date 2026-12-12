@@ -153,8 +153,11 @@ public:
     bool ahb_zero_copy_supported() const noexcept;
     // Static probe (usable before start() so Camera2Streamer can choose AImageReader PRIVATE vs YUV_420_888).
     static bool probe_ahb_zero_copy_supported() noexcept;
-    // Requests clearing the cached VkImage/VkDeviceMemory AHB pool (call on camera session close/reopen).
+    // Requests clearing the cached VkImage/VkDeviceMemory AHB pool (async).
     void clear_ahb_cache() noexcept;
+    // Synchronously drains any queued AHB frame, waits on enc_thread for all in-flight Vulkan k0 fences to finish,
+    // invokes all AImage release callbacks, and clears the Vulkan AHB cache BEFORE AImageReader_delete() runs!
+    void flush_and_clear_ahb() noexcept;
 
     void push_ois_shift(int64_t ts_ns, float shift_x_px, float shift_y_px);
 

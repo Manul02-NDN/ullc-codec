@@ -190,13 +190,13 @@ struct VulkanTxEncoder::Impl {
     };
     static constexpr size_t kAhbCacheSlots = 12u;
     struct AhbCacheEntry {
-        const void*    key = nullptr; // AHardwareBuffer*
-        uint32_t       w = 0u, h = 0u;
-        VkImage        img = VK_NULL_HANDLE;
-        VkDeviceMemory mem = VK_NULL_HANDLE;
-        VkImageView    view = VK_NULL_HANDLE;
+        AHardwareBuffer* key = nullptr; // Retained via AHardwareBuffer_acquire while cached (prevents ABA pointer reuse!)
+        uint32_t         w = 0u, h = 0u;
+        VkImage          img = VK_NULL_HANDLE;
+        VkDeviceMemory   mem = VK_NULL_HANDLE;
+        VkImageView      view = VK_NULL_HANDLE;
         std::array<VkDescriptorSet, kFrameRing> ds{};
-        uint64_t       last_use = 0u;
+        uint64_t         last_use = 0u;
     };
     std::mutex               ahb_mu;
     VkShaderModule           k0_mod = VK_NULL_HANDLE;
@@ -586,6 +586,7 @@ struct VulkanTxEncoder::Impl {
             if (e.view) vkDestroyImageView(dev, e.view, nullptr);
             if (e.img)  vkDestroyImage(dev, e.img, nullptr);
             if (e.mem)  vkFreeMemory(dev, e.mem, nullptr);
+            if (e.key)  AHardwareBuffer_release(e.key);
             e = AhbCacheEntry{};
         }
         if (k0_dpool) vkResetDescriptorPool(dev, k0_dpool, 0);
@@ -763,6 +764,7 @@ struct VulkanTxEncoder::Impl {
             if (slot->view) { vkDestroyImageView(dev, slot->view, nullptr); slot->view = VK_NULL_HANDLE; }
             if (slot->img)  { vkDestroyImage(dev, slot->img, nullptr); slot->img = VK_NULL_HANDLE; }
             if (slot->mem)  { vkFreeMemory(dev, slot->mem, nullptr); slot->mem = VK_NULL_HANDLE; }
+            if (slot->key)  { AHardwareBuffer_release(slot->key); slot->key = nullptr; }
         } else {
             need_alloc_ds = (slot->ds[0] == VK_NULL_HANDLE);
         }
@@ -883,6 +885,7 @@ struct VulkanTxEncoder::Impl {
             vkUpdateDescriptorSets(dev, 2, ws.data(), 0, nullptr);
         }
 
+        AHardwareBuffer_acquire(ahb);
         slot->key = ahb;
         slot->w = w;
         slot->h = h;

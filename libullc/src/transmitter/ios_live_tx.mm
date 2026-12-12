@@ -703,7 +703,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
     const uint32_t init_h = (cfg.height <= 720u && cfg.height > 0u) ? 720u : 1080u;
     impl_->desired_width.store(init_w, std::memory_order_relaxed);
     impl_->desired_height.store(init_h, std::memory_order_relaxed);
-    impl_->on_air_kbps.store(cfg.on_air_kbps > 0u ? cfg.on_air_kbps : 35000u, std::memory_order_relaxed);
+    impl_->on_air_kbps.store(cfg.on_air_kbps > 0u ? cfg.on_air_kbps : 55000u, std::memory_order_relaxed);
     impl_->preview_kbps.store(cfg.preview_kbps > 0u ? cfg.preview_kbps : 12000u, std::memory_order_relaxed);
     impl_->auto_tally_bitrate.store(cfg.auto_tally_bitrate, std::memory_order_relaxed);
     impl_->active_tally_on_air.store(cfg.initial_tally_on_air ? 1u : 0u, std::memory_order_relaxed);
@@ -858,6 +858,11 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         // ~70% of 12 Mbit/s, so (a) Preview uses a lighter parity profile, (b) a slow closed loop scales the solver
         // budget by the measured wire bytes per frame (source + repairs + headers) per tally state, and (c) when the
         // solver sits at the top of LUT[Delta=768] in Preview, L2 (display-only under ref_excludes_l2) is not sent.
+        EwRlcConfig on_air_fec_cfg{};
+        on_air_fec_cfg.u0_parities_per_batch   = 1u;
+        on_air_fec_cfg.u01_period_batches      = 2u;
+        on_air_fec_cfg.tail_flush_u0_parities  = 1u;
+        on_air_fec_cfg.tail_flush_u01_parities = 2u;
         EwRlcConfig preview_fec_cfg{};
         preview_fec_cfg.u0_parities_per_batch   = 0u; // U0 stays covered by W_01 + tail flush (Invariant 2 kept)
         preview_fec_cfg.u01_period_batches      = 4u;
@@ -1014,11 +1019,11 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         while (impl_->running.load(std::memory_order_acquire)) {
             poll_feedback_ct();
 
-            // Check Warm Standby idle timeout if enabled
+            // Check Warm Standby idle timeout if enabled (> 8.0 s silence; wakes in < 15 ms via ULHI->C(t))
             if (impl_->cfg.enable_warm_standby) {
                 const uint64_t now_chk = ios_host_time_ns();
                 const uint64_t last_pa = impl_->last_peer_alive_ns.load(std::memory_order_acquire);
-                if (now_chk > last_pa && (now_chk - last_pa) > 1'500'000'000ULL) {
+                if (now_chk > last_pa && (now_chk - last_pa) > 8'000'000'000ULL) {
                     impl_->in_warm_standby.store(true, std::memory_order_release);
                     send_ulhi_beacon(0u, 0u, 0u, now_chk);
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1217,7 +1222,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             const uint32_t target_frame_bytes = std::max(8000u, (eff_kbps * 1000u) / (60u * 8u));
             const int      rc_idx             = (tally_air != 0u) ? 1 : 0;
             if (fec_profile_air != tally_air) {
-                fec_enc.set_config((tally_air != 0u) ? EwRlcConfig{} : preview_fec_cfg);
+                fec_enc.set_config((tally_air != 0u) ? on_air_fec_cfg : preview_fec_cfg);
                 fec_profile_air = tally_air;
                 preview_l2_cut  = false;
                 dq4_sat_frames  = 0u;
@@ -1227,8 +1232,9 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 if (dq4_sat_frames >= 3u) preview_l2_cut = true;
                 else if (last_solved_dq4 != 0u && last_solved_dq4 <= 384u) preview_l2_cut = false;
             }
+            const double anchor_boost = is_anchor ? 2.40 : 1.00;
             const uint32_t solver_frame_bytes = static_cast<uint32_t>(
-                std::clamp(double(target_frame_bytes) * rc_corr[rc_idx], 4000.0, 400000.0));
+                std::clamp(double(target_frame_bytes) * anchor_boost * rc_corr[rc_idx], 4000.0, 400000.0));
 
             // On 4-socket Darwin WMM (`BE/BK/VI/VO`), `U2` (`L2`) rides unprotected `NET_SERVICE_TYPE_BE` (`CS0`)
             // while `U0+U1` ride `NET_SERVICE_TYPE_VI` (`CS4`). Keeping `ref_excludes_l2 = true` (`T14`) renders 100%
@@ -1289,7 +1295,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 fec_enc.encode_batch(pkts, frame_id, impl_->cfg.stream_id, b, b == 7u, reps);
 
                 for (const auto& p : pkts) {
-                    const uint8_t dscp = p.dscp();
+                    const uint8_t dscp = p.dscp(DscpProfile::FlatCs4);
                     auto sr = paced_send(p.bytes.data(), p.size, dscp);
                     if (sr == CapacityPacedTxQueue::SendResult::WouldBlock && p.layer() != SubbandLayer::L2_Detail) {
                         std::this_thread::sleep_for(std::chrono::microseconds(150));
@@ -1422,7 +1428,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             // Closed wire-rate loop: EMA of what really left the sockets vs the per-frame target of this tally state.
             // Integral step ~0.03/frame (~0.5 s), frozen while the solver is pinned at a LUT end (anti-windup).
             last_solved_dq4 = mout.solved_delta_q4;
-            {
+            if (!is_anchor) {
                 double& ema = rc_wire_ema[rc_idx];
                 ema = (ema <= 0.0) ? double(frame_wire_bytes) : (0.9 * ema + 0.1 * double(frame_wire_bytes));
                 const double ratio = double(target_frame_bytes) / std::max(1.0, ema);
