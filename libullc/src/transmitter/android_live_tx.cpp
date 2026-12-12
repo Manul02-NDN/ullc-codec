@@ -280,6 +280,7 @@ struct UllcAndroidLiveTransmitter::Impl {
 
     struct EncodedFrameJob {
         uint32_t                                          frame_id      = 0u;
+        uint8_t                                           prev_slot     = 0u;
         uint8_t                                           dst_slot      = 0u;
         uint8_t                                           epoch_id      = 1u;
         bool                                              is_720p       = false;
@@ -290,6 +291,7 @@ struct UllcAndroidLiveTransmitter::Impl {
         uint32_t                                          target_frame_bytes = 0u; // tally/thermal target before rc_corr
         uint64_t                                          capture_ts_ns = 0ull;
         uint64_t                                          tx_slot_hash  = 0ull;
+        std::array<uint16_t, 5>                           ulhi_slot_tag16{};
         std::shared_ptr<std::vector<QuantizedSuperblock>> sbs_ptr; // CPU path
 #if defined(__ANDROID__)
         std::shared_ptr<vktx::FrameLease>                 gpu;     // Vulkan path: levels still being written by the GPU
@@ -325,6 +327,9 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::array<uint32_t, 5>              slot_early_ack_fid{};
     std::array<uint16_t, 5>              tx_slot_tag16{};
     std::array<uint16_t, 5>              early_ack_tag16{};
+    uint32_t                             inflight_tx_fid       = 0u;
+    uint8_t                              inflight_tx_prev_slot = 0xFFu;
+    uint8_t                              inflight_tx_dst_slot  = 0xFFu;
     uint64_t                             last_forced_anchor_ns = 0ull;
     std::atomic<uint64_t>                early_acks{0ull};
 
@@ -733,7 +738,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             }
         } rans_pool;
 
-        auto send_ulhi_beacon = [&](uint16_t hold_us, uint8_t slot_byte, uint8_t fid_lsb, uint64_t ts_ns) {
+        auto send_ulhi_beacon = [&](uint16_t hold_us, uint8_t slot_byte, uint8_t fid_lsb, uint64_t ts_ns,
+                                    const std::array<uint16_t, 5>* snap_tags = nullptr) {
             uint8_t hello[30]{};
             hello[0]  = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u; // "ULHI"
             hello[4]  = uint8_t(impl_->cfg.stream_id);
@@ -745,14 +751,19 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             hello[10] = slot_byte;
             hello[11] = fid_lsb;
             for (int k = 0; k < 8; ++k) hello[12 + k] = uint8_t(ts_ns >> (k * 8));
-            // Gate M9.9 V2 10-byte tail: advertise tx_slot_tag16[0..4] so RX detects 100%-lost frames immediately!
-            {
+            // Gate M9.9 V2 10-byte tail: advertise causal per-frame `ulhi_slot_tag16[0..4]` snapshot (never future
+            // `enc_thread` frame N+1 tags!) so RX detects 100%-lost frames without self-invalidating in-flight refs!
+            std::array<uint16_t, 5> tags{};
+            if (snap_tags != nullptr) {
+                tags = *snap_tags;
+            } else {
                 std::lock_guard<std::mutex> alk(impl_->ack_mu);
-                for (size_t s = 0u; s < 5u; ++s) {
-                    const uint16_t h16 = impl_->tx_slot_tag16[s];
-                    hello[20u + s * 2u + 0u] = static_cast<uint8_t>(h16 & 0xFFu);
-                    hello[20u + s * 2u + 1u] = static_cast<uint8_t>((h16 >> 8u) & 0xFFu);
-                }
+                tags = impl_->tx_slot_tag16;
+            }
+            for (size_t s = 0u; s < 5u; ++s) {
+                const uint16_t h16 = tags[s];
+                hello[20u + s * 2u + 0u] = static_cast<uint8_t>(h16 & 0xFFu);
+                hello[20u + s * 2u + 1u] = static_cast<uint8_t>((h16 >> 8u) & 0xFFu);
             }
             (void)tx.send_one(hello, sizeof(hello), 48u);
         };
@@ -915,7 +926,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     return impl_->tx_has_job || !impl_->running.load(std::memory_order_acquire);
                 });
                 if (!impl_->tx_has_job) {
-                    poll_feedback_ct();
+                    {
+                std::lock_guard<std::mutex> alk(impl_->ack_mu);
+                if (impl_->inflight_tx_fid == job.frame_id) {
+                    impl_->inflight_tx_prev_slot = 0xFFu;
+                    impl_->inflight_tx_dst_slot  = 0xFFu;
+                }
+            }
+            poll_feedback_ct();
                     // Warm Standby lightweight 80 ms beacon so PC responds with C(t) within < 20 ms upon reconnection!
                     const uint64_t now_idle = mono_ns();
                     if (impl_->in_warm_standby.load(std::memory_order_acquire) &&
@@ -939,7 +957,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 auto& enc = *job.gpu->enc;
                 int st = 0;
                 while ((st = enc.poll_batch0(job.gpu->ring, 1'000'000ull)) == 0 && (mono_ns() - t_w0) < 1'000'000'000ull) {
-                    poll_feedback_ct();
+                    {
+                std::lock_guard<std::mutex> alk(impl_->ack_mu);
+                if (impl_->inflight_tx_fid == job.frame_id) {
+                    impl_->inflight_tx_prev_slot = 0xFFu;
+                    impl_->inflight_tx_dst_slot  = 0xFFu;
+                }
+            }
+            poll_feedback_ct();
                 }
                 if (st != 1) {
                     impl_->force_anchor_req.store(true, std::memory_order_release);
@@ -1023,7 +1048,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             send_ulhi_beacon(static_cast<uint16_t>(hold_us),
                              static_cast<uint8_t>(0x80u | (job.dst_slot & 0x07u)),
                              static_cast<uint8_t>(job.frame_id & 0xFFu),
-                             t_send_ns);
+                             t_send_ns,
+                             &job.ulhi_slot_tag16);
 
             const double elapsed_s = double(t_send_ns - impl_->start_mono_ns) * 1e-9;
             const bool in_loss_win =
@@ -1050,7 +1076,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     send_ulhi_beacon(static_cast<uint16_t>(hold_us),
                                      static_cast<uint8_t>(0x80u | (job.dst_slot & 0x07u)),
                                      static_cast<uint8_t>(job.frame_id & 0xFFu),
-                                     t_send_ns);
+                                     t_send_ns,
+                                     &job.ulhi_slot_tag16);
                 }
                 auto& pkts = batch_pkts[b];
                 reps.clear();
@@ -1079,6 +1106,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
 
+            {
+                std::lock_guard<std::mutex> alk(impl_->ack_mu);
+                if (impl_->inflight_tx_fid == job.frame_id) {
+                    impl_->inflight_tx_prev_slot = 0xFFu;
+                    impl_->inflight_tx_dst_slot  = 0xFFu;
+                }
+            }
             poll_feedback_ct();
 
             // Closed wire-rate loop (Darwin TX parity): EMA of the real wire bytes per frame vs this tally state's
@@ -1582,20 +1616,29 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     impl_->slot0_acked.store(false, std::memory_order_release);
                     impl_->has_any_acked_slot.store(false, std::memory_order_release);
                     impl_->pending_ack_slot.store(0u, std::memory_order_release);
+                    impl_->inflight_tx_fid       = fid;
+                    impl_->inflight_tx_prev_slot = 0u;
+                    impl_->inflight_tx_dst_slot  = 0u;
                 } else {
                     // STRICT CAUSAL RULE: ref_slot (`prev_slot`) is ONLY ever a confirmed slot (`has_any == true`),
                     // or slot 0 during the < 80 ms startup RTT window while fid==1's Anchor C(t) is still in flight.
                     prev_slot = has_any ? static_cast<uint32_t>(impl_->last_acked_clean_slot.load(std::memory_order_relaxed)) : 0u;
-                    // Pick oldest non-pinned slot in 1..4 (NEVER overwriting prev_slot or slot 0!)
+                    // Pick oldest non-pinned slot in 1..4, ALSO excluding `inflight_tx_prev_slot` and
+                    // `inflight_tx_dst_slot` so `enc_thread` on frame K+1 NEVER overwrites a slot still being paced
+                    // out by `tx_thread` on frame K!
                     uint32_t best_cand  = 0u;
                     uint32_t oldest_fid = 0xFFFFFFFFu;
-                    for (uint32_t step = 0u; step < 4u; ++step) {
-                        const uint32_t cand = ((ring_slot + step) % 4u) + 1u;
-                        if (cand == prev_slot) continue;
-                        const uint32_t cf = impl_->slot_owner_fid[cand].load(std::memory_order_relaxed);
-                        if (best_cand == 0u || cf < oldest_fid) {
-                            oldest_fid = cf;
-                            best_cand  = cand;
+                    for (int pass = 0; pass < 2 && best_cand == 0u; ++pass) {
+                        for (uint32_t step = 0u; step < 4u; ++step) {
+                            const uint32_t cand = ((ring_slot + step) % 4u) + 1u;
+                            if (cand == prev_slot) continue;
+                            if (cand == impl_->inflight_tx_prev_slot) continue;
+                            if (pass == 0 && cand == impl_->inflight_tx_dst_slot) continue;
+                            const uint32_t cf = impl_->slot_owner_fid[cand].load(std::memory_order_relaxed);
+                            if (best_cand == 0u || cf < oldest_fid) {
+                                oldest_fid = cf;
+                                best_cand  = cand;
+                            }
                         }
                     }
                     dst_slot  = (best_cand != 0u) ? best_cand : ((prev_slot == 1u) ? 2u : 1u);
@@ -1605,6 +1648,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     impl_->slot_early_ack_fid[dst_slot] = 0u;
                     impl_->tx_slot_tag16[dst_slot]      = 0u;
                     impl_->early_ack_tag16[dst_slot]    = 0u;
+                    impl_->inflight_tx_fid              = fid;
+                    impl_->inflight_tx_prev_slot        = static_cast<uint8_t>(prev_slot);
+                    impl_->inflight_tx_dst_slot         = static_cast<uint8_t>(dst_slot);
                 }
             }
 
@@ -1640,6 +1686,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                   (!tally_air && impl_->preview_l2_cut.load(std::memory_order_relaxed)));
             Impl::EncodedFrameJob out_job{};
             out_job.frame_id      = fid;
+            out_job.prev_slot     = static_cast<uint8_t>(prev_slot);
             out_job.dst_slot      = static_cast<uint8_t>(dst_slot);
             out_job.epoch_id      = cur_ep;
             out_job.is_720p       = is_720p;
@@ -1652,6 +1699,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             out_job.target_frame_bytes = static_cast<uint32_t>(std::clamp(target_frame_bytes, 0.0, 4.0e6));
             out_job.capture_ts_ns = static_cast<uint64_t>(cap_ts);
             auto post_job = [&]() {
+                if (is_ref_candidate) {
+                    const uint16_t tag16 = compute_causal_slot_tag16(
+                        fid, static_cast<uint8_t>(dst_slot), static_cast<uint8_t>(next_tag_seed_ep));
+                    std::lock_guard<std::mutex> alk(impl_->ack_mu);
+                    out_job.ulhi_slot_tag16           = impl_->tx_slot_tag16;
+                    out_job.ulhi_slot_tag16[dst_slot] = tag16;
+                }
                 {
                     std::lock_guard<std::mutex> lk(impl_->tx_mu);
                     impl_->tx_job     = std::move(out_job);
@@ -1666,6 +1720,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 std::lock_guard<std::mutex> alk(impl_->ack_mu);
                 impl_->slot_owner_fid[dst_slot].store(fid, std::memory_order_release);
                 impl_->tx_slot_tag16[dst_slot] = tag16;
+                out_job.ulhi_slot_tag16        = impl_->tx_slot_tag16;
                 if ((impl_->early_ack_tag16[dst_slot] != 0u && impl_->early_ack_tag16[dst_slot] == tag16) ||
                     impl_->slot_early_ack_fid[dst_slot] == fid) {
                     impl_->apply_slot_ack_locked(static_cast<uint8_t>(dst_slot));
