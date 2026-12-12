@@ -153,6 +153,8 @@ public:
     bool ahb_zero_copy_supported() const noexcept;
     // Static probe (usable before start() so Camera2Streamer can choose AImageReader PRIVATE vs YUV_420_888).
     static bool probe_ahb_zero_copy_supported() noexcept;
+    // Asynchronously pre-compiles & caches the persistent VulkanTxEncoder pipelines in Standby so start() takes < 10 ms!
+    void prewarm_vulkan_async() noexcept;
     // Requests clearing the cached VkImage/VkDeviceMemory AHB pool (async).
     void clear_ahb_cache() noexcept;
     // Synchronously drains any queued AHB frame, waits on enc_thread for all in-flight Vulkan k0 fences to finish,

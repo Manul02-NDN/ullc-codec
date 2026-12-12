@@ -262,6 +262,25 @@ struct UllcAndroidLiveTransmitter::Impl {
     uint64_t                ahb_flush_req_gen = 0ull;
     uint64_t                ahb_flush_ack_gen = 0ull;
     std::atomic<bool>       enc_thread_alive{false};
+#if defined(__ANDROID__)
+    std::mutex                             vk_persist_mu;
+    std::shared_ptr<vktx::VulkanTxEncoder> persistent_vk;
+    std::thread                            vk_prewarm_thread;
+    std::atomic<bool>                      vk_prewarm_started{false};
+
+    std::shared_ptr<vktx::VulkanTxEncoder> acquire_or_init_persistent_vk() {
+        std::lock_guard<std::mutex> lk(vk_persist_mu);
+        if (!persistent_vk || !persistent_vk->ready()) {
+            auto nv = std::make_shared<vktx::VulkanTxEncoder>();
+            if (nv->init()) {
+                persistent_vk = std::move(nv);
+            } else {
+                persistent_vk.reset();
+            }
+        }
+        return persistent_vk;
+    }
+#endif
 
     // Sensors & Pre-Ignition + CameraIntrinsicMatrix (updated on lens switch!)
     struct CameraIntrinsicMatrix {
@@ -398,7 +417,12 @@ struct UllcAndroidLiveTransmitter::Impl {
 };
 
 UllcAndroidLiveTransmitter::UllcAndroidLiveTransmitter() : impl_(std::make_unique<Impl>()) {}
-UllcAndroidLiveTransmitter::~UllcAndroidLiveTransmitter() { stop(); }
+UllcAndroidLiveTransmitter::~UllcAndroidLiveTransmitter() {
+    stop();
+#if defined(__ANDROID__)
+    if (impl_->vk_prewarm_thread.joinable()) impl_->vk_prewarm_thread.join();
+#endif
+}
 
 bool UllcAndroidLiveTransmitter::is_running() const noexcept {
     return impl_->running.load(std::memory_order_acquire);
@@ -1207,10 +1231,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         const auto freq_order = bench::build_freq_order();
 
 #if defined(__ANDROID__)
-        auto vk = std::make_shared<vktx::VulkanTxEncoder>();
-        const bool vk_ok = vk->init();
+        auto vk = impl_->acquire_or_init_persistent_vk();
+        const bool vk_ok = (vk != nullptr && vk->ready());
         const bool ahb_ok = vk_ok && vk->ahb_supported();
         impl_->vk_ahb_supported.store(ahb_ok, std::memory_order_release);
+        // Reset peer-alive timestamp AFTER Vulkan init so first-time shader compile never counts toward Warm Standby!
+        impl_->last_peer_alive_ns.store(mono_ns(), std::memory_order_release);
         {
             std::lock_guard<std::mutex> slk(impl_->stats_mu);
             impl_->stats.vulkan_active = vk_ok;
@@ -1914,6 +1940,10 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     if (is_anchor || !vk->ready()) impl_->force_anchor_req.store(true, std::memory_order_release);
                     if (!vk->ready()) { // device lost: continue on the CPU path from a fresh anchor
                         lease.reset();
+                        {
+                            std::lock_guard<std::mutex> vlk(impl_->vk_persist_mu);
+                            if (impl_->persistent_vk == vk) impl_->persistent_vk.reset();
+                        }
                         vk.reset();
                         gpu_prev_ring = -1;
                         impl_->vk_ahb_supported.store(false, std::memory_order_release);
@@ -2253,13 +2283,19 @@ bool UllcAndroidLiveTransmitter::ahb_zero_copy_supported() const noexcept {
 
 bool UllcAndroidLiveTransmitter::probe_ahb_zero_copy_supported() noexcept {
 #if defined(__ANDROID__)
-    static const bool supported = []() -> bool {
-        vktx::VulkanTxEncoder probe;
-        return probe.init() && probe.ahb_supported();
-    }();
+    static const bool supported = vktx::VulkanTxEncoder::probe_ahb_extension_fast();
     return supported;
 #else
     return false;
+#endif
+}
+
+void UllcAndroidLiveTransmitter::prewarm_vulkan_async() noexcept {
+#if defined(__ANDROID__)
+    if (impl_->vk_prewarm_started.exchange(true, std::memory_order_acq_rel)) return;
+    impl_->vk_prewarm_thread = std::thread([this]() {
+        (void)impl_->acquire_or_init_persistent_vk();
+    });
 #endif
 }
 
@@ -2282,6 +2318,10 @@ void UllcAndroidLiveTransmitter::flush_and_clear_ahb() noexcept {
     Impl::release_ahb_frame(dropped);
 
     if (!impl_->running.load(std::memory_order_acquire) || !impl_->enc_thread_alive.load(std::memory_order_acquire)) {
+#if defined(__ANDROID__)
+        std::lock_guard<std::mutex> vlk(impl_->vk_persist_mu);
+        if (impl_->persistent_vk) impl_->persistent_vk->clear_ahb_cache();
+#endif
         return;
     }
 

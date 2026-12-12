@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace ullc::vktx {
@@ -215,6 +216,10 @@ struct VulkanTxEncoder::Impl {
 
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout      layout = VK_NULL_HANDLE;
+    VkPipelineCache       pipe_cache = VK_NULL_HANDLE;
+    PFN_vkCreatePipelineCache  vkCreatePipelineCache  = nullptr;
+    PFN_vkDestroyPipelineCache vkDestroyPipelineCache = nullptr;
+    PFN_vkGetPipelineCacheData vkGetPipelineCacheData = nullptr;
     VkDescriptorPool      dpool = VK_NULL_HANDLE;
     VkCommandPool         cpool = VK_NULL_HANDLE;
     enum Pipe : size_t { kMe, kResidual, kEdct, kProbe, kSolve, kQuant, kRecon, kDeblockV, kDeblockH, kPipeCount };
@@ -329,7 +334,7 @@ struct VulkanTxEncoder::Impl {
         ci.stage.module = mods[id];
         ci.stage.pName = "main";
         ci.layout = layout;
-        return vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipes[id]) == VK_SUCCESS;
+        return vkCreateComputePipelines(dev, pipe_cache, 1, &ci, nullptr, &pipes[id]) == VK_SUCCESS;
     }
 
     bool make_fence(VkFence& f) {
@@ -418,6 +423,48 @@ struct VulkanTxEncoder::Impl {
 #define X(n) n = reinterpret_cast<PFN_##n>(api.vkGetDeviceProcAddr(dev, #n)); if (!n) return false;
         ULLC_VK_DEVICE_FUNCS(X)
 #undef X
+        vkCreatePipelineCache  = reinterpret_cast<PFN_vkCreatePipelineCache>(api.vkGetDeviceProcAddr(dev, "vkCreatePipelineCache"));
+        vkDestroyPipelineCache = reinterpret_cast<PFN_vkDestroyPipelineCache>(api.vkGetDeviceProcAddr(dev, "vkDestroyPipelineCache"));
+        vkGetPipelineCacheData = reinterpret_cast<PFN_vkGetPipelineCacheData>(api.vkGetDeviceProcAddr(dev, "vkGetPipelineCacheData"));
+        std::vector<uint8_t> disk_cache_bytes;
+#if defined(__ANDROID__)
+        static constexpr const char* kDiskPipeCachePath = "/data/data/com.lanvid.app/cache/ullc_vk_pipe_v122.bin";
+        if (vkCreatePipelineCache) {
+            if (FILE* cf = std::fopen(kDiskPipeCachePath, "rb")) {
+                std::fseek(cf, 0, SEEK_END);
+                const long sz = std::ftell(cf);
+                std::fseek(cf, 0, SEEK_SET);
+                if (sz >= 32L && sz <= 16L * 1024L * 1024L) {
+                    disk_cache_bytes.resize(static_cast<size_t>(sz));
+                    if (std::fread(disk_cache_bytes.data(), 1, disk_cache_bytes.size(), cf) != disk_cache_bytes.size()) {
+                        disk_cache_bytes.clear();
+                    } else {
+                        // Validate Vulkan 1.0+ VkPipelineCacheHeaderVersionOne (32 bytes) against active physical device
+                        uint32_t hdr_len = 0, hdr_ver = 0, vnd = 0, did = 0;
+                        std::memcpy(&hdr_len, disk_cache_bytes.data() + 0, 4);
+                        std::memcpy(&hdr_ver, disk_cache_bytes.data() + 4, 4);
+                        std::memcpy(&vnd,     disk_cache_bytes.data() + 8, 4);
+                        std::memcpy(&did,     disk_cache_bytes.data() + 12, 4);
+                        if (hdr_len < 32u || hdr_ver != uint32_t(VK_PIPELINE_CACHE_HEADER_VERSION_ONE) ||
+                            vnd != dp2.properties.vendorID || did != dp2.properties.deviceID ||
+                            std::memcmp(disk_cache_bytes.data() + 16, dp2.properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
+                            disk_cache_bytes.clear();
+                        }
+                    }
+                }
+                std::fclose(cf);
+            }
+        }
+#endif
+        if (vkCreatePipelineCache) {
+            VkPipelineCacheCreateInfo pcci{};
+            pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+            pcci.initialDataSize = disk_cache_bytes.size();
+            pcci.pInitialData = disk_cache_bytes.empty() ? nullptr : disk_cache_bytes.data();
+            if (vkCreatePipelineCache(dev, &pcci, nullptr, &pipe_cache) != VK_SUCCESS) {
+                pipe_cache = VK_NULL_HANDLE;
+            }
+        }
 #if defined(__ANDROID__)
         if (want_ahb) {
 #define LOAD_AHB(n) n = reinterpret_cast<PFN_##n>(api.vkGetDeviceProcAddr(dev, #n));
@@ -490,6 +537,21 @@ struct VulkanTxEncoder::Impl {
             !make_pipe(kRecon, kK7aReconSpv, kK7aReconSpvWords) ||
             !make_pipe(kDeblockV, kK7bDeblockVSpv, kK7bDeblockVSpvWords) ||
             !make_pipe(kDeblockH, kK7cDeblockHSpv, kK7cDeblockHSpvWords)) return false;
+#if defined(__ANDROID__)
+        if (pipe_cache && vkGetPipelineCacheData) {
+            size_t out_sz = 0u;
+            if (vkGetPipelineCacheData(dev, pipe_cache, &out_sz, nullptr) == VK_SUCCESS &&
+                out_sz >= 32u && out_sz <= 16u * 1024u * 1024u && out_sz != disk_cache_bytes.size()) {
+                std::vector<uint8_t> out_bytes(out_sz);
+                if (vkGetPipelineCacheData(dev, pipe_cache, &out_sz, out_bytes.data()) == VK_SUCCESS) {
+                    if (FILE* wf = std::fopen(kDiskPipeCachePath, "wb")) {
+                        (void)std::fwrite(out_bytes.data(), 1, out_sz, wf);
+                        std::fclose(wf);
+                    }
+                }
+            }
+        }
+#endif
 
         std::array<VkDescriptorPoolSize, 2> psz{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kStorageCount * kFrameRing},
                                                 {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kFrameRing}}};
@@ -711,7 +773,7 @@ struct VulkanTxEncoder::Impl {
         cpci.stage.module = k0_mod;
         cpci.stage.pName = "main";
         cpci.layout = k0_layout;
-        if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &k0_pipe) != VK_SUCCESS) {
+        if (vkCreateComputePipelines(dev, pipe_cache, 1, &cpci, nullptr, &k0_pipe) != VK_SUCCESS) {
             destroy_k0_format_locked();
             return false;
         }
@@ -924,6 +986,7 @@ struct VulkanTxEncoder::Impl {
             for (auto m : mods) if (m) vkDestroyShaderModule(dev, m, nullptr);
             if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
             if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+            if (pipe_cache && vkDestroyPipelineCache) { vkDestroyPipelineCache(dev, pipe_cache, nullptr); pipe_cache = VK_NULL_HANDLE; }
             vkDestroyDevice(dev, nullptr);
         }
         dev = VK_NULL_HANDLE;
@@ -1004,6 +1067,40 @@ VulkanTxEncoder::~VulkanTxEncoder() { impl_->shutdown(); }
 uint32_t VulkanTxEncoder::device_count() {
     InstanceApi api;
     return api.create() ? static_cast<uint32_t>(api.devices().size()) : 0u;
+}
+
+bool VulkanTxEncoder::probe_ahb_extension_fast() noexcept {
+#if defined(__ANDROID__)
+    InstanceApi api;
+    if (!api.create()) return false;
+    const auto devs = api.devices();
+    if (devs.empty()) return false;
+    const VkPhysicalDevice phys = devs[0];
+    VkPhysicalDeviceProperties dp{};
+    api.vkGetPhysicalDeviceProperties(phys, &dp);
+    if (dp.limits.maxPerStageDescriptorStorageBuffers < kStorageCount ||
+        dp.limits.maxStorageBufferRange < kMaxFrameBytes * kSlots) return false;
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr_feat{};
+    ycbcr_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    VkPhysicalDeviceFeatures2 feat2{};
+    feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    feat2.pNext = &ycbcr_feat;
+    api.vkGetPhysicalDeviceFeatures2(phys, &feat2);
+    if (ycbcr_feat.samplerYcbcrConversion != VK_TRUE) return false;
+    uint32_t ext_cnt = 0u;
+    api.vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, nullptr);
+    if (ext_cnt == 0u) return false;
+    std::vector<VkExtensionProperties> exts(ext_cnt);
+    api.vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, exts.data());
+    for (const auto& ep : exts) {
+        if (std::strcmp(ep.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) {
+            return true;
+        }
+    }
+    return false;
+#else
+    return false;
+#endif
 }
 
 bool VulkanTxEncoder::init(uint32_t device_index) {
