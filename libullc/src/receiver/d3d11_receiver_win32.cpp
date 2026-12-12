@@ -564,22 +564,32 @@ struct UllcD3d11ReceiverEngine::Impl {
         cpu_q_upload_.assign(size_t(total_sb) * 384u, 0);
         cpu_meta_upload_.assign(total_sb, SbMetaGpu{});
 
-        // Create 8-slot `D3D11_RESOURCE_MISC_SHARED` (`DXGI_FORMAT_B8G8R8A8_UNORM`) texture ring (32-bit KMT handles!)
+        // Create 8-slot `D3D11_RESOURCE_MISC_SHARED` (`DXGI_FORMAT_B8G8R8A8_TYPELESS`) texture ring (32-bit KMT handles!).
+        // CRITICAL FOR OBS STUDIO (`libobs-d3d11`):
+        //   - `DXGI_FORMAT_B8G8R8A8_UNORM` (87) is mapped by OBS 33+ to `GS_BGRA_UNORM` (linear!), which prevents
+        //     `_SRGB` SRV creation (`E_INVALIDARG`) and causes 5x-8x double-gamma shadow washout under `OBS_SOURCE_SRGB`!
+        //   - `DXGI_FORMAT_B8G8R8A8_TYPELESS` (90) is mapped by OBS to `GS_BGRA`, allowing hardware `B8G8R8A8_UNORM_SRGB`
+        //     in OBS (`1:1` sRGB round-trip), explicit `B8G8R8A8_UNORM` SRV in LanVid Monitor, and `B8G8R8A8_UNORM` UAV here!
         D3D11_TEXTURE2D_DESC td{};
         td.Width            = width_;
         td.Height           = visible_height_;
         td.MipLevels        = 1u;
         td.ArraySize        = 1u;
-        td.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.Format           = DXGI_FORMAT_B8G8R8A8_TYPELESS;
         td.SampleDesc.Count = 1u;
         td.Usage            = D3D11_USAGE_DEFAULT;
         td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
         td.MiscFlags        = D3D11_RESOURCE_MISC_SHARED;
 
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc{};
+        uav_desc.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
+        uav_desc.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
+        uav_desc.Texture2D.MipSlice = 0u;
+
         direct_shared_uav_ = true;
         for (size_t i = 0; i < kRing; ++i) {
             if (FAILED(dev_->CreateTexture2D(&td, nullptr, &shared_tex_[i])) ||
-                FAILED(dev_->CreateUnorderedAccessView(shared_tex_[i].Get(), nullptr, &shared_uav_[i]))) {
+                FAILED(dev_->CreateUnorderedAccessView(shared_tex_[i].Get(), &uav_desc, &shared_uav_[i]))) {
                 direct_shared_uav_ = false;
                 break;
             }
@@ -591,13 +601,15 @@ struct UllcD3d11ReceiverEngine::Impl {
                 shared_tex_[i].Reset();
             }
             D3D11_TEXTURE2D_DESC utd = td;
+            utd.Format    = DXGI_FORMAT_B8G8R8A8_UNORM;
             utd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
             utd.MiscFlags = 0u;
             if (FAILED(dev_->CreateTexture2D(&utd, nullptr, &internal_uav_tex_)) ||
-                FAILED(dev_->CreateUnorderedAccessView(internal_uav_tex_.Get(), nullptr, &internal_uav_view_))) {
+                FAILED(dev_->CreateUnorderedAccessView(internal_uav_tex_.Get(), &uav_desc, &internal_uav_view_))) {
                 return false;
             }
 
+            td.Format    = DXGI_FORMAT_B8G8R8A8_TYPELESS;
             td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
             td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
             for (size_t i = 0; i < kRing; ++i) {
@@ -1297,10 +1309,10 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         auto apply_resolution_or_epoch_change = [&](uint8_t new_epoch, uint32_t new_w, uint32_t new_h, bool from_lvsp_ctrl) {
             const uint32_t aligned_w = (new_w + 31u) & ~31u;
             const bool res_changed = (aligned_w != impl_->width_ || new_h != impl_->visible_height_);
-            if (epoch_initialized && new_epoch != 0u && cur_epoch_id != 0u) {
+            if (!from_lvsp_ctrl && epoch_initialized && new_epoch != 0u && cur_epoch_id != 0u) {
                 const uint8_t behind = static_cast<uint8_t>(cur_epoch_id - new_epoch);
                 if (behind >= 1u && behind <= 64u) {
-                    return; // Ignore stale packet or out-of-order notice from an already-superseded epoch
+                    return; // Ignore stale UDP packet from an already-superseded epoch (authoritative TCP LVSP always applies!)
                 }
             }
             const bool ep_changed = (epoch_initialized && new_epoch != cur_epoch_id) ||
@@ -1598,7 +1610,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             pub.capture_ts_ns      = pf.echo_ns;
             pub.width              = pf.width;
             pub.height             = pf.vis_h;
-            pub.dxgi_format        = 87u; // DXGI_FORMAT_B8G8R8A8_UNORM
+            pub.dxgi_format        = 90u; // DXGI_FORMAT_B8G8R8A8_TYPELESS (OBS GS_BGRA _SRGB + Monitor _UNORM)
             pub.protocol_frame_id  = pf.frame_id;
             pub.clean_sbs          = pf.clean_cnt;
             pub.total_sbs          = static_cast<uint16_t>(pf.total_sb);
@@ -1875,7 +1887,30 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         auto ingest_alf = [&](std::span<const uint8_t> dgram, uint64_t rx_ns) {
             if (dgram.size() < kAlfHeaderBytes) return;
             const uint8_t  pkt_epoch = unpack_alf_epoch_id(dgram);
-            if (epoch_initialized && pkt_epoch != 0u && cur_epoch_id != 0u) {
+            const uint32_t fid       = read_u32_le(dgram.data() + 4u);
+            const uint8_t  flg       = dgram[19];
+            const bool     is_anc    = (flg & 1u) != 0u;
+
+            // Detect sender stream restart reliably even if fid==1 was reordered/lost or epoch reset back to 1
+            const bool sender_restarted =
+                (fid == 1u && is_anc && last_finalized_fid > 1u) ||
+                (is_anc && fid <= 32u && last_finalized_fid > 32u) ||
+                (last_finalized_fid > 180u && (fid + 120u) < last_finalized_fid);
+            if (sender_restarted) {
+                has_cur_frame       = false;
+                if (drain_gpu_pending_fwd) drain_gpu_pending_fwd(true);
+                slot_bank           = ReferenceSlotBank(int(impl_->width_), int(impl_->aligned_height_));
+                impl_->clear_gpu_reference_slots();
+                last_finalized_fid  = 0u;
+                cur_epoch_id        = 0u;
+                epoch_initialized   = false;
+                reset_all_slot_states();
+                hello_ring          = {};
+                next_stash.clear();
+                next_stash_first_ns = 0ull;
+            }
+
+            if (!sender_restarted && epoch_initialized && pkt_epoch != 0u && cur_epoch_id != 0u) {
                 const uint8_t behind = static_cast<uint8_t>(cur_epoch_id - pkt_epoch);
                 if (behind >= 1u && behind <= 64u) {
                     std::lock_guard<std::mutex> lk(impl_->stats_mu_);
@@ -1888,16 +1923,6 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             const uint32_t pkt_h     = pkt_720p ? 720u  : 1080u;
             apply_resolution_or_epoch_change(pkt_epoch, pkt_w, pkt_h, false);
 
-            const uint32_t fid = read_u32_le(dgram.data() + 4u);
-            const uint8_t flg  = dgram[19];
-            const bool is_anc  = (flg & 1u) != 0u;
-            if (fid == 1u && is_anc && last_finalized_fid > 1u) {
-                last_finalized_fid  = 0u; // Sender restarted cleanly at frame 1
-                reset_all_slot_states();
-                hello_ring          = {};
-                next_stash.clear();
-                next_stash_first_ns = 0ull;
-            }
             if (fid <= last_finalized_fid) {
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                 ++impl_->stats_.alf_late_drops;

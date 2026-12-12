@@ -1111,14 +1111,17 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
 
             {
                 std::lock_guard<std::mutex> blk(impl_->bank_mu);
+                ref_slot = impl_->slot_bank.pinned_clean_slot();
                 const bool ack_stalled = (impl_->last_clean_ack_ns > 0ull) &&
                                          (t_metal_start_ns > impl_->last_clean_ack_ns) &&
-                                         ((t_metal_start_ns - impl_->last_clean_ack_ns) > 150'000'000ULL) &&
-                                         ((t_metal_start_ns - impl_->last_forced_anchor_ns) > 150'000'000ULL);
+                                         (((ref_slot < 0) &&
+                                           ((t_metal_start_ns - impl_->last_clean_ack_ns) > 150'000'000ULL) &&
+                                           ((t_metal_start_ns - impl_->last_forced_anchor_ns) > 150'000'000ULL)) ||
+                                          (((t_metal_start_ns - impl_->last_clean_ack_ns) > 1'500'000'000ULL) &&
+                                           ((t_metal_start_ns - impl_->last_forced_anchor_ns) > 500'000'000ULL)));
                 if (ack_stalled) is_anchor = true;
-                ref_slot = impl_->slot_bank.pinned_clean_slot();
                 if (ref_slot < 0) {
-                    if (frame_id == 1u || (t_metal_start_ns - impl_->last_forced_anchor_ns) > 80'000'000ULL) {
+                    if (frame_id == 1u || (t_metal_start_ns - impl_->last_forced_anchor_ns) > 120'000'000ULL) {
                         is_anchor = true;
                     }
                     ref_slot = 0;
@@ -1232,7 +1235,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 if (dq4_sat_frames >= 3u) preview_l2_cut = true;
                 else if (last_solved_dq4 != 0u && last_solved_dq4 <= 384u) preview_l2_cut = false;
             }
-            const double anchor_boost = is_anchor ? 2.40 : 1.00;
+            const double anchor_boost = is_anchor ? 1.25 : 1.00;
             const uint32_t solver_frame_bytes = static_cast<uint32_t>(
                 std::clamp(double(target_frame_bytes) * anchor_boost * rc_corr[rc_idx], 4000.0, 400000.0));
 

@@ -1682,11 +1682,16 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 std::lock_guard<std::mutex> alk(impl_->ack_mu);
                 const bool has_any = impl_->recompute_best_acked_slot_locked();
                 const uint64_t last_ack_ns = impl_->last_clean_slot_ack_ns.load(std::memory_order_relaxed);
-                const bool ack_stalled = (last_ack_ns != 0ull) && (t0 > last_ack_ns) &&
-                                         ((t0 - last_ack_ns) > 150'000'000ULL) &&
-                                         ((t0 - impl_->last_forced_anchor_ns) > 150'000'000ULL);
+                // Only force an All-Intra reset when NO confirmed common slot exists (`!has_any`), or if no new slot
+                // has been confirmed for > 1.5 s (never wipe a valid pinned anchor on a brief 150 ms Wi-Fi burst!).
+                const bool ack_stalled = (!has_any && (last_ack_ns != 0ull) && (t0 > last_ack_ns) &&
+                                          ((t0 - last_ack_ns) > 150'000'000ULL) &&
+                                          ((t0 - impl_->last_forced_anchor_ns) > 150'000'000ULL)) ||
+                                         ((last_ack_ns != 0ull) && (t0 > last_ack_ns) &&
+                                          ((t0 - last_ack_ns) > 1'500'000'000ULL) &&
+                                          ((t0 - impl_->last_forced_anchor_ns) > 500'000'000ULL));
                 const bool uninit_retry = !has_any && (fid > 1u) &&
-                                          ((t0 - impl_->last_forced_anchor_ns) > 80'000'000ULL);
+                                          ((t0 - impl_->last_forced_anchor_ns) > 120'000'000ULL);
                 is_anchor = explicit_anchor || (fid == 1u) || ack_stalled || uninit_retry;
                 if (is_anchor) {
                     impl_->last_forced_anchor_ns = t0;
@@ -1742,11 +1747,11 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
             // Gate M9.6: 2-row Rolling Refresh sweep (68 / 2 = 34 frames = 0.56 s @ 60 fps, low U0 overhead)
             const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
-            // Gate M5.2 2.4: When ON AIR and recent CS0 L2 channel is clean (>= 8 frames with 0 lost L2 SBs),
-            // disable `ref_excludes_l2` (`false`) so reference bank includes full L2 detail; under Preview or loss, `true`!
-            const bool clean_l2_chan = (impl_->consecutive_clean_l2_frames.load(std::memory_order_relaxed) >= 8u);
-            // Thermal CRITICAL forces it even ON AIR: DropL2 is only drift-free when references never hold L2.
-            const bool ref_excl_l2   = !(tally_air && clean_l2_chan) || therm_level >= 2u;
+            // Keep `ref_excludes_l2 = true` (parity with Darwin Metal TX `T14`): 100% of received L2 high-frequency
+            // detail is still transmitted and rendered on display (`u_disp_luma`), while reference slots depend solely
+            // on EW-RLC FEC-protected L0+L1 — preventing isolated Wi-Fi L2 drops from invalidating slots!
+            (void)impl_->consecutive_clean_l2_frames.load(std::memory_order_relaxed);
+            const bool ref_excl_l2   = true;
 
             const int slice_r1 = SB_ROWS / 3;
             const int slice_r2 = (2 * SB_ROWS) / 3;
@@ -1889,9 +1894,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
                 release_direct_cam();
 
-                if (is_anchor) cur_delta_q4 = std::max<uint16_t>(std::min<uint16_t>(cur_delta_q4, 144u), 72u);
                 const double rc_corr_enc  = double(impl_->rc_corr_milli[tally_air ? 1 : 0].load(std::memory_order_relaxed)) * 1e-3;
-                const double anchor_boost = is_anchor ? 2.40 : 1.00;
+                const double anchor_boost = is_anchor ? 1.25 : 1.00;
                 vktx::FrameParams fp{};
                 fp.width            = uint32_t(W);
                 fp.height           = uint32_t(H);
