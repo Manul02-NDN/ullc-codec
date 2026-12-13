@@ -69,9 +69,10 @@ struct UllcCtrlFeedbackWire {
     uint32_t reserved         = 0u;
 
     // Gate M9.9 V2 causal slot hash extension (bytes 48..59)
-    uint8_t                 ack_slot_mask      = 0u; // Bitmask [0..4] of clean valid slots in RX VRAM
-    bool                    has_v2_slot_hashes = false;
-    std::array<uint16_t, 5> rx_slot_hash16{};        // Causal tag16 of each clean RX slot (0 if dirty)
+    uint8_t                 ack_slot_mask         = 0u; // Bitmask [0..4] of clean valid slots in RX VRAM
+    bool                    has_v2_slot_hashes    = false;
+    bool                    is_tally_or_idle_ping = false; // True on urgent Tally / idle ULHI echo (never a frame loss)
+    std::array<uint16_t, 5> rx_slot_hash16{};           // Causal tag16 of each clean RX slot (0 if dirty)
 };
 
 inline void serialize_ctrl_feedback(const UllcCtrlFeedbackWire& fb, uint8_t out[48]) noexcept {
@@ -99,7 +100,7 @@ inline void serialize_ctrl_feedback(const UllcCtrlFeedbackWire& fb, uint8_t out[
 inline void serialize_ctrl_feedback_v2(const UllcCtrlFeedbackWire& fb, uint8_t out[60]) noexcept {
     serialize_ctrl_feedback(fb, out);
     out[48] = static_cast<uint8_t>(fb.ack_slot_mask & 0x1Fu);
-    out[49] = 0x01u; // V2 causal slot hash tail present
+    out[49] = static_cast<uint8_t>(0x01u | (fb.is_tally_or_idle_ping ? 0x02u : 0u)); // bit0=V2 hashes, bit1=tally/idle ping
     for (size_t s = 0u; s < 5u; ++s) {
         const uint16_t h16 = ((fb.ack_slot_mask & (1u << s)) != 0u) ? fb.rx_slot_hash16[s] : 0u;
         out[50u + s * 2u + 0u] = static_cast<uint8_t>(h16 & 0xFFu);
@@ -131,17 +132,19 @@ inline bool parse_ctrl_feedback(const uint8_t* b, size_t len, UllcCtrlFeedbackWi
     out.fec_recovered    = r32(b + 40u);
     out.reserved         = r32(b + 44u);
     if (len >= UllcCtrlFeedbackWire::kBytesV2 && (b[49] & 0x01u) != 0u) {
-        out.has_v2_slot_hashes = true;
-        out.ack_slot_mask      = static_cast<uint8_t>(b[48] & 0x1Fu);
+        out.has_v2_slot_hashes    = true;
+        out.is_tally_or_idle_ping = ((b[49] & 0x02u) != 0u);
+        out.ack_slot_mask         = static_cast<uint8_t>(b[48] & 0x1Fu);
         for (size_t s = 0u; s < 5u; ++s) {
             out.rx_slot_hash16[s] = r16(b + 50u + s * 2u);
         }
     } else {
-        out.has_v2_slot_hashes = false;
-        out.ack_slot_mask      = (out.clean_sb_count > 0u && out.acked_slot < 5u)
-                                     ? static_cast<uint8_t>(1u << out.acked_slot)
-                                     : 0u;
-        out.rx_slot_hash16     = {0u, 0u, 0u, 0u, 0u};
+        out.has_v2_slot_hashes    = false;
+        out.is_tally_or_idle_ping = false;
+        out.ack_slot_mask         = (out.clean_sb_count > 0u && out.acked_slot < 5u)
+                                        ? static_cast<uint8_t>(1u << out.acked_slot)
+                                        : 0u;
+        out.rx_slot_hash16        = {0u, 0u, 0u, 0u, 0u};
     }
     return true;
 }
@@ -172,6 +175,8 @@ struct UllcD3d11ReceiverStats {
     uint8_t  battery_pct                   = 255u; // 0..100, 255 = unknown
     bool     battery_charging              = false;
     uint8_t  obs_tally_state               = 0u;   // 0=Standby, 1=Preview, 2=Program
+    uint8_t  wifi_rate_scale_pct           = 100u; // Closed-loop Wi-Fi adaptive rate scale (35..100%)
+    uint8_t  wifi_link_grade               = 0u;   // 0=Clean, 1=FEC Active, 2=Adaptive Trim
     float    audio_peak_dbfs               = -120.0f;
     float    audio_rms_dbfs                = -120.0f;
     bool     firewall_or_isolation_blocked = false;

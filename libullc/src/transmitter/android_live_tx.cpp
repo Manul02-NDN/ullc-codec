@@ -9,6 +9,7 @@
 #include "ullc/tx_pacer.hpp"
 #include "ullc/types.hpp"
 #include "ullc/udp_transport.hpp"
+#include "ullc/wifi_rate_control.hpp"
 
 #include "../../../bench_gpu/host/probe_host_common.hpp"
 #if defined(__ANDROID__)
@@ -398,6 +399,11 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<uint32_t> cadence_phase{0u};
     std::atomic<uint32_t> cadence_stride{1u};   // current camera-frame decimation (1 = every frame)
     std::atomic<uint32_t> sensor_dt_us{16667u}; // EMA of the camera frame period
+    std::mutex            wifi_rc_mu;
+    WifiClosedLoopRateController wifi_rc{};
+    std::atomic<uint32_t> wifi_scale_milli{1000u};
+    std::atomic<uint8_t>  wifi_scale_pct{100u};
+    std::atomic<uint8_t>  wifi_link_grade{0u};
 
     bool should_skip_for_target_cadence(int64_t frame_ts_ns) noexcept {
         const uint32_t therm_lvl = thermal_level.load(std::memory_order_acquire);
@@ -617,6 +623,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     impl_->rc_corr_milli[0].store(1000u, std::memory_order_relaxed);
     impl_->rc_corr_milli[1].store(1000u, std::memory_order_relaxed);
     impl_->preview_l2_cut.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> wlk(impl_->wifi_rc_mu);
+        impl_->wifi_rc.reset();
+    }
+    impl_->wifi_scale_milli.store(1000u, std::memory_order_relaxed);
+    impl_->wifi_scale_pct.store(100u, std::memory_order_relaxed);
+    impl_->wifi_link_grade.store(0u, std::memory_order_relaxed);
 
     {
         std::lock_guard<std::mutex> lk(impl_->stats_mu);
@@ -832,7 +845,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 
         auto send_ulhi_beacon = [&](uint16_t hold_us, uint8_t slot_byte, uint8_t fid_lsb, uint64_t ts_ns,
                                     const std::array<uint16_t, 5>* snap_tags = nullptr) {
-            uint8_t hello[30]{};
+            uint8_t hello[32]{};
             hello[0]  = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u; // "ULHI"
             hello[4]  = uint8_t(impl_->cfg.stream_id);
             hello[5]  = uint8_t(impl_->cfg.stream_id >> 8u);
@@ -857,6 +870,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 hello[20u + s * 2u + 0u] = static_cast<uint8_t>(h16 & 0xFFu);
                 hello[20u + s * 2u + 1u] = static_cast<uint8_t>((h16 >> 8u) & 0xFFu);
             }
+            // V3 2-byte Wi-Fi closed-loop rate health tail (bytes 30..31)
+            hello[30] = impl_->wifi_scale_pct.load(std::memory_order_relaxed);
+            hello[31] = impl_->wifi_link_grade.load(std::memory_order_relaxed);
             (void)tx.send_one(hello, sizeof(hello), 48u);
         };
 
@@ -958,6 +974,15 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             uint8_t clean_slots = 0u;
             for (size_t s = 0u; s < 5u; ++s) {
                 if (impl_->slot_clean_acked[s].load(std::memory_order_relaxed)) ++clean_slots;
+            }
+            {
+                std::lock_guard<std::mutex> wlk(impl_->wifi_rc_mu);
+                impl_->wifi_rc.on_feedback(fb, exp_sbs, now_rx);
+                impl_->wifi_scale_milli.store(
+                    static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround(impl_->wifi_rc.scale() * 1000.0)), 350, 1000)),
+                    std::memory_order_relaxed);
+                impl_->wifi_scale_pct.store(impl_->wifi_rc.scale_pct(), std::memory_order_relaxed);
+                impl_->wifi_link_grade.store(impl_->wifi_rc.link_grade(), std::memory_order_relaxed);
             }
 
             std::lock_guard<std::mutex> slk(impl_->stats_mu);
@@ -1818,7 +1843,12 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const bool thermal_severe = (therm >= 3);
             const double desired_therm_scale = thermal_severe ? 0.70 : 1.00;
             smooth_thermal_scale = 0.90 * smooth_thermal_scale + 0.10 * desired_therm_scale;
-            const uint32_t eff_kbps = static_cast<uint32_t>(std::max(3000.0, double(base_kbps) * smooth_thermal_scale));
+            const double wifi_scale_cur = double(impl_->wifi_scale_milli.load(std::memory_order_relaxed)) * 1e-3;
+            uint32_t eff_kbps = 6000u;
+            {
+                std::lock_guard<std::mutex> wlk(impl_->wifi_rc_mu);
+                eff_kbps = impl_->wifi_rc.effective_kbps(base_kbps, smooth_thermal_scale);
+            }
             const uint32_t therm_level = impl_->thermal_level.load(std::memory_order_acquire);
             const bool slow_cadence = (impl_->cfg.preview_half_cadence && !tally_air && cfg_fps > 30u) || therm_level >= 1u;
             if (!slow_cadence && prev_slow_cadence) {
@@ -2072,7 +2102,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 release_direct_cam();
 
                 const double rc_corr_enc  = double(impl_->rc_corr_milli[tally_air ? 1 : 0].load(std::memory_order_relaxed)) * 1e-3;
-                const double anchor_boost = is_anchor ? 1.25 : 1.00;
+                const double anchor_boost = is_anchor ? ((wifi_scale_cur < 0.92) ? 1.08 : 1.25) : 1.00;
                 vktx::FrameParams fp{};
                 fp.width            = uint32_t(W);
                 fp.height           = uint32_t(H);

@@ -16,6 +16,7 @@
 #include "ullc/tx_pacer.hpp"
 #include "ullc/types.hpp"
 #include "ullc/udp_transport.hpp"
+#include "ullc/wifi_rate_control.hpp"
 
 inline void ullc_check_impl(bool ok, const char* file, int line, const char* expr) {
     if (!ok) {
@@ -2816,6 +2817,101 @@ void test_t35_ctrl_kernel_rx_timestamp() {
                 tx.actual_sndbuf_bytes());
 }
 
+void test_t36_closed_loop_wifi_adaptive_rate_control() {
+    using namespace ullc;
+    WifiClosedLoopRateController rc{};
+    ULLC_CHECK(rc.scale_pct() == 100u && rc.link_grade() == 0u);
+    ULLC_CHECK(rc.effective_kbps(35000u) == 35000u);
+
+    uint64_t t_ns = 1'000'000'000ULL;
+
+    // 1) Urgent Tally / idle ULHI echo pings MUST NEVER cut bitrate even when clean_sb_count == 0!
+    {
+        UllcCtrlFeedbackWire ping{};
+        ping.acked_frame_id        = 10u;
+        ping.clean_sb_count        = 0u;
+        ping.has_v2_slot_hashes    = true;
+        ping.is_tally_or_idle_ping = true;
+        uint8_t wire[60]{};
+        serialize_ctrl_feedback_v2(ping, wire);
+        UllcCtrlFeedbackWire parsed{};
+        ULLC_CHECK(parse_ctrl_feedback(wire, sizeof(wire), parsed) && parsed.is_tally_or_idle_ping);
+        rc.on_feedback(parsed, 4080u, t_ns);
+        ULLC_CHECK(rc.scale_pct() == 100u && rc.link_grade() == 0u);
+    }
+
+    // 2) Clean initial baseline frame establishes FEC counter baseline
+    {
+        UllcCtrlFeedbackWire fb{};
+        fb.acked_frame_id = 11u;
+        fb.clean_sb_count = 4080u;
+        fb.fec_recovered  = 100u;
+        rc.on_feedback(fb, 4080u, t_ns);
+        ULLC_CHECK(rc.scale_pct() == 100u && rc.link_grade() == 0u);
+    }
+
+    // 3) Pre-loss warning (EW-RLC FEC healed 3 packets in one frame) -> gentle -6% trim (`94%`), grade = 2
+    t_ns += 120'000'000ULL;
+    {
+        UllcCtrlFeedbackWire fb{};
+        fb.acked_frame_id = 12u;
+        fb.clean_sb_count = 4080u;
+        fb.fec_recovered  = 103u; // delta = 3 >= 2
+        rc.on_feedback(fb, 4080u, t_ns);
+        ULLC_CHECK(rc.scale_pct() == 94u && rc.link_grade() == 2u);
+        ULLC_CHECK(rc.effective_kbps(35000u) == 32900u);
+    }
+
+    // 4) Unrecovered partial frame within 16 ms (< 110 ms RTT cooldown) -> does NOT double-cut in-flight RTT window!
+    t_ns += 16'000'000ULL;
+    {
+        UllcCtrlFeedbackWire fb{};
+        fb.acked_frame_id = 13u;
+        fb.clean_sb_count = 3900u;
+        fb.fec_recovered  = 103u;
+        rc.on_feedback(fb, 4080u, t_ns);
+        ULLC_CHECK(rc.scale_pct() == 94u);
+    }
+
+    // 5) Sustained unrecovered partial frame after 120 ms cooldown -> -15% backoff (`94% * 0.85 = 80%`)
+    t_ns += 120'000'000ULL;
+    {
+        UllcCtrlFeedbackWire fb{};
+        fb.acked_frame_id = 20u;
+        fb.clean_sb_count = 3540u;
+        fb.fec_recovered  = 103u;
+        rc.on_feedback(fb, 4080u, t_ns);
+        ULLC_CHECK(rc.scale_pct() == 80u && rc.link_grade() == 2u);
+    }
+
+    // 6) Severe continuous loss never drops below 35% / 6 Mbps floor
+    for (int k = 0; k < 12; ++k) {
+        t_ns += 120'000'000ULL;
+        UllcCtrlFeedbackWire fb{};
+        fb.acked_frame_id = uint32_t(21 + k);
+        fb.clean_sb_count = 2000u;
+        fb.fec_recovered  = 103u;
+        rc.on_feedback(fb, 4080u, t_ns);
+    }
+    ULLC_CHECK(rc.scale_pct() == 35u);
+    ULLC_CHECK(rc.effective_kbps(35000u) == 12250u);
+    ULLC_CHECK(rc.effective_kbps(12000u) == 6000u);
+
+    // 7) Clean Wi-Fi streak smoothly ramps bitrate back to 100%
+    for (uint32_t f = 40u; f < 110u; ++f) {
+        t_ns += 16'666'667ULL;
+        UllcCtrlFeedbackWire fb{};
+        fb.acked_frame_id = f;
+        fb.clean_sb_count = 4080u;
+        fb.fec_recovered  = 103u;
+        fb.reserved       = (6u << 24u); // qdel_p99 = 6 ms <= 18 ms
+        rc.on_feedback(fb, 4080u, t_ns);
+    }
+    ULLC_CHECK(rc.scale_pct() == 100u && rc.link_grade() == 0u);
+    ULLC_CHECK(rc.effective_kbps(35000u) == 35000u);
+    std::printf("[PASS] T36: Closed-loop Wi-Fi adaptive rate control (pre-loss FEC trim, RTT-guarded backoff, 6M/35%% floor, smooth recovery)\n");
+}
+
 int main() {
     test_edct8x8_roundtrip_and_parseval();
     test_dequant_v122_mmse_and_chroma_scaling();
@@ -2850,6 +2946,7 @@ int main() {
     test_t33_multicam_sync_delay_ring();
     test_t34_preview_l2_cut_and_capacity_gate();
     test_t35_ctrl_kernel_rx_timestamp();
-    std::printf("ALL ULLC v12.2 CORE, GATE M2, GATE M3, GATE M4, GATE M5, GATE M5.2, GATE M6 & GATE M6.1 (T01..T35) TESTS PASSED\n");
+    test_t36_closed_loop_wifi_adaptive_rate_control();
+    std::printf("ALL ULLC v12.2 CORE, GATE M2..M10 (T01..T36) TESTS PASSED\n");
     return 0;
 }

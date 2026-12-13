@@ -1478,6 +1478,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 ls.obs_tally_state               = impl_->stats_.obs_tally_state;
                 ls.diag_flags                    = (impl_->stats_.gpu_is_integrated_with_discrete ? 1u : 0u) |
                                                    (impl_->stats_.qwave_service_stopped ? 2u : 0u);
+                ls.wifi_rate_scale_pct           = impl_->stats_.wifi_rate_scale_pct;
+                ls.wifi_link_grade               = impl_->stats_.wifi_link_grade;
                 ls.audio_peak_dbfs_x10           = peak_x10;
                 ls.audio_rms_dbfs_x10            = rms_x10;
             }
@@ -1530,10 +1532,11 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     fb.echo_tx_ns = echo_ns + (send_ns - echo_rx_ns);
                 }
             }
-            fb.rx_slot_fnv1a64    = slot_fnv64;
-            fb.reserved           = static_cast<uint32_t>(epoch_for_fb) | (static_cast<uint32_t>(total_sb) << 8u);
-            fb.ack_slot_mask      = mask;
-            fb.has_v2_slot_hashes = true;
+            fb.rx_slot_fnv1a64       = slot_fnv64;
+            fb.reserved              = static_cast<uint32_t>(epoch_for_fb) | (static_cast<uint32_t>(total_sb) << 8u);
+            fb.ack_slot_mask         = mask;
+            fb.has_v2_slot_hashes    = true;
+            fb.is_tally_or_idle_ping = is_urgent_tally;
             for (uint32_t s = 0u; s < 5u; ++s) {
                 fb.rx_slot_hash16[s] = slot_is_clean[s] ? slot_hash16[s] : 0u;
             }
@@ -1556,6 +1559,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
                 fb.rx_frames_total = static_cast<uint32_t>(impl_->stats_.frames_reconstructed + (report_clean_sbs >= total_sb ? 1ull : 0ull));
                 fb.fec_recovered   = static_cast<uint32_t>(impl_->stats_.fec_recovered_pkts);
+                const uint32_t qdel_ms_u8 = std::min<uint32_t>(255u, static_cast<uint32_t>(impl_->stats_.qdel_p99_ms + 0.5));
+                fb.reserved |= (qdel_ms_u8 << 24u);
             }
             uint8_t wire_c[UllcCtrlFeedbackWire::kBytesV2]{};
             serialize_ctrl_feedback_v2(fb, wire_c);
@@ -2383,10 +2388,15 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                                 sent_ulhi_ct = true;
                             }
                         }
+                        if (len >= 32u && ptr[30] >= 1u && ptr[30] <= 100u) {
+                            std::lock_guard<std::mutex> lk(impl_->stats_mu_);
+                            impl_->stats_.wifi_rate_scale_pct = ptr[30];
+                            impl_->stats_.wifi_link_grade     = static_cast<uint8_t>(std::min<uint8_t>(2u, ptr[31]));
+                        }
                         // Immediately answer idle / Warm-Standby / startup ULHI probes so transmitters wake in < 5 ms
                         // and learn exact Tally + RTT before Frame 1 (eliminating Warm-Standby mutual deadlock!).
                         if (is_idle_probe && !sent_ulhi_ct) {
-                            (void)send_feedback_ct_v2(last_finalized_fid, 0xFFu, 0u, 0u, cur_echo_tx_ns, cur_echo_rx_ns, 0ull, cur_epoch_id, false, rx_ns);
+                            (void)send_feedback_ct_v2(last_finalized_fid, 0xFFu, 0u, 0u, cur_echo_tx_ns, cur_echo_rx_ns, 0ull, cur_epoch_id, true, rx_ns);
                         }
                     } else if (magic == kUllcWakeMagic) {
                         accum_wire_bytes -= len; // Cross-process tally wake: `check_and_send_urgent_tally_c` above did the work
@@ -2682,6 +2692,10 @@ UllcD3d11ReceiverStats UllcD3d11ReceiverEngine::stats() const noexcept {
             out.battery_pct                   = ls.battery_pct;
             out.battery_charging              = (ls.battery_charging != 0u);
             out.obs_tally_state               = ls.obs_tally_state;
+            out.wifi_rate_scale_pct           = (ls.wifi_rate_scale_pct >= 1u && ls.wifi_rate_scale_pct <= 100u)
+                                                    ? ls.wifi_rate_scale_pct
+                                                    : 100u;
+            out.wifi_link_grade               = std::min<uint8_t>(2u, ls.wifi_link_grade);
             out.audio_peak_dbfs               = float(ls.audio_peak_dbfs_x10) * 0.1f;
             out.audio_rms_dbfs                = float(ls.audio_rms_dbfs_x10) * 0.1f;
             out.firewall_or_isolation_blocked = (ls.firewall_or_isolation_blocked != 0u);

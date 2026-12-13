@@ -72,6 +72,12 @@ jobs:
       - name: Run Deterministic Unit & Metal Smoke Tests
         run: ctest --test-dir build --output-on-failure -V
 
+      - name: Validate Apple Metal MSL 2.4 Encoder Shader (Offline Compile)
+        run: |
+          if xcrun -sdk macosx -find metal >/dev/null 2>&1; then
+            xcrun -sdk macosx metal -std=macos-metal2.4 -Wall -Wextra -Werror -c libullc/src/metal/ullc_encoder_v12_2.metal -o "$RUNNER_TEMP/ullc_encoder.air"
+          fi
+
       - name: Verify Zero Floating-Point Instructions (x86_64 normative objects)
         run: ./scripts/check_no_fp.sh build/CMakeFiles/ullc_normative.dir
 

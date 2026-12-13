@@ -232,7 +232,9 @@ struct UllcLiveStats {
     uint8_t  battery_charging             = 0u;    // 1 = charging/full
     uint8_t  obs_tally_state              = 0u;    // 0 = STANDBY, 1 = PREVIEW, 2 = PROGRAM (ON AIR)
     uint8_t  diag_flags                   = 0u;    // bit0 = iGPU with discrete present, bit1 = QWAVE service stopped
-    uint8_t  reserved_pad[3]{};
+    uint8_t  wifi_rate_scale_pct          = 100u;  // Closed-loop Wi-Fi adaptive rate scale (35..100%)
+    uint8_t  wifi_link_grade              = 0u;    // 0 = Clean, 1 = FEC Active, 2 = Adaptive Trim
+    uint8_t  reserved_pad0                = 0u;
     int16_t  audio_peak_dbfs_x10          = -1200; // -120.0 .. 0.0 dBFS * 10
     int16_t  audio_rms_dbfs_x10           = -1200; // -120.0 .. 0.0 dBFS * 10
 };

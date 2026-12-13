@@ -9,6 +9,7 @@
 #include "ullc/rans4.hpp"
 #include "ullc/types.hpp"
 #include "ullc/udp_transport.hpp"
+#include "ullc/wifi_rate_control.hpp"
 
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -376,6 +377,9 @@ struct UllcIosLiveTransmitter::Impl {
     uint64_t                  last_ctrl_rx_ns       = 0ull;
     uint64_t                  last_clean_ack_ns     = 0ull;
     uint64_t                  last_forced_anchor_ns = 0ull;
+    WifiClosedLoopRateController wifi_rc{};
+    std::atomic<uint8_t>      wifi_scale_pct{100u};
+    std::atomic<uint8_t>      wifi_link_grade{0u};
 
     // Stats & telemetry
     mutable std::mutex        stats_mu;
@@ -742,7 +746,10 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         impl_->last_ctrl_rx_ns       = 0ull;
         impl_->last_clean_ack_ns     = now_ns;
         impl_->last_forced_anchor_ns = now_ns;
+        impl_->wifi_rc.reset();
     }
+    impl_->wifi_scale_pct.store(100u, std::memory_order_relaxed);
+    impl_->wifi_link_grade.store(0u, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> slk(impl_->stats_mu);
         impl_->stats                 = IosLiveTxStats{};
@@ -834,7 +841,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         init_done.store(true, std::memory_order_release);
 
         auto send_ulhi_beacon = [&](uint16_t hold_us, uint8_t slot_byte, uint8_t fid_lsb, uint64_t ts_ns) {
-            uint8_t hello[30]{};
+            uint8_t hello[32]{};
             hello[0]  = 0x55u; hello[1] = 0x4Cu; hello[2] = 0x48u; hello[3] = 0x49u; // "ULHI"
             hello[4]  = uint8_t(impl_->cfg.stream_id);
             hello[5]  = uint8_t(impl_->cfg.stream_id >> 8u);
@@ -854,6 +861,8 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                     hello[20u + s * 2u + 1u] = static_cast<uint8_t>((h16 >> 8u) & 0xFFu);
                 }
             }
+            hello[30] = impl_->wifi_scale_pct.load(std::memory_order_relaxed);
+            hello[31] = impl_->wifi_link_grade.load(std::memory_order_relaxed);
             // Send on both `fd_cs6` (`VO`) and `fd_cs4` (`VI`) so receiver sees `canonical_ctrl_port` + `dst_slot` immediately!
             (void)tx.send_one(hello, sizeof(hello), 48u);
             (void)tx.send_one(hello, sizeof(hello), 32u);
@@ -1000,6 +1009,9 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                     }
                     clean_slots = static_cast<uint8_t>(impl_->slot_bank.count_clean_confirmed_slots());
                     pinned_idx  = static_cast<int8_t>(impl_->slot_bank.pinned_clean_slot());
+                    impl_->wifi_rc.on_feedback(fb, exp_sbs, now_rx);
+                    impl_->wifi_scale_pct.store(impl_->wifi_rc.scale_pct(), std::memory_order_relaxed);
+                    impl_->wifi_link_grade.store(impl_->wifi_rc.link_grade(), std::memory_order_relaxed);
                 }
 
                 std::lock_guard<std::mutex> slk(impl_->stats_mu);
@@ -1225,29 +1237,43 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 }
             }
 
-            // Effective target bitrate (Tally-aware + soft `-28%` step-down under `.serious`/`.critical` thermal state)
-            const bool auto_br     = impl_->auto_tally_bitrate.load(std::memory_order_relaxed);
-            uint32_t   eff_kbps    = (auto_br && tally_air == 0u)
-                                         ? impl_->preview_kbps.load(std::memory_order_relaxed)
-                                         : impl_->on_air_kbps.load(std::memory_order_relaxed);
-            if (therm_sev) {
-                eff_kbps = std::max(6000u, (eff_kbps * 72u) / 100u);
+            // Effective target bitrate (Tally-aware + thermal step-down + closed-loop Wi-Fi adaptive rate control)
+            const bool     auto_br   = impl_->auto_tally_bitrate.load(std::memory_order_relaxed);
+            const uint32_t base_kbps = (auto_br && tally_air == 0u)
+                                           ? impl_->preview_kbps.load(std::memory_order_relaxed)
+                                           : impl_->on_air_kbps.load(std::memory_order_relaxed);
+            uint32_t eff_kbps = base_kbps;
+            double   wifi_scale_cur = 1.0;
+            {
+                std::lock_guard<std::mutex> blk(impl_->bank_mu);
+                wifi_scale_cur = impl_->wifi_rc.scale();
+                eff_kbps       = impl_->wifi_rc.effective_kbps(base_kbps, therm_sev ? 0.72 : 1.0);
             }
             const uint32_t cfg_fps = std::clamp(impl_->target_fps.load(std::memory_order_relaxed), 15u, 60u);
             const uint32_t eff_fps = (tally_air == 0u && impl_->cfg.preview_half_cadence && cfg_fps > 30u) ? 30u : cfg_fps;
             const uint32_t target_frame_bytes = std::max(2500u, (eff_kbps * 1000u) / (eff_fps * 8u));
             const int      rc_idx             = (tally_air != 0u) ? 1 : 0;
             EwRlcConfig dyn_ios_fec = (tally_air != 0u) ? on_air_fec_cfg : preview_fec_cfg;
-            if (eff_kbps <= 15000u) {
+            dyn_ios_fec.w0_u0_window_pkts    = 32u;
+            dyn_ios_fec.w01_u0u1_window_pkts = 128u;
+            if (eff_kbps <= 10000u) {
                 dyn_ios_fec.u0_parities_per_batch   = 0u;
-                dyn_ios_fec.u01_period_batches      = 8u;
-                dyn_ios_fec.tail_flush_u0_parities  = 1u;
-                dyn_ios_fec.tail_flush_u01_parities = 1u;
-            } else if (eff_kbps <= 25000u) {
+                dyn_ios_fec.u01_period_batches      = 0u;
+                dyn_ios_fec.tail_flush_u0_parities  = (tally_air != 0u) ? 1u : 0u;
+                dyn_ios_fec.tail_flush_u01_parities = (tally_air != 0u) ? 2u : 1u;
+            } else if (eff_kbps <= 18000u) {
                 dyn_ios_fec.u0_parities_per_batch   = 0u;
-                dyn_ios_fec.u01_period_batches      = 4u;
+                dyn_ios_fec.u01_period_batches      = 0u;
                 dyn_ios_fec.tail_flush_u0_parities  = 1u;
-                dyn_ios_fec.tail_flush_u01_parities = 2u;
+                dyn_ios_fec.tail_flush_u01_parities = (tally_air != 0u) ? 2u : 1u;
+            } else if (eff_kbps <= 28000u) {
+                dyn_ios_fec.u0_parities_per_batch   = 0u;
+                dyn_ios_fec.u01_period_batches      = 2u;
+                dyn_ios_fec.tail_flush_u0_parities  = 1u;
+                dyn_ios_fec.tail_flush_u01_parities = (tally_air != 0u) ? 3u : 2u;
+            } else if (tally_air != 0u) {
+                dyn_ios_fec.tail_flush_u01_parities =
+                    std::max<uint8_t>(dyn_ios_fec.tail_flush_u01_parities, is_anchor ? 4u : 3u);
             }
             fec_enc.set_config(dyn_ios_fec);
             if (fec_profile_air != tally_air) {
@@ -1260,24 +1286,24 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 if (dq4_sat_frames >= 3u) preview_l2_cut = true;
                 else if (last_solved_dq4 != 0u && last_solved_dq4 <= 384u) preview_l2_cut = false;
             }
-            const double anchor_boost = is_anchor ? 1.25 : 1.00;
+            const double anchor_boost = is_anchor ? ((wifi_scale_cur < 0.92) ? 1.08 : 1.25) : 1.00;
             const uint32_t solver_frame_bytes = static_cast<uint32_t>(
                 std::clamp(double(target_frame_bytes) * anchor_boost * rc_corr[rc_idx], 4000.0, 400000.0));
 
-            // On 4-socket Darwin WMM (`BE/BK/VI/VO`), `U2` (`L2`) rides unprotected `NET_SERVICE_TYPE_BE` (`CS0`)
-            // while `U0+U1` ride `NET_SERVICE_TYPE_VI` (`CS4`). Keeping `ref_excludes_l2 = true` (`T14`) renders 100%
-            // of received `L2` high-frequency detail on display (`u_disp_luma`) while guaranteeing 0-LSB reference slot
-            // parity (`Metal == RX 570 HLSL`) and 0 Dirty SBs even when Wi-Fi EDCA reorders `AC_BE` behind `AC_VI`!
-            // Mandatory capacity pacing: ~8x the target bitrate (160..400 Mbit/s) spreads a frame over ~2 ms on the wire.
+            // ULLC High-Efficiency ("LU13") profile on Apple Metal TX:
+            //  - All ON-AIR packets (`U0+U1+U2`) & proactive EW-RLC repairs ride `FlatCs4` (`NET_SERVICE_TYPE_VI`) in FIFO order.
+            //  - Stores L2 high-frequency detail in reference slots (`ref_excl_l2 = false`) when ON AIR under full-layer
+            //    (`U0+U1+U2`) EW-RLC FEC protection -> progressive 45+ dB static locking with `bS == 0` Deblock8x8 gate!
+            //  - Eliminates blind 2-row forced Intra sweep (causal `FeedbackCtV2` slot bank has 0 LSB drift; saves ~3.0 Mbps!).
             pacer.set_estimated_capacity_bps(
-                std::clamp<uint64_t>(uint64_t(eff_kbps) * 8000ULL, 160'000'000ULL, 400'000'000ULL));
-            const bool ref_excl_l2 = true;
+                std::clamp<uint64_t>(uint64_t(eff_kbps) * 8000ULL, 96'000'000ULL, 400'000'000ULL));
+            const bool he_active   = true;
+            const bool ref_excl_l2 = (!he_active) || (tally_air == 0u) || therm_sev;
 
-            // Rolling-Intra clean wave (2 SB rows = 32 px per frame when not whip-panning, 0 IDR spikes!)
             int32_t intra_r0    = -1;
             int32_t intra_r1    = -1;
             int32_t eff_y_clean = -1;
-            if (!is_anchor && can_lock_anchor) {
+            if (!he_active && !is_anchor && can_lock_anchor) {
                 const int sb_rows = int(aligned_h / 16u);
                 intra_r0       = rolling_wave_y;
                 intra_r1       = std::min(sb_rows, rolling_wave_y + 2);
@@ -1285,10 +1311,12 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 rolling_wave_y = (intra_r1 >= sb_rows) ? 0 : intra_r1;
             }
 
+            const bool drop_l2 = ref_excl_l2 && (therm_sev || (tally_air == 0u && preview_l2_cut));
             const uint8_t pkt_flags = (is_anchor ? kAlfInFlagAnchor : 0u)
+                                    | (he_active ? kAlfInFlagHighEfficiency : 0u)
                                     | (ref_excl_l2 ? kAlfInFlagRefExcludesL2 : 0u)
                                     | ((tally_air == 0u) ? kAlfInFlagPreviewOffAir : 0u)
-                                    | ((preview_l2_cut && ref_excl_l2) ? kAlfInFlagDropL2 : 0u);
+                                    | (drop_l2 ? kAlfInFlagDropL2 : 0u);
 
             const uint32_t hold_us = (tally_air != 0u)
                                          ? 0u
@@ -1363,6 +1391,8 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             min.temporal_dist_frames   = temp_dist;
             min.is_anchor_frame        = is_anchor;
             min.ref_excludes_l2        = ref_excl_l2;
+            min.high_efficiency        = he_active;
+            min.temporal_denoise       = he_active && !therm_sev;
             min.force_thermal_q8_probe = q8_probe;
             min.intra_row_begin        = intra_r0;
             min.intra_row_end          = intra_r1;
@@ -1372,56 +1402,112 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             min.batch_seed_dx_px       = seed_dx_px;
             min.batch_seed_dy_px       = seed_dy_px;
 
-            // Subframe Batch 0 immediate NEON `rans4` + UDP dispatch while `cb1b` runs Batches 1..7 + Recon on GPU!
-            min.on_batch0_ready = [&](std::span<const QuantizedSuperblock> b0_sbs, uint16_t solved_dq4) {
-                const uint64_t r0 = ios_host_time_ns();
-                batch_pkts[0].clear();
-                const int16_t wire_eff_y = pack_alf_eff_y_and_dst_slot(
-                    static_cast<int16_t>(eff_y_clean), static_cast<uint8_t>(dst_slot));
-                encode_batch_rans4_alf(b0_sbs, frame_id, 0u, 0u, solved_dq4,
-                                       wire_eff_y, pkt_flags, 8u, batch_pkts[0]);
-                rans_ns_accum += (ios_host_time_ns() - r0);
-
-                if (hold_us > 0u) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(hold_us));
+            // Adaptive ALF slice coalescing across 6..65 Mbps (parity with Android Vulkan TX):
+            //   <= 15 Mbps : 1 full-frame coalesced slice (batch_id=7) -> fills ~1168 B MTU, eliminates fragment overhead!
+            //   16..28 Mbps: 2 slices (Batch 0 on cb1a + coalesced Batches 1..7 on cb1b with batch_id=7)
+            //   29..42 Mbps: 4 slices (Batch 0 on cb1a + 3 equal coalesced slices {2, 4, 7} on cb1b)
+            //   >  42 Mbps : 8 subframe slices (batch_ids {0..7})
+            const uint16_t batch_stride  = is_720p ? 240u : 540u;
+            const uint16_t last_cnt      = is_720p ? 120u : 300u;
+            const uint16_t total_sbs_u16 = is_720p ? 1800u : 4080u;
+            struct CoalescedSlice { uint8_t bid; uint16_t sb0; uint16_t cnt; };
+            CoalescedSlice rest_slices[7]{};
+            int n_rest_slices = 0;
+            const bool single_coalesced_slice = (eff_kbps <= 15000u);
+            if (!single_coalesced_slice) {
+                if (eff_kbps <= 28000u) {
+                    rest_slices[0] = {7u, batch_stride, static_cast<uint16_t>(total_sbs_u16 - batch_stride)};
+                    n_rest_slices  = 1;
+                } else if (eff_kbps <= 42000u) {
+                    const uint16_t rem = static_cast<uint16_t>(total_sbs_u16 - batch_stride);
+                    const uint16_t r3  = static_cast<uint16_t>(rem / 3u);
+                    rest_slices[0] = {2u, batch_stride,                             r3};
+                    rest_slices[1] = {4u, static_cast<uint16_t>(batch_stride + r3), r3};
+                    rest_slices[2] = {7u, static_cast<uint16_t>(batch_stride + r3 * 2u),
+                                      static_cast<uint16_t>(total_sbs_u16 - (batch_stride + r3 * 2u))};
+                    n_rest_slices  = 3;
+                } else {
+                    for (int b = 1; b < 8; ++b) {
+                        rest_slices[b - 1] = {static_cast<uint8_t>(b),
+                                              static_cast<uint16_t>(b * batch_stride),
+                                              (b == 7) ? last_cnt : batch_stride};
+                    }
+                    n_rest_slices = 7;
                 }
-                t_send_echo_ns = ios_host_time_ns();
-                send_ulhi_beacon(static_cast<uint16_t>(hold_us),
-                                 static_cast<uint8_t>(0x80u | (uint32_t(dst_slot) & 0x07u)),
-                                 static_cast<uint8_t>(frame_id & 0xFFu),
-                                 t_send_echo_ns);
-                transmit_encoded_batch(0u, batch_pkts[0]);
-            };
 
-            // Subframe Batches 1..7 immediate 3-thread NEON `rans4` + UDP dispatch in parallel while `cb1c` (`k7`) runs on GPU!
-            const uint16_t batch_stride = is_720p ? 240u : 540u;
-            const uint16_t last_cnt     = is_720p ? 120u : 300u;
+                // Subframe Batch 0 immediate NEON `rans4` + UDP dispatch while `cb1b` runs Batches 1..7 + Recon on GPU!
+                min.on_batch0_ready = [&](std::span<const QuantizedSuperblock> b0_sbs, uint16_t solved_dq4) {
+                    const uint64_t r0 = ios_host_time_ns();
+                    batch_pkts[0].clear();
+                    const int16_t wire_eff_y = pack_alf_eff_y_and_dst_slot(
+                        static_cast<int16_t>(eff_y_clean), static_cast<uint8_t>(dst_slot));
+                    encode_batch_rans4_alf(b0_sbs, frame_id, 0u, 0u, solved_dq4,
+                                           wire_eff_y, pkt_flags, 8u, batch_pkts[0]);
+                    rans_ns_accum += (ios_host_time_ns() - r0);
+
+                    if (hold_us > 0u) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(hold_us));
+                    }
+                    t_send_echo_ns = ios_host_time_ns();
+                    send_ulhi_beacon(static_cast<uint16_t>(hold_us),
+                                     static_cast<uint8_t>(0x80u | (uint32_t(dst_slot) & 0x07u)),
+                                     static_cast<uint8_t>(frame_id & 0xFFu),
+                                     t_send_echo_ns);
+                    transmit_encoded_batch(0u, batch_pkts[0]);
+                };
+            }
+
+            // Subframe Batches 1..7 (or full coalesced frame at <= 15 Mbps) immediate NEON `rans4` + UDP dispatch while `k7` runs!
             min.on_rest_ready = [&](std::span<const QuantizedSuperblock> full_sbs, uint16_t solved_dq4) {
                 const uint64_t r1 = ios_host_time_ns();
-                rans_pool.run_3way([&](int wid) {
-                    const int b_start = (wid == 0) ? 1 : ((wid == 1) ? 3 : 5);
-                    const int b_end   = (wid == 0) ? 3 : ((wid == 1) ? 5 : 8);
-                    for (int b = b_start; b < b_end; ++b) {
-                        const uint16_t sb0 = static_cast<uint16_t>(b * batch_stride);
-                        const uint16_t cnt = (b == 7) ? last_cnt : batch_stride;
-                        batch_pkts[size_t(b)].clear();
-                        const int16_t wire_eff_y = pack_alf_eff_y_and_dst_slot(
-                            static_cast<int16_t>(eff_y_clean), static_cast<uint8_t>(dst_slot));
-                        encode_batch_rans4_alf({&full_sbs[sb0], cnt}, frame_id, static_cast<uint8_t>(b), sb0,
-                                               solved_dq4, wire_eff_y, pkt_flags, 8u,
-                                               batch_pkts[size_t(b)]);
+                const int16_t wire_eff_y = pack_alf_eff_y_and_dst_slot(
+                    static_cast<int16_t>(eff_y_clean), static_cast<uint8_t>(dst_slot));
+                if (single_coalesced_slice) {
+                    batch_pkts[7].clear();
+                    encode_batch_rans4_alf(full_sbs, frame_id, 7u, 0u, solved_dq4,
+                                           wire_eff_y, pkt_flags, 8u, batch_pkts[7]);
+                    rans_ns_accum += (ios_host_time_ns() - r1);
+
+                    if (hold_us > 0u) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(hold_us));
                     }
-                });
+                    t_send_echo_ns = ios_host_time_ns();
+                    send_ulhi_beacon(static_cast<uint16_t>(hold_us),
+                                     static_cast<uint8_t>(0x80u | (uint32_t(dst_slot) & 0x07u)),
+                                     static_cast<uint8_t>(frame_id & 0xFFu),
+                                     t_send_echo_ns);
+                    transmit_encoded_batch(7u, batch_pkts[7]);
+                    return;
+                }
+
+                if (n_rest_slices == 1) {
+                    const auto& sl = rest_slices[0];
+                    batch_pkts[sl.bid].clear();
+                    encode_batch_rans4_alf({&full_sbs[sl.sb0], sl.cnt}, frame_id, sl.bid, sl.sb0,
+                                           solved_dq4, wire_eff_y, pkt_flags, 8u, batch_pkts[sl.bid]);
+                } else {
+                    rans_pool.run_3way([&](int wid) {
+                        const int s0 = (wid * n_rest_slices) / 3;
+                        const int s1 = ((wid + 1) * n_rest_slices) / 3;
+                        for (int s = s0; s < s1; ++s) {
+                            const auto& sl = rest_slices[s];
+                            batch_pkts[sl.bid].clear();
+                            encode_batch_rans4_alf({&full_sbs[sl.sb0], sl.cnt}, frame_id, sl.bid, sl.sb0,
+                                                   solved_dq4, wire_eff_y, pkt_flags, 8u, batch_pkts[sl.bid]);
+                        }
+                    });
+                }
                 rans_ns_accum += (ios_host_time_ns() - r1);
 
-                for (uint8_t b = 1u; b < 8u; ++b) {
-                    if (b == 4u) {
+                for (int s = 0; s < n_rest_slices; ++s) {
+                    const uint8_t bid = rest_slices[s].bid;
+                    if (bid == 4u) {
                         send_ulhi_beacon(static_cast<uint16_t>(hold_us),
                                          static_cast<uint8_t>(0x80u | (uint32_t(dst_slot) & 0x07u)),
                                          static_cast<uint8_t>(frame_id & 0xFFu),
                                          t_send_echo_ns);
                     }
-                    transmit_encoded_batch(b, batch_pkts[b]); // paced per datagram by `paced_send`
+                    transmit_encoded_batch(bid, batch_pkts[bid]); // paced per datagram by `paced_send`
                 }
             };
 

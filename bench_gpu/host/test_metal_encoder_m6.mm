@@ -31,9 +31,22 @@ int main(int argc, char** argv) {
     // report SKIP (ctest code 77) there; T30/T34 parity is enforced on Apple silicon Macs and the iPhone selftest.
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (dev == nil || ![dev supportsFamily:MTLGPUFamilyApple7]) {
-            std::printf("[SKIP] T30/T34: Metal device '%s' lacks MTLGPUFamilyApple7.\n",
-                        dev ? dev.name.UTF8String : "none");
+        if (dev == nil) {
+            std::printf("[SKIP] T30/T34: no Metal device present in VM.\n");
+            return 77;
+        }
+        if (![dev supportsFamily:MTLGPUFamilyApple7]) {
+            // Hosted Intel macOS VMs expose "Apple Paravirtual device" (no Apple7 32-wide simdgroup).
+            // Still compile the full MSL 2.4 shader module and all 13 PSOs via UllcMetalEncoder::init()!
+            ullc::UllcMetalEncoder smoke_enc;
+            if (!smoke_enc.init(1920u, 1080u, shader_override)) {
+                std::fprintf(stderr, "[FAIL] UllcMetalEncoder::init (MSL 2.4 shader / PSO compile) failed on '%s'.\n",
+                             dev.name.UTF8String);
+                return 1;
+            }
+            smoke_enc.shutdown();
+            std::printf("[SKIP] T30/T34 execution: Metal device '%s' compiled all 13 MSL 2.4 PSOs cleanly, lacks MTLGPUFamilyApple7.\n",
+                        dev.name.UTF8String);
             return 77;
         }
     }

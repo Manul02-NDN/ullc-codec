@@ -79,6 +79,20 @@ struct UllcMetalReconParams {
     uint4 pos_of_rank[4];
 };
 
+// ULLC High-Efficiency ("LU13") pure-integer mode flags & helpers (0 float, 0 LSB parity with Vulkan & ullc_normative)
+constant uint kMslAnaFlagHe          = 1u; // u.pad0 bit 0
+constant uint kMslAnaFlagExclL2      = 2u; // u.pad0 bit 1
+constant uint kMslAnaFlagDenoiseSeed = 4u; // u.pad0 bit 2
+constant uint kMslReconFlagHe        = 4u; // g.use_single_step bit 2
+
+inline uint aq_scale_q8_msl(uint cls) {
+    return (cls == 1u) ? 176u : ((cls == 2u) ? 216u : ((cls == 3u) ? 336u : 256u));
+}
+
+inline uint aq_inv_scale_q8_msl(uint cls) {
+    return (cls == 1u) ? 372u : ((cls == 2u) ? 303u : ((cls == 3u) ? 195u : 256u));
+}
+
 // ------------------------------------------------------------------------------
 // Strictly isolated 16-lane cluster reductions inside 32-wide Apple `simdgroup`
 // Masks {1, 2, 4, 8} NEVER cross the boundary between lanes [0..15] and [16..31]!
@@ -129,6 +143,15 @@ inline int clamp_i32_msl(int v, int lo, int hi) {
 
 inline uchar clamp_u8_msl(int v) {
     return uchar((v < 0) ? 0 : ((v > 255) ? 255 : v));
+}
+
+inline int intra_planar_y_msl(int lx, int ly, uint w0) {
+    int tl = int(w0 & 0x7Fu) << 1;
+    int tr = int((w0 >> 8u) & 0x7Fu) << 1;
+    int bl = int((w0 >> 16u) & 0x7Fu) << 1;
+    int br = int((w0 >> 24u) & 0x7Fu) << 1;
+    return clamp_i32_msl(((32 - lx) * (16 - ly) * tl + lx * (16 - ly) * tr +
+                          (32 - lx) * ly * bl + lx * ly * br + 256) >> 9, 0, 255);
 }
 
 // Overflow-free 32-bit identity for 64-bit `dequantize_centroid_q4` (`0` overflow for all int16 q & uint16 dq4!)
@@ -252,6 +275,82 @@ kernel void k0_unpack_420f_to_planar_1088(
             cur_cr_w[gid.y * uv_words_w + gid.x] = cr_pack;
         }
     }
+}
+
+// ==============================================================================
+// Stage k0b: `k0b_temporal_clean_planar` ("LU13" Motion-Adaptive Temporal Sensor Denoiser)
+//   In-place integer temporal noise filter on planar Y/Cb/Cr words against persistent
+//   `prev_raw_*` buffers. 100% bypasses real motion/contrast edges -> zero trails!
+// ==============================================================================
+kernel void k0b_temporal_clean_planar(
+    device uint*                        cur_y_w    [[buffer(0)]],
+    device uint*                        cur_cb_w   [[buffer(1)]],
+    device uint*                        cur_cr_w   [[buffer(2)]],
+    device uint*                        prev_y_w   [[buffer(3)]],
+    device uint*                        prev_cb_w  [[buffer(4)]],
+    device uint*                        prev_cr_w  [[buffer(5)]],
+    constant UllcMetalAnalysisParams&   u          [[buffer(6)]],
+    uint                                gid        [[thread_position_in_grid]])
+{
+    uint luma_words = (u.width * u.height) >> 2u;
+    uint uv_words   = luma_words >> 2u;
+    uint tot_words  = luma_words + 2u * uv_words;
+    if (gid >= tot_words) return;
+
+    bool is_luma = (gid < luma_words);
+    device uint* cur_p  = is_luma ? cur_y_w  : ((gid < luma_words + uv_words) ? cur_cb_w  : cur_cr_w);
+    device uint* prev_p = is_luma ? prev_y_w : ((gid < luma_words + uv_words) ? prev_cb_w : prev_cr_w);
+    uint widx = is_luma ? gid : ((gid < luma_words + uv_words) ? (gid - luma_words) : (gid - luma_words - uv_words));
+
+    uint cw = cur_p[widx];
+    if ((u.pad0 & kMslAnaFlagDenoiseSeed) != 0u) {
+        prev_p[widx] = cw;
+        return;
+    }
+
+    uint pw = prev_p[widx];
+    if (cw == pw) return;
+
+    int c0 = int(cw & 0xFFu),         c1 = int((cw >> 8u) & 0xFFu);
+    int c2 = int((cw >> 16u) & 0xFFu), c3 = int((cw >> 24u) & 0xFFu);
+    int p0 = int(pw & 0xFFu),         p1 = int((pw >> 8u) & 0xFFu);
+    int p2 = int((pw >> 16u) & 0xFFu), p3 = int((pw >> 24u) & 0xFFu);
+
+    int d0 = abs(c0 - p0), d1 = abs(c1 - p1), d2 = abs(c2 - p2), d3 = abs(c3 - p3);
+    int d_word = d0 + d1 + d2 + d3;
+
+    int4 ca = int4(c0, c1, c2, c3);
+    int4 pa = int4(p0, p1, p2, p3);
+    int4 da = int4(d0, d1, d2, d3);
+    uint out_w = 0u;
+
+    if (is_luma) {
+        for (uint i = 0u; i < 4u; ++i) {
+            int c = ca[i], p = pa[i], d = da[i];
+            int t = (c < 48) ? 4 : ((c < 184) ? 3 : 2);
+            int o = c;
+            if (d <= t && d_word <= 3 * t) {
+                o = (c * 3 + p * 5 + 4) >> 3;
+            } else if (d <= 2 * t && d_word <= 5 * t) {
+                o = (c * 6 + p * 2 + 4) >> 3;
+            }
+            out_w |= uint(clamp_u8_msl(o)) << (i * 8u);
+        }
+    } else {
+        for (uint i = 0u; i < 4u; ++i) {
+            int c = ca[i], p = pa[i], d = da[i];
+            int o = c;
+            if (d <= 4 && d_word <= 12) {
+                o = (c * 2 + p * 6 + 4) >> 3;
+            } else if (d <= 7 && d_word <= 18) {
+                o = (c * 5 + p * 3 + 4) >> 3;
+            }
+            out_w |= uint(clamp_u8_msl(o)) << (i * 8u);
+        }
+    }
+
+    cur_p[widx]  = out_w;
+    prev_p[widx] = out_w;
 }
 
 // ==============================================================================
@@ -522,6 +621,10 @@ kernel void k2_me_fine(
     device int*                         mv_scratch [[buffer(2)]],
     device int4*                        sb_meta    [[buffer(3)]],
     constant UllcMetalAnalysisParams&   u          [[buffer(4)]],
+    device const uchar*                 cur_cb     [[buffer(5)]],
+    device const uchar*                 cur_cr     [[buffer(6)]],
+    device const uchar*                 slot_cb    [[buffer(7)]],
+    device const uchar*                 slot_cr    [[buffer(8)]],
     uint                                sb_idx     [[threadgroup_position_in_grid]],
     uint                                tid        [[thread_index_in_threadgroup]])
 {
@@ -529,10 +632,97 @@ kernel void k2_me_fine(
 
     int  W          = int(u.width);
     int  H          = int(u.height);
+    int  CW         = W >> 1;
+    int  CH         = H >> 1;
     int  sbx        = int(sb_idx % u.sb_cols);
     int  sby        = int(sb_idx / u.sb_cols);
     uint mv16_cols  = u.sb_cols * 2u;
     uint mv16_base  = u.total_sb;
+    int  x0_sb      = sbx * 32;
+    int  y0_sb      = sby * 16;
+
+    const bool he   = (u.pad0 & kMslAnaFlagHe) != 0u;
+    uint planar_w0  = 0x40404040u;
+    uint planar_w1  = 0x00004040u;
+    uint he_aq_cls  = 0u;
+
+    threadgroup atomic_uint s_he_sum_y;
+    threadgroup atomic_uint s_he_max_grad;
+    threadgroup atomic_uint s_he_sum_grad;
+    threadgroup atomic_uint s_he_corners[4];
+    threadgroup atomic_uint s_he_sum_uv[2];
+    threadgroup atomic_uint s_he_cost_y;
+    threadgroup atomic_uint s_he_cost_ia_y;
+    threadgroup atomic_uint s_he_cost_uv;
+    threadgroup atomic_uint s_he_cost_ia_uv;
+
+    if (he) {
+        if (tid == 0u) {
+            atomic_store_explicit(&s_he_sum_y,    0u, memory_order_relaxed);
+            atomic_store_explicit(&s_he_max_grad, 0u, memory_order_relaxed);
+            atomic_store_explicit(&s_he_sum_grad, 0u, memory_order_relaxed);
+            atomic_store_explicit(&s_he_sum_uv[0], 0u, memory_order_relaxed);
+            atomic_store_explicit(&s_he_sum_uv[1], 0u, memory_order_relaxed);
+        }
+        if (tid < 4u) {
+            atomic_store_explicit(&s_he_corners[tid], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int   r16  = int(tid >> 2u);
+        int   c8   = int(tid & 3u) * 8;
+        uint2 wy   = *reinterpret_cast<device const uint2*>(cur_y + uint((y0_sb + r16) * W + x0_sb + c8));
+        int p0 = int(wy.x & 0xFFu),         p1 = int((wy.x >> 8u) & 0xFFu);
+        int p2 = int((wy.x >> 16u) & 0xFFu), p3 = int((wy.x >> 24u) & 0xFFu);
+        int p4 = int(wy.y & 0xFFu),         p5 = int((wy.y >> 8u) & 0xFFu);
+        int p6 = int((wy.y >> 16u) & 0xFFu), p7 = int((wy.y >> 24u) & 0xFFu);
+        uint sum8 = uint(p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7);
+        atomic_fetch_add_explicit(&s_he_sum_y, sum8, memory_order_relaxed);
+
+        if (r16 < 4  && c8 == 0)  atomic_fetch_add_explicit(&s_he_corners[0], uint(p0 + p1 + p2 + p3), memory_order_relaxed);
+        if (r16 < 4  && c8 == 24) atomic_fetch_add_explicit(&s_he_corners[1], uint(p4 + p5 + p6 + p7), memory_order_relaxed);
+        if (r16 >= 12 && c8 == 0)  atomic_fetch_add_explicit(&s_he_corners[2], uint(p0 + p1 + p2 + p3), memory_order_relaxed);
+        if (r16 >= 12 && c8 == 24) atomic_fetch_add_explicit(&s_he_corners[3], uint(p4 + p5 + p6 + p7), memory_order_relaxed);
+
+        uint d01 = uint(abs(p1 - p0)), d12 = uint(abs(p2 - p1)), d23 = uint(abs(p3 - p2)), d34 = uint(abs(p4 - p3));
+        uint d45 = uint(abs(p5 - p4)), d56 = uint(abs(p6 - p5)), d67 = uint(abs(p7 - p6));
+        uint gmax = max(max(max(d01, d12), max(d23, d34)), max(max(d45, d56), d67));
+        uint gsum = d01 + d12 + d23 + d34 + d45 + d56 + d67;
+        atomic_fetch_max_explicit(&s_he_max_grad, gmax, memory_order_relaxed);
+        atomic_fetch_add_explicit(&s_he_sum_grad, gsum, memory_order_relaxed);
+
+        uint pl  = tid >> 5u;
+        uint ut  = tid & 31u;
+        int  cy  = int(ut >> 2u);
+        int  cx4 = int(ut & 3u) * 4;
+        device const uchar* uv_cur = (pl == 0u) ? cur_cb : cur_cr;
+        uint uvw = *reinterpret_cast<device const uint*>(uv_cur + uint((sby * 8 + cy) * CW + sbx * 16 + cx4));
+        uint uvs = (uvw & 0xFFu) + ((uvw >> 8u) & 0xFFu) + ((uvw >> 16u) & 0xFFu) + (uvw >> 24u);
+        atomic_fetch_add_explicit(&s_he_sum_uv[pl], uvs, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint tl7 = min((atomic_load_explicit(&s_he_corners[0], memory_order_relaxed) + 16u) >> 5u, 127u);
+        uint tr7 = min((atomic_load_explicit(&s_he_corners[1], memory_order_relaxed) + 16u) >> 5u, 127u);
+        uint bl7 = min((atomic_load_explicit(&s_he_corners[2], memory_order_relaxed) + 16u) >> 5u, 127u);
+        uint br7 = min((atomic_load_explicit(&s_he_corners[3], memory_order_relaxed) + 16u) >> 5u, 127u);
+        uint cb7 = min((atomic_load_explicit(&s_he_sum_uv[0],  memory_order_relaxed) + 128u) >> 8u, 127u);
+        uint cr7 = min((atomic_load_explicit(&s_he_sum_uv[1],  memory_order_relaxed) + 128u) >> 8u, 127u);
+        planar_w0 = tl7 | (tr7 << 8u) | (bl7 << 16u) | (br7 << 24u);
+        planar_w1 = cb7 | (cr7 << 8u);
+
+        uint mean_y   = (atomic_load_explicit(&s_he_sum_y, memory_order_relaxed) + 256u) >> 9u;
+        uint max_grad = atomic_load_explicit(&s_he_max_grad, memory_order_relaxed);
+        uint avg_grad = atomic_load_explicit(&s_he_sum_grad, memory_order_relaxed) >> 6u;
+        if (max_grad >= 40u && avg_grad <= 160u) {
+            he_aq_cls = 1u;
+        } else if (mean_y >= 36u && mean_y <= 216u && avg_grad <= 220u) {
+            he_aq_cls = 2u;
+        } else if ((mean_y < 24u && max_grad < 28u) || avg_grad > 380u) {
+            he_aq_cls = 3u;
+        } else {
+            he_aq_cls = 0u;
+        }
+    }
 
     bool force_intra = (u.is_anchor_frame != 0u) ||
                        (u.intra_row_begin >= 0 && sby >= u.intra_row_begin && sby < u.intra_row_end);
@@ -543,7 +733,12 @@ kernel void k2_me_fine(
         if (tid == 0u) {
             mv_scratch[sb_idx] = 0;
             uint flg = 1u | ((u.gmc_identity != 0u) ? 4u : 0u);
-            sb_meta[sb_idx] = int4(0, 0, int(flg), 0);
+            if (he) {
+                flg |= ((he_aq_cls & 3u) << 16u) | (1u << 18u);
+                sb_meta[sb_idx] = int4(int(planar_w0), int(planar_w1), int(flg), 0);
+            } else {
+                sb_meta[sb_idx] = int4(0, 0, int(flg), 0);
+            }
         }
         return;
     }
@@ -555,8 +750,6 @@ kernel void k2_me_fine(
     threadgroup int2 s_subpel8[8];
     threadgroup int  s_final_mv[2];
 
-    int  x0_sb    = sbx * 32;
-    int  y0_sb    = sby * 16;
     int  cmv      = mv_scratch[sb_idx];
     int  cvx      = unpack_lo_i16_msl(cmv);
     int  cvy      = unpack_hi_i16_msl(cmv);
@@ -682,12 +875,84 @@ kernel void k2_me_fine(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (!he) {
+        if (tid == 0u) {
+            int vx0 = unpack_lo_i16_msl(s_final_mv[0]), vy0 = unpack_hi_i16_msl(s_final_mv[0]);
+            int vx1 = unpack_lo_i16_msl(s_final_mv[1]), vy1 = unpack_hi_i16_msl(s_final_mv[1]);
+            mv_scratch[sb_idx] = int(pack_i16_pair_msl((vx0 + vx1) >> 3, (vy0 + vy1) >> 3));
+            uint flg = ((u.gmc_identity != 0u) ? 4u : 0u) | ((u.ref_slot & 7u) << 8u);
+            sb_meta[sb_idx] = int4(s_final_mv[0], s_final_mv[1], int(flg), 0);
+        }
+        return;
+    }
+
+    // "LU13" Conservative occlusion-only chroma-aware Intra/Inter decision
     if (tid == 0u) {
-        int vx0 = unpack_lo_i16_msl(s_final_mv[0]), vy0 = unpack_hi_i16_msl(s_final_mv[0]);
-        int vx1 = unpack_lo_i16_msl(s_final_mv[1]), vy1 = unpack_hi_i16_msl(s_final_mv[1]);
-        mv_scratch[sb_idx] = int(pack_i16_pair_msl((vx0 + vx1) >> 3, (vy0 + vy1) >> 3));
-        uint flg = ((u.gmc_identity != 0u) ? 4u : 0u) | ((u.ref_slot & 7u) << 8u);
-        sb_meta[sb_idx] = int4(s_final_mv[0], s_final_mv[1], int(flg), 0);
+        atomic_store_explicit(&s_he_cost_y,     0u, memory_order_relaxed);
+        atomic_store_explicit(&s_he_cost_ia_y,  0u, memory_order_relaxed);
+        atomic_store_explicit(&s_he_cost_uv,    0u, memory_order_relaxed);
+        atomic_store_explicit(&s_he_cost_ia_uv, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int fvx0 = unpack_lo_i16_msl(s_final_mv[0]), fvy0 = unpack_hi_i16_msl(s_final_mv[0]);
+    int fvx1 = unpack_lo_i16_msl(s_final_mv[1]), fvy1 = unpack_hi_i16_msl(s_final_mv[1]);
+    if (tid < 32u) {
+        int lx   = int(tid & 7u) * 4;
+        int ly   = int(tid >> 3u) * 4;
+        int vx_q = (lx < 16) ? fvx0 : fvx1;
+        int vy_q = (lx < 16) ? fvy0 : fvy1;
+        int gx   = x0_sb + lx, gy = y0_sb + ly;
+        int cv   = int(cur_y[uint(gy * W + gx)]);
+        int rv   = global_ref_px_k2_msl(slot_y, ref_base, W, H, gx + (vx_q >> 2), gy + (vy_q >> 2));
+        int iv   = intra_planar_y_msl(lx, ly, planar_w0);
+        atomic_fetch_add_explicit(&s_he_cost_y,    uint(abs(cv - rv)), memory_order_relaxed);
+        atomic_fetch_add_explicit(&s_he_cost_ia_y, uint(abs(cv - iv)), memory_order_relaxed);
+    } else {
+        uint ut   = tid - 32u;
+        uint pl   = ut >> 4u;
+        int  ux   = int(ut & 3u) * 4;
+        int  uy   = int((ut >> 2u) & 3u) * 2;
+        int  vx_q = (ux < 8) ? fvx0 : fvx1;
+        int  vy_q = (ux < 8) ? fvy0 : fvy1;
+        int  gx   = sbx * 16 + ux, gy = sby * 8 + uy;
+        uint uv_ref_base = u.ref_slot * uint(CW * CH);
+        device const uchar* cp = (pl == 0u) ? cur_cb  : cur_cr;
+        device const uchar* rp = (pl == 0u) ? slot_cb : slot_cr;
+        int cv = int(cp[uint(gy * CW + gx)]);
+        int rx = clamp_i32_msl(gx + (vx_q >> 3), 0, CW - 1);
+        int ry = clamp_i32_msl(gy + (vy_q >> 3), 0, CH - 1);
+        int rv = int(rp[uv_ref_base + uint(ry * CW + rx)]);
+        int iv = int(((planar_w1 >> (pl * 8u)) & 0x7Fu) << 1u);
+        atomic_fetch_add_explicit(&s_he_cost_uv,    uint(abs(cv - rv)), memory_order_relaxed);
+        atomic_fetch_add_explicit(&s_he_cost_ia_uv, uint(abs(cv - iv)), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint inter_tot = atomic_load_explicit(&s_he_cost_y,    memory_order_relaxed) +
+                     2u * atomic_load_explicit(&s_he_cost_uv,    memory_order_relaxed);
+    uint intra_tot = atomic_load_explicit(&s_he_cost_ia_y, memory_order_relaxed) +
+                     2u * atomic_load_explicit(&s_he_cost_ia_uv, memory_order_relaxed);
+    bool choose_intra = (inter_tot > intra_tot + 384u) && (inter_tot * 4u > intra_tot * 5u);
+
+    if (choose_intra && tid < 2u) {
+        // Zero 16x16 sub-block MV in scratch so neighboring Inter SBs apply normative (0,0) Intra MV guard in k3 OBMC!
+        mv_scratch[mv16_base + uint(sby) * mv16_cols + uint(sbx * 2 + int(tid))] = 0;
+    }
+    if (tid == 0u) {
+        if (choose_intra) {
+            mv_scratch[sb_idx] = 0;
+            uint flg = 1u | ((u.gmc_identity != 0u) ? 4u : 0u) | ((he_aq_cls & 3u) << 16u) | (1u << 18u);
+            sb_meta[sb_idx] = int4(int(planar_w0), int(planar_w1), int(flg), 0);
+        } else {
+            uint aq_inter = he_aq_cls;
+            if (fvx0 == 0 && fvy0 == 0 && fvx1 == 0 && fvy1 == 0 && inter_tot <= 64u) {
+                aq_inter = 0u;
+            }
+            mv_scratch[sb_idx] = int(pack_i16_pair_msl((fvx0 + fvx1) >> 3, (fvy0 + fvy1) >> 3));
+            uint flg = ((u.gmc_identity != 0u) ? 4u : 0u) | ((u.ref_slot & 7u) << 8u) | ((aq_inter & 3u) << 16u);
+            sb_meta[sb_idx] = int4(s_final_mv[0], s_final_mv[1], int(flg), 0);
+        }
     }
 }
 
@@ -1006,8 +1271,12 @@ kernel void k3_obmc_pred(
     const uint ref_uv_base = u.ref_slot * uint(CW * CH);
     const uint base_out    = sb_idx * 384u;
 
-    const uint meta_flags  = uint(sb_meta[sb_idx].z);
+    const int4 meta_v      = sb_meta[sb_idx];
+    const uint meta_flags  = uint(meta_v.z);
     const bool is_intra    = ((meta_flags & 1u) != 0u) || (u.is_anchor_frame != 0u);
+    const bool he_planar   = is_intra && ((u.pad0 & kMslAnaFlagHe) != 0u) && ((meta_flags & (1u << 18u)) != 0u);
+    const uint planar_w0   = he_planar ? uint(meta_v.x) : 0x40404040u;
+    const uint planar_w1   = he_planar ? uint(meta_v.y) : 0x00004040u;
 
     const int  mv16_cols = int(u.sb_cols * 2u);
     const int  mv16_rows = int(u.sb_rows);
@@ -1046,6 +1315,12 @@ kernel void k3_obmc_pred(
             const int  acc  = (256 - (wh + wv)) * pc[i] + wh * pq[i & 3] + wv * pv[i];
             pred8[i] = clamp_i32_msl((acc + 8192) >> 14, 0, 255);
         }
+    } else if (he_planar) {
+        const int lx_base = int(sub) * 16 + c0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            pred8[i] = intra_planar_y_msl(lx_base + i, lr, planar_w0);
+        }
     }
     {
         const uint  y_off = uint(gy * W + gx_sub + c0);
@@ -1075,7 +1350,8 @@ kernel void k3_obmc_pred(
         const int  gyc = sby * 8 + cr;
         device const uchar* ref = (pl == 0u) ? slot_cb : slot_cr;
 
-        int p4[4] = {128, 128, 128, 128};
+        const int uv_intra = he_planar ? int(((planar_w1 >> (pl * 8u)) & 0x7Fu) << 1u) : 128;
+        int p4[4] = {uv_intra, uv_intra, uv_intra, uv_intra};
         if (!is_intra) {
             int s6[4];
             k3_run_s6<4>(s6, ref, ref_uv_base, CW, CH, gxc, gyc, int2(mc.x >> 1, mc.y >> 1));
@@ -1408,6 +1684,9 @@ kernel void k6_quant_batch(
     device const int*                   coeff_packed [[buffer(0)]],
     device int*                         quant_packed [[buffer(1)]],
     constant UllcMetalAnalysisParams&   u            [[buffer(2)]],
+    device const uint*                  cur_y_w      [[buffer(3)]],
+    device int4*                        sb_meta      [[buffer(4)]],
+    device const uint*                  rc_state     [[buffer(5)]],
     uint                                wg           [[threadgroup_position_in_grid]],
     uint                                tid          [[thread_index_in_threadgroup]],
     uint                                hw_lane      [[thread_index_in_simdgroup]])
@@ -1426,45 +1705,132 @@ kernel void k6_quant_batch(
     uint  theta_q16 = u.xi_theta_q16.w;
     uint  lam_y_q4  = u.lambda_y_q4[0].z;
     uint  lam_uv_q4 = u.lambda_uv_q4[0].z;
+    const bool he   = (u.pad0 & kMslAnaFlagHe) != 0u;
 
+    if (!he) {
+        for (uint iter = 0u; iter < 6u; ++iter) {
+            uint g      = iter * 4u + cluster_id;
+            bool is_uv  = (g >= 16u);
+            uint lay    = is_uv ? ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u))
+                                : ((g < 2u)   ? 0u : ((g < 8u)  ? 1u : 2u));
+            bool is_dc  = (g == 0u && r == 0u);
+            bool can_rz = (lay != 0u);
+            uint xi_q16 = (lay == 0u) ? u.xi_theta_q16.x : ((lay == 1u) ? u.xi_theta_q16.y : u.xi_theta_q16.z);
+
+            uint inv_d  = is_uv ? ((lay == 0u) ? ic.x : ((lay == 1u) ? ic.y : ic.z))
+                                : ((lay == 0u) ? (is_dc ? iy.w : iy.x) : ((lay == 1u) ? iy.y : iy.z));
+            uint dq4    = is_uv ? ((lay == 0u) ? dc.x : ((lay == 1u) ? dc.y : dc.z))
+                                : ((lay == 0u) ? (is_dc ? dy.w : dy.x) : ((lay == 1u) ? dy.y : dy.z));
+
+            int  pair   = coeff_packed[base_off + g * 16u + sub_lane];
+            int  c0     = unpack_lo_i16_msl(pair), c1 = unpack_hi_i16_msl(pair);
+            uint m0     = uint(abs(c0)), m1 = uint(abs(c1));
+            uint a0     = (m0 == 0u) ? 0u : min((m0 * inv_d + xi_q16) >> 16u, 32767u);
+            uint a1     = (m1 == 0u) ? 0u : min((m1 * inv_d + xi_q16) >> 16u, 32767u);
+            int  q0     = (c0 < 0) ? -int(a0) : int(a0);
+            int  q1     = (c1 < 0) ? -int(a1) : int(a1);
+
+            uint sum_a  = cluster16_add_u(a0 + a1);
+            int  r0     = dequant_exact_msl(q0, dq4, theta_q16);
+            int  r1     = dequant_exact_msl(q1, dq4, theta_q16);
+            int  gain_shr5 = cluster16_add_i(((r0 * (2 * c0 - r0)) >> 5) + ((r1 * (2 * c1 - r1)) >> 5));
+
+            if (can_rz && sum_a > 0u) {
+                uint lam_q4       = is_uv ? lam_uv_q4 : lam_y_q4;
+                long rdo_thr_shr5 = (long(lam_q4) * long(1280u + 563u * sum_a)) >> 17;
+                if (long(gain_shr5) <= rdo_thr_shr5) {
+                    q0 = 0;
+                    q1 = 0;
+                }
+            }
+            quant_packed[base_off + g * 16u + sub_lane] = int(pack_i16_pair_msl(q0, q1));
+        }
+        return;
+    }
+
+    // "LU13" High-Efficiency quantizer: 4-class AQ + 315/256 chroma scale + xi_he + luma_cbf_mask8 + Skip AQ clear
+    threadgroup atomic_uint s_sum_y;
+    threadgroup atomic_uint s_any_nz;
+    threadgroup atomic_uint s_cbf_mask8;
+    if (tid == 0u) {
+        atomic_store_explicit(&s_sum_y,     0u, memory_order_relaxed);
+        atomic_store_explicit(&s_any_nz,    0u, memory_order_relaxed);
+        atomic_store_explicit(&s_cbf_mask8, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    {
+        uint sbx   = sb_idx % u.sb_cols, sby = sb_idx / u.sb_cols;
+        uint row   = (tid >> 3u) * 2u;
+        uint col4  = (tid & 7u) * 4u;
+        uint w_cur = cur_y_w[((sby * 16u + row) * u.width + sbx * 32u + col4) >> 2u];
+        uint s4    = (w_cur & 0xFFu) + ((w_cur >> 8u) & 0xFFu) + ((w_cur >> 16u) & 0xFFu) + (w_cur >> 24u);
+        atomic_fetch_add_explicit(&s_sum_y, s4, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int4 meta_v      = sb_meta[sb_idx];
+    uint meta_flg    = uint(meta_v.z);
+    bool is_intra    = ((meta_flg & 1u) != 0u) || (u.is_anchor_frame != 0u);
+    uint aq_cls      = (meta_flg >> 16u) & 3u;
+    uint aq_inv_q8   = aq_inv_scale_q8_msl(aq_cls);
+    uint solved_d    = (rc_state[0] != 0u) ? rc_state[0] : (dy.y >> 5u);
+    bool dark_coarse = ((atomic_load_explicit(&s_sum_y, memory_order_relaxed) >> 8u) < 36u) && (solved_d > 220u);
+    uint max_ref_g   = ((u.pad0 & kMslAnaFlagExclL2) != 0u) ? 8u : 16u;
+
+    uint local_nz  = 0u;
+    uint local_cbf = 0u;
     for (uint iter = 0u; iter < 6u; ++iter) {
-        uint g      = iter * 4u + cluster_id;
-        bool is_uv  = (g >= 16u);
-        uint lay    = is_uv ? ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u))
-                            : ((g < 2u)   ? 0u : ((g < 8u)  ? 1u : 2u));
-        bool is_dc  = (g == 0u && r == 0u);
-        bool can_rz = (lay != 0u);
-        uint xi_q16 = (lay == 0u) ? u.xi_theta_q16.x : ((lay == 1u) ? u.xi_theta_q16.y : u.xi_theta_q16.z);
+        uint g     = iter * 4u + cluster_id;
+        bool is_uv = (g >= 16u);
+        uint lay   = is_uv ? ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u))
+                           : ((g < 2u)   ? 0u : ((g < 8u)  ? 1u : 2u));
+        bool is_dc = (g == 0u && r == 0u);
+        uint inv_d = is_uv ? ((lay == 0u) ? ic.x : ((lay == 1u) ? ic.y : ic.z))
+                           : ((lay == 0u) ? (is_dc ? iy.w : iy.x) : ((lay == 1u) ? iy.y : iy.z));
+        if (is_uv) inv_d = max(1u, (inv_d * 315u + 128u) >> 8u);
+        if (aq_cls != 0u) inv_d = max(1u, (inv_d * aq_inv_q8 + 128u) >> 8u);
 
-        uint inv_d  = is_uv ? ((lay == 0u) ? ic.x : ((lay == 1u) ? ic.y : ic.z))
-                            : ((lay == 0u) ? (is_dc ? iy.w : iy.x) : ((lay == 1u) ? iy.y : iy.z));
-        uint dq4    = is_uv ? ((lay == 0u) ? dc.x : ((lay == 1u) ? dc.y : dc.z))
-                            : ((lay == 0u) ? (is_dc ? dy.w : dy.x) : ((lay == 1u) ? dy.y : dy.z));
+        uint xi_he  = (lay == 0u) ? 19661u : ((lay == 1u) ? 20972u : 21627u);
+        uint xi_eff = (dark_coarse && g >= 17u) ? 7864u : xi_he;
 
-        int  pair   = coeff_packed[base_off + g * 16u + sub_lane];
-        int  c0     = unpack_lo_i16_msl(pair), c1 = unpack_hi_i16_msl(pair);
-        uint m0     = uint(abs(c0)), m1 = uint(abs(c1));
-        uint a0     = (m0 == 0u) ? 0u : min((m0 * inv_d + xi_q16) >> 16u, 32767u);
-        uint a1     = (m1 == 0u) ? 0u : min((m1 * inv_d + xi_q16) >> 16u, 32767u);
-        int  q0     = (c0 < 0) ? -int(a0) : int(a0);
-        int  q1     = (c1 < 0) ? -int(a1) : int(a1);
+        int  pair  = coeff_packed[base_off + g * 16u + sub_lane];
+        int  c0    = unpack_lo_i16_msl(pair), c1 = unpack_hi_i16_msl(pair);
+        uint m0    = uint(abs(c0)), m1 = uint(abs(c1));
+        uint a0    = (m0 == 0u) ? 0u : min((m0 * inv_d + xi_eff) >> 16u, 32767u);
+        uint a1    = (m1 == 0u) ? 0u : min((m1 * inv_d + xi_eff) >> 16u, 32767u);
+        int  q0    = (c0 < 0) ? -int(a0) : int(a0);
+        int  q1    = (c1 < 0) ? -int(a1) : int(a1);
 
-        uint sum_a  = cluster16_add_u(a0 + a1);
-        int  r0     = dequant_exact_msl(q0, dq4, theta_q16);
-        int  r1     = dequant_exact_msl(q1, dq4, theta_q16);
-        int  gain_shr5 = cluster16_add_i(((r0 * (2 * c0 - r0)) >> 5) + ((r1 * (2 * c1 - r1)) >> 5));
-
-        if (can_rz && sum_a > 0u) {
-            uint lam_q4      = is_uv ? lam_uv_q4 : lam_y_q4;
-            // Exact integer form of `gain_ssd <= lam * (5.0 + 2.2 * sum_a)`:
-            // `5.0 * 256 = 1280`, `2.2 * 256 = 563`; `(lam_q4 * (1280 + 563 * sum_a)) >> (4 + 8 + 5 == 17)`
-            long rdo_thr_shr5 = (long(lam_q4) * long(1280u + 563u * sum_a)) >> 17;
-            if (long(gain_shr5) <= rdo_thr_shr5) {
-                q0 = 0;
-                q1 = 0;
+        uint sum_a = cluster16_add_u(a0 + a1);
+        if (dark_coarse && g >= 17u && sum_a == 1u) {
+            q0 = 0;
+            q1 = 0;
+        }
+        uint out_w = pack_i16_pair_msl(q0, q1);
+        quant_packed[base_off + g * 16u + sub_lane] = int(out_w);
+        if (out_w != 0u) {
+            local_nz = 1u;
+            if (g < max_ref_g) {
+                uint bp = sub_lane & 3u;
+                local_cbf |= ((q0 != 0) ? (1u << (bp * 2u)) : 0u) |
+                             ((q1 != 0) ? (1u << (bp * 2u + 1u)) : 0u);
             }
         }
-        quant_packed[base_off + g * 16u + sub_lane] = int(pack_i16_pair_msl(q0, q1));
+    }
+
+    if (local_nz != 0u)  atomic_fetch_or_explicit(&s_any_nz,    1u,        memory_order_relaxed);
+    if (local_cbf != 0u) atomic_fetch_or_explicit(&s_cbf_mask8, local_cbf, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint new_flg = meta_flg;
+        if (!is_intra && atomic_load_explicit(&s_any_nz, memory_order_relaxed) == 0u) {
+            new_flg &= ~(3u << 16u);
+        }
+        uint cbf8 = atomic_load_explicit(&s_cbf_mask8, memory_order_relaxed) & 0xFFu;
+        sb_meta[sb_idx].z = int(new_flg);
+        sb_meta[sb_idx].w = int(cbf8);
     }
 }
 
@@ -1614,6 +1980,7 @@ inline int2 load_meta_mv16_qpel_msl(device const int4* sb_meta, uint sb_cols, ui
     int  cy     = clamp_i32_msl(by16, 0, int(sb_rows) - 1);
     uint sb_idx = uint(cy) * sb_cols + uint(cx >> 1);
     int4 meta   = sb_meta[sb_idx];
+    if ((uint(meta.z) & 1u) != 0u) return int2(0, 0);
     int  packed = ((cx & 1) == 0) ? meta.x : meta.y;
     return int2(unpack_lo_i16_msl(packed), unpack_hi_i16_msl(packed));
 }
@@ -1655,6 +2022,12 @@ kernel void k7a_recon_idct_obmc(
     bool is_intra      = (flags & 1u) != 0u;
     bool is_dirty      = (flags & 2u) != 0u;
     bool gmc_identity  = (flags & 4u) != 0u;
+    bool he            = (g.use_single_step & kMslReconFlagHe) != 0u;
+    bool he_planar     = he && is_intra && ((flags & (1u << 18u)) != 0u);
+    uint planar_w0     = he_planar ? uint(meta.x) : 0x40404040u;
+    uint planar_w1     = he_planar ? uint(meta.y) : 0x00004040u;
+    uint aq_cls        = he ? ((flags >> 16u) & 3u) : 0u;
+    uint aq_sc         = aq_scale_q8_msl(aq_cls);
     uint ref_slot      = (flags >> 8u) & 7u;
     if (ref_slot >= 5u) ref_slot = 0u;
 
@@ -1689,6 +2062,9 @@ kernel void k7a_recon_idct_obmc(
     uint dy_q4   = ((g.use_single_step & 1u) != 0u)
                  ? g.dy_l1_q4
                  : ((tid == 0u) ? g.dy_dc_q4 : ((lay_y == 0u) ? g.dy_l0_q4 : ((lay_y == 1u) ? g.dy_l1_q4 : g.dy_l2_q4)));
+    if (he && aq_cls != 0u) {
+        dy_q4 = clamp((dy_q4 * aq_sc + 128u) >> 8u, 1u, 65535u);
+    }
     uint y_pair_base = qbase + ((g_y * 32u + (tid & 3u) * 8u) >> 1u);
     bool drop_y_ref  = (g.ref_excludes_l2 != 0u) && (lay_y == 2u);
 
@@ -1705,6 +2081,12 @@ kernel void k7a_recon_idct_obmc(
     uint duv_q4  = ((g.use_single_step & 1u) != 0u)
                  ? g.dy_l1_q4
                  : ((lay_uv == 0u) ? g.duv_l0_q4 : ((lay_uv == 1u) ? g.duv_l1_q4 : g.duv_l2_q4));
+    if (he) {
+        duv_q4 = clamp((duv_q4 * 208u + 128u) >> 8u, 1u, 65535u);
+        if (aq_cls != 0u) {
+            duv_q4 = clamp((duv_q4 * aq_sc + 128u) >> 8u, 1u, 65535u);
+        }
+    }
     uint uv_pair_base = qbase + ((g_uv * 32u + (tid & 7u) * 4u) >> 1u);
     bool drop_uv_ref  = (g.ref_excludes_l2 != 0u) && (lay_uv == 2u);
 
@@ -1866,7 +2248,7 @@ kernel void k7a_recon_idct_obmc(
         uint sub  = lx >> 4u;
         int  x    = x0_sb + int(lx);
         int  y    = y0_sb + int(ly);
-        int  pred = 128;
+        int  pred = he_planar ? intra_planar_y_msl(int(lx), int(ly), planar_w0) : 128;
 
         if (!is_intra) {
             uint u_mode = s_all_zero[sub];
@@ -1917,7 +2299,8 @@ kernel void k7a_recon_idct_obmc(
         uint sub     = ux >> 3u;
         int  cx      = int(sbx * 16u + ux);
         int  cy      = int(sby * 8u  + uy);
-        int  pred_cb = 128, pred_cr = 128;
+        int  pred_cb = he_planar ? int((planar_w1 & 0x7Fu) << 1u) : 128;
+        int  pred_cr = he_planar ? int(((planar_w1 >> 8u) & 0x7Fu) << 1u) : 128;
 
         if (!is_intra) {
             int2 mv  = s_mv5_q4[sub][0];
@@ -1938,6 +2321,27 @@ inline bool is_sb_deblockable_msl(device const int4* sb_meta, uint sb_cols, uint
     uint sb_idx = (py >> 4u) * sb_cols + (px >> 5u);
     uint flags  = uint(sb_meta[sb_idx].z);
     return (flags & 2u) == 0u; // Dirty == bit 1 (`Pending == CleanConfirmed` are both filtered per T09!)
+}
+
+inline bool bs_zero_edge_msl(device const int4* sb_meta, uint sb_cols, int px_p, int py_p, int px_q, int py_q) {
+    uint sb_p = uint(py_p >> 4) * sb_cols + uint(px_p >> 5);
+    uint sb_q = uint(py_q >> 4) * sb_cols + uint(px_q >> 5);
+    int4 mp   = sb_meta[sb_p];
+    int4 mq   = sb_meta[sb_q];
+    uint fp   = uint(mp.z);
+    uint fq   = uint(mq.z);
+    if (((fp | fq) & 1u) != 0u) return false;
+    uint bp   = uint(((py_p >> 3) & 1) * 4 + ((px_p >> 3) & 3));
+    uint bq   = uint(((py_q >> 3) & 1) * 4 + ((px_q >> 3) & 3));
+    uint cp   = uint(mp.w);
+    uint cq   = uint(mq.w);
+    if ((((cp >> bp) | (cq >> bq)) & 1u) != 0u) return false;
+    if (((fp >> 8u) & 7u) != ((fq >> 8u) & 7u)) return false;
+    int  wp   = (((px_p >> 4) & 1) == 0) ? mp.x : mp.y;
+    int  wq   = (((px_q >> 4) & 1) == 0) ? mq.x : mq.y;
+    if (abs(unpack_lo_i16_msl(wp) - unpack_lo_i16_msl(wq)) >= 4 ||
+        abs(unpack_hi_i16_msl(wp) - unpack_hi_i16_msl(wq)) >= 4) return false;
+    return true;
 }
 
 inline void filter_edge_4px_msl(thread uchar& up0, thread uchar& uq0, uchar up1, uchar uq1,
@@ -1965,6 +2369,8 @@ kernel void k7b_deblock_pass_v(
 
     if (!is_sb_deblockable_msl(sb_meta, g.sb_cols, x - 1u, y) ||
         !is_sb_deblockable_msl(sb_meta, g.sb_cols, x,      y)) return;
+    if (((g.use_single_step & kMslReconFlagHe) != 0u) &&
+        bs_zero_edge_msl(sb_meta, g.sb_cols, int(x - 1u), int(y), int(x), int(y))) return;
 
     int  beta      = max(4, int((g.frame_delta_q4 * 22u + 128u) >> 8u));
     int  tc        = max(1, int((g.frame_delta_q4 * 5u  + 128u) >> 8u));
@@ -2002,6 +2408,10 @@ kernel void k7c_deblock_pass_h_commit(
     if (g.eff_y_clean >= 0 && int(y_edge) == g.eff_y_clean) skip_edge = true;
     if (!is_sb_deblockable_msl(sb_meta, g.sb_cols, x, y_edge - 1u) ||
         !is_sb_deblockable_msl(sb_meta, g.sb_cols, x, y_edge)) skip_edge = true;
+    if (!skip_edge && ((g.use_single_step & kMslReconFlagHe) != 0u) &&
+        bs_zero_edge_msl(sb_meta, g.sb_cols, int(x), int(y_edge - 1u), int(x), int(y_edge))) {
+        skip_edge = true;
+    }
 
     if (!skip_edge) {
         int beta      = max(4, int((g.frame_delta_q4 * 22u + 128u) >> 8u));

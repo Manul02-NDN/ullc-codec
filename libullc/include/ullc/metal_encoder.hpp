@@ -112,6 +112,8 @@ struct UllcMetalFrameInput {
     int32_t        temporal_dist_frames  = 1;     // `cur_fid - slot_frame_id(ref_slot)` for AWDL recovery
     bool           is_anchor_frame       = false;
     bool           ref_excludes_l2       = true;
+    bool           high_efficiency       = false;  // ULLC High-Efficiency ("LU13") profile (Planar Intra + 4-class AQ + bS=0 Deblock)
+    bool           temporal_denoise      = false;  // Motion-adaptive k0b temporal sensor denoiser (0 trails)
     bool           force_thermal_q8_probe= false;
 
     int32_t        intra_row_begin       = -1;    // Optional Rolling-Intra clean wave [begin, end) in SB rows
@@ -164,6 +166,10 @@ struct UllcT30Report {
     uint64_t             cpu_fnv1a_combo       = 0ull;
     uint64_t             metal_fnv1a_shear48   = 0ull;
     uint64_t             cpu_fnv1a_shear48     = 0ull;
+    int                  max_err_recon_he      = -1;
+    uint64_t             metal_fnv1a_he        = 0ull;
+    uint64_t             cpu_fnv1a_he          = 0ull;
+    bool                 he_alf_roundtrip_ok   = false;
     UllcMetalStageProfile profile{};             // synthetic aliased pattern vs. slot 0 (chaotic-MV stress)
     UllcMetalStageProfile profile_real35{};      // real `combo_a15` pair @ 35 Mbps (72,916 B/frame @ 60 fps)
     UllcMetalStageProfile profile_real65{};      // real `combo_a15` pair @ 65 Mbps (135,416 B/frame @ 60 fps)
@@ -206,7 +212,7 @@ public:
     // GPU `k5b_solve_delta` vs CPU reference solver over every non-fixed-Δ frame since init.
     void        delta_solver_check(uint64_t& frames, uint32_t& max_abs_diff, uint64_t& over1) const noexcept;
 
-    // Resets all 5 VRAM reference slots to neutral mid-gray `128`
+    // Resets all 5 VRAM reference slots to neutral mid-gray `128` (and resets `k0b` temporal denoiser seed)
     void clear_reference_slots() noexcept;
 
     // Uploads planar YUV420 seed frame into `slot` (duplicating visible bottom row to 16-aligned height if needed)
