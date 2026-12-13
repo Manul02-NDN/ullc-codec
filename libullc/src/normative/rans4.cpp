@@ -484,10 +484,42 @@ inline uint32_t prepare_rans_group_32(const NormativeRansRom& rom,
     return rbits_q8;
 }
 
+inline bool is_he_l0_skip_sb(const QuantizedSuperblock& sb,
+                             uint16_t l0_nz_mask,
+                             uint8_t def_ref_slot) noexcept {
+    return (sb.is_intra == 0u) &&
+           ((sb.ref_slot & 7u) == (def_ref_slot & 7u)) &&
+           (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
+            sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0) &&
+           (l0_nz_mask == 0u) &&
+           ((sb.reserved[0] & 3u) == 0u);
+}
+
+inline void unpack_he_intra_planar7(const QuantizedSuperblock& sb,
+                                    uint8_t& tl7, uint8_t& tr7,
+                                    uint8_t& bl7, uint8_t& br7,
+                                    uint8_t& cb7, uint8_t& cr7) noexcept {
+    if ((sb.reserved[0] & 4u) != 0u) {
+        const uint16_t w00 = static_cast<uint16_t>(sb.mv_diff_qpel[0]);
+        const uint16_t w01 = static_cast<uint16_t>(sb.mv_diff_qpel[1]);
+        const uint16_t w10 = static_cast<uint16_t>(sb.mv_diff_qpel[2]);
+        tl7 = static_cast<uint8_t>(w00 & 0x7Fu);
+        tr7 = static_cast<uint8_t>((w00 >> 8u) & 0x7Fu);
+        bl7 = static_cast<uint8_t>(w01 & 0x7Fu);
+        br7 = static_cast<uint8_t>((w01 >> 8u) & 0x7Fu);
+        cb7 = static_cast<uint8_t>(w10 & 0x7Fu);
+        cr7 = static_cast<uint8_t>((w10 >> 8u) & 0x7Fu);
+    } else {
+        tl7 = tr7 = bl7 = br7 = cb7 = cr7 = 64u; // 64 << 1 == 128 neutral gray
+    }
+}
+
 inline void prepare_single_superblock(const NormativeRansRom& rom,
                                       const QuantizedSuperblock& sb,
                                       uint32_t bypass_thresh,
-                                      PreparedSbAll& out) noexcept {
+                                      PreparedSbAll& out,
+                                      bool he_mode = false,
+                                      uint8_t def_ref_slot = 0u) noexcept {
     // 1) Scan all 24 groups with NEON once and prepare active groups into L0 / L1 / L2
     for (uint32_t lay = 0u; lay < 3u; ++lay) {
         PreparedSbLayer& pl = out.lay[lay];
@@ -525,36 +557,85 @@ inline void prepare_single_superblock(const NormativeRansRom& rom,
 
         // Compute exact SB header bits for layer `lay`
         uint32_t hdr_bits = 0u;
-        if (lay == 0u) {
-            hdr_bits += 1u; // is_intra
-            if (!sb.is_intra) {
-                hdr_bits += 3u + 1u; // ref_slot (3b) + zero_mvd (1b)
-                const bool zero_mvd = (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
-                                       sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
-                if (zero_mvd) {
-                    hdr_bits += 1u; // conditional l0_skip inside ZeroMVD == 1!
-                    if (pl.layer_nz_mask != 0u) hdr_bits += 2u;
-                } else {
-                    for (int m = 0; m < 4; ++m) {
-                        hdr_bits += 1u;
-                        if (sb.mv_diff_qpel[m] != 0) hdr_bits += se_bit_len(sb.mv_diff_qpel[m]);
+        if (!he_mode) {
+            if (lay == 0u) {
+                hdr_bits += 1u; // is_intra
+                if (!sb.is_intra) {
+                    hdr_bits += 3u + 1u; // ref_slot (3b) + zero_mvd (1b)
+                    const bool zero_mvd = (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
+                                           sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
+                    if (zero_mvd) {
+                        hdr_bits += 1u; // conditional l0_skip inside ZeroMVD == 1!
+                        if (pl.layer_nz_mask != 0u) hdr_bits += 2u;
+                    } else {
+                        for (int m = 0; m < 4; ++m) {
+                            hdr_bits += 1u;
+                            if (sb.mv_diff_qpel[m] != 0) hdr_bits += se_bit_len(sb.mv_diff_qpel[m]);
+                        }
+                        hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 2u : 0u);
                     }
+                } else {
                     hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 2u : 0u);
                 }
+            } else if (lay == 1u) {
+                hdr_bits += 1u; // l1_any
+                if (pl.layer_nz_mask != 0u) {
+                    const bool uv_any = ((pl.layer_nz_mask >> 7u) != 0u);
+                    hdr_bits += 1u + 7u + (uv_any ? 3u : 0u);
+                }
             } else {
-                hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 2u : 0u);
-            }
-        } else if (lay == 1u) {
-            hdr_bits += 1u; // l1_any
-            if (pl.layer_nz_mask != 0u) {
-                const bool uv_any = ((pl.layer_nz_mask >> 7u) != 0u);
-                hdr_bits += 1u + 7u + (uv_any ? 3u : 0u);
+                hdr_bits += 1u; // l2_any
+                if (pl.layer_nz_mask != 0u) {
+                    const bool uv_any = ((pl.layer_nz_mask >> 8u) != 0u);
+                    hdr_bits += 1u + 8u + (uv_any ? 4u : 0u);
+                }
             }
         } else {
-            hdr_bits += 1u; // l2_any
-            if (pl.layer_nz_mask != 0u) {
-                const bool uv_any = ((pl.layer_nz_mask >> 8u) != 0u);
-                hdr_bits += 1u + 8u + (uv_any ? 4u : 0u);
+            if (lay == 0u) {
+                if (is_he_l0_skip_sb(sb, pl.layer_nz_mask, def_ref_slot)) {
+                    hdr_bits = 2u; // overwritten by exact skip-run ue(run-1) pass before Phase B
+                } else {
+                    hdr_bits = 1u + 1u; // active_flag (<=1b) + is_intra (1b)
+                    const uint8_t aq_cls = static_cast<uint8_t>(sb.reserved[0] & 3u);
+                    if (!sb.is_intra) {
+                        const bool same_ref = ((sb.ref_slot & 7u) == (def_ref_slot & 7u));
+                        hdr_bits += same_ref ? 1u : 4u;
+                        hdr_bits += (aq_cls == 0u) ? 1u : 3u;
+                        const bool zero_mvd = (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
+                                               sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
+                        hdr_bits += 1u; // zero_mvd
+                        if (!zero_mvd) {
+                            for (int m = 0; m < 4; ++m) {
+                                hdr_bits += 1u;
+                                if (sb.mv_diff_qpel[m] != 0) hdr_bits += se_bit_len(sb.mv_diff_qpel[m]);
+                            }
+                        }
+                        hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 2u : 0u);
+                    } else {
+                        uint8_t tl7 = 64u, tr7 = 64u, bl7 = 64u, br7 = 64u, cb7 = 64u, cr7 = 64u;
+                        unpack_he_intra_planar7(sb, tl7, tr7, bl7, br7, cb7, cr7);
+                        const bool flat_y  = (tl7 == tr7 && tl7 == bl7 && tl7 == br7);
+                        const bool neut_uv = (cb7 == 64u && cr7 == 64u);
+                        hdr_bits += 1u + (flat_y ? 7u : 28u);
+                        hdr_bits += 1u + (neut_uv ? 0u : 14u);
+                        hdr_bits += (aq_cls == 0u) ? 1u : 3u;
+                        hdr_bits += 1u + ((pl.layer_nz_mask != 0u) ? 2u : 0u);
+                    }
+                }
+            } else if (lay == 1u) {
+                if (pl.layer_nz_mask == 0u) {
+                    hdr_bits = 2u;
+                } else {
+                    const bool uv_any = ((pl.layer_nz_mask >> 7u) != 0u);
+                    hdr_bits = 1u + 1u + 7u + (uv_any ? 3u : 0u);
+                }
+            } else {
+                if (pl.layer_nz_mask == 0u) {
+                    hdr_bits = 2u;
+                } else {
+                    const bool uv_any = ((pl.layer_nz_mask >> 8u) != 0u);
+                    hdr_bits = 1u + 1u + 8u + (uv_any ? 4u : 0u);
+                }
             }
         }
         pl.fwd_bits = static_cast<uint16_t>(hdr_bits + grp_bits);
@@ -576,14 +657,22 @@ inline void rans_put_sym_fast(uint32_t& state, const RansEncSym& es,
     state                 = rans_step_div(renorm ? (state >> 16u) : state, es);
 }
 
-struct PacketSlicePlan {
-    uint8_t  layer            = 0u;
+struct alignas(8) PacketSlicePlan {
+    uint8_t  layer_meta       = 0u; // bits[1:0]=layer, bits[4:2]=def_ref_slot, bit[5]=he_mode
     uint8_t  pkt_idx_in_layer = 0u;
     uint8_t  pkt_cnt_in_layer = 0u;
     uint8_t  flags            = 0u;
     uint16_t sb_off           = 0u;
     uint16_t sb_cnt           = 0u;
+
+    constexpr uint8_t layer() const noexcept { return static_cast<uint8_t>(layer_meta & 3u); }
+    constexpr uint8_t def_ref_slot() const noexcept { return static_cast<uint8_t>((layer_meta >> 2u) & 7u); }
+    constexpr bool    he_mode() const noexcept { return ((layer_meta >> 5u) & 1u) != 0u; }
+    static constexpr uint8_t pack_meta(uint8_t lay, uint8_t def_ref, bool he) noexcept {
+        return static_cast<uint8_t>((lay & 3u) | ((def_ref & 7u) << 2u) | (he ? 32u : 0u));
+    }
 };
+static_assert(sizeof(PacketSlicePlan) == 8u, "PacketSlicePlan must be 8 bytes for pure GPR moves");
 
 // Encodes one pre-planned SoA (layer, [sb_off .. sb_off + sb_cnt)) slice directly into `out_pkt` (zero retries!)
 bool emit_planned_layer_packet(
@@ -602,83 +691,205 @@ bool emit_planned_layer_packet(
     BitWriter bw{};
     bw.init(fwd_buf, kAlfMaxPayloadBytes);
 
-    const uint32_t lay  = plan.layer;
-    const uint32_t gcnt = kLayerGroupCount[lay];
+    const uint32_t lay     = plan.layer();
+    const uint8_t  def_ref = plan.def_ref_slot();
+    const bool     he_mode = plan.he_mode();
+    const uint32_t gcnt    = kLayerGroupCount[lay];
     const PreparedRansGroup* grp_ptrs[512];
     size_t n_grp = 0u;
 
-    for (uint16_t i = 0u; i < plan.sb_cnt; ++i) {
-        const size_t idx               = static_cast<size_t>(plan.sb_off) + i;
-        const QuantizedSuperblock& sb  = batch_sbs[idx];
-        const PreparedSbAll& pa        = prep_sbs[idx];
-        const PreparedSbLayer& pl      = pa.lay[lay];
-        const uint32_t mask            = pl.layer_nz_mask;
+    if (!he_mode) {
+        for (uint16_t i = 0u; i < plan.sb_cnt; ++i) {
+            const size_t idx               = static_cast<size_t>(plan.sb_off) + i;
+            const QuantizedSuperblock& sb  = batch_sbs[idx];
+            const PreparedSbAll& pa        = prep_sbs[idx];
+            const PreparedSbLayer& pl      = pa.lay[lay];
+            const uint32_t mask            = pl.layer_nz_mask;
 
-        if (lay == 0u) {
-            bw.put_bits(sb.is_intra ? 1u : 0u, 1u);
-            if (!sb.is_intra) {
-                bw.put_bits(sb.ref_slot & 7u, 3u);
-                const bool zero_mvd = (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
-                                       sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
-                bw.put_bits(zero_mvd ? 1u : 0u, 1u);
-                if (zero_mvd) {
-                    const bool l0_skip = (mask == 0u);
-                    bw.put_bits(l0_skip ? 1u : 0u, 1u);
-                    if (l0_skip) continue;
-                    bw.put_bits(mask, 2u);
-                } else {
-                    for (int m = 0; m < 4; ++m) {
-                        const int16_t d = sb.mv_diff_qpel[m];
-                        bw.put_bits((d == 0) ? 1u : 0u, 1u);
-                        if (d != 0) bw.put_se(static_cast<int32_t>(d));
+            if (lay == 0u) {
+                bw.put_bits(sb.is_intra ? 1u : 0u, 1u);
+                if (!sb.is_intra) {
+                    bw.put_bits(sb.ref_slot & 7u, 3u);
+                    const bool zero_mvd = (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
+                                           sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
+                    bw.put_bits(zero_mvd ? 1u : 0u, 1u);
+                    if (zero_mvd) {
+                        const bool l0_skip = (mask == 0u);
+                        bw.put_bits(l0_skip ? 1u : 0u, 1u);
+                        if (l0_skip) continue;
+                        bw.put_bits(mask, 2u);
+                    } else {
+                        for (int m = 0; m < 4; ++m) {
+                            const int16_t d = sb.mv_diff_qpel[m];
+                            bw.put_bits((d == 0) ? 1u : 0u, 1u);
+                            if (d != 0) bw.put_se(static_cast<int32_t>(d));
+                        }
+                        bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
+                        if (mask == 0u) continue;
+                        bw.put_bits(mask, 2u);
                     }
+                } else {
                     bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
                     if (mask == 0u) continue;
                     bw.put_bits(mask, 2u);
                 }
+            } else if (lay == 1u) {
+                bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
+                if (mask == 0u) continue;
+                const uint32_t uv_m = (mask >> 7u) & 0x7u;
+                bw.put_bits((uv_m != 0u) ? 1u : 0u, 1u);
+                bw.put_bits(mask & 0x7Fu, 7u);
+                if (uv_m != 0u) bw.put_bits(uv_m, 3u);
             } else {
                 bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
                 if (mask == 0u) continue;
-                bw.put_bits(mask, 2u);
+                const uint32_t uv_m = (mask >> 8u) & 0xFu;
+                bw.put_bits((uv_m != 0u) ? 1u : 0u, 1u);
+                bw.put_bits(mask & 0xFFu, 8u);
+                if (uv_m != 0u) bw.put_bits(uv_m, 4u);
             }
-        } else if (lay == 1u) {
-            bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
-            if (mask == 0u) continue;
-            const uint32_t uv_m = (mask >> 7u) & 0x7u;
-            bw.put_bits((uv_m != 0u) ? 1u : 0u, 1u);
-            bw.put_bits(mask & 0x7Fu, 7u);
-            if (uv_m != 0u) bw.put_bits(uv_m, 3u);
-        } else {
-            bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
-            if (mask == 0u) continue;
-            const uint32_t uv_m = (mask >> 8u) & 0xFu;
-            bw.put_bits((uv_m != 0u) ? 1u : 0u, 1u);
-            bw.put_bits(mask & 0xFFu, 8u);
-            if (uv_m != 0u) bw.put_bits(uv_m, 4u);
-        }
 
-        for (uint32_t k = 0u; k < gcnt; ++k) {
-            if (((mask >> k) & 1u) == 0u) continue;
-            const uint8_t  g  = kLayerGroups[lay][k];
-            const int16_t* qg = &sb.q[static_cast<size_t>(g) * 32u];
-            const uint8_t  bw_w = pl.bypass_mask_w[k];
-            if (bw_w != 0u) {
-                bw.put_bits(1u, 1u);
-                bw.put_bits(static_cast<uint32_t>(bw_w) - 1u, 4u);
-                for (int c = 0; c < 32; ++c) {
-                    const int v = static_cast<int>(qg[c]);
-                    const uint32_t a = static_cast<uint32_t>((v < 0) ? -v : v);
-                    bw.put_bits(a, bw_w);
-                    if (a != 0u) bw.put_bits((v < 0) ? 1u : 0u, 1u);
+            for (uint32_t k = 0u; k < gcnt; ++k) {
+                if (((mask >> k) & 1u) == 0u) continue;
+                const uint8_t  g  = kLayerGroups[lay][k];
+                const int16_t* qg = &sb.q[static_cast<size_t>(g) * 32u];
+                const uint8_t  bw_w = pl.bypass_mask_w[k];
+                if (bw_w != 0u) {
+                    bw.put_bits(1u, 1u);
+                    bw.put_bits(static_cast<uint32_t>(bw_w) - 1u, 4u);
+                    for (int c = 0; c < 32; ++c) {
+                        const int v = static_cast<int>(qg[c]);
+                        const uint32_t a = static_cast<uint32_t>((v < 0) ? -v : v);
+                        bw.put_bits(a, bw_w);
+                        if (a != 0u) bw.put_bits((v < 0) ? 1u : 0u, 1u);
+                    }
+                } else {
+                    if (n_grp >= 512u) return false;
+                    const PreparedRansGroup& pg = pa.grps[g];
+                    bw.put_bits(0u, 1u);
+                    bw.put_bits(static_cast<uint32_t>(pg.model_id[0] >> 2u), 3u);
+                    grp_ptrs[n_grp++] = &pg;
+                }
+                if (bw.overflow) return false;
+            }
+        }
+    } else {
+        if (lay == 0u) {
+            bw.put_bits(static_cast<uint32_t>(def_ref) & 7u, 3u);
+        }
+        bool after_skip = false;
+        for (uint16_t i = 0u; i < plan.sb_cnt; ++i) {
+            const size_t idx               = static_cast<size_t>(plan.sb_off) + i;
+            const QuantizedSuperblock& sb  = batch_sbs[idx];
+            const PreparedSbAll& pa        = prep_sbs[idx];
+            const PreparedSbLayer& pl      = pa.lay[lay];
+            const uint32_t mask            = pl.layer_nz_mask;
+
+            const bool is_skip = (lay == 0u)
+                ? is_he_l0_skip_sb(sb, pl.layer_nz_mask, def_ref)
+                : (mask == 0u);
+            if (!after_skip) {
+                bw.put_bits(is_skip ? 0u : 1u, 1u);
+                if (is_skip) {
+                    uint32_t run = 1u;
+                    while (static_cast<uint32_t>(i) + run < plan.sb_cnt) {
+                        const size_t nidx = static_cast<size_t>(plan.sb_off) + i + run;
+                        const bool nskip  = (lay == 0u)
+                            ? is_he_l0_skip_sb(batch_sbs[nidx], prep_sbs[nidx].lay[0].layer_nz_mask, def_ref)
+                            : (prep_sbs[nidx].lay[lay].layer_nz_mask == 0u);
+                        if (!nskip) break;
+                        ++run;
+                    }
+                    bw.put_ue(run - 1u);
+                    i = static_cast<uint16_t>(static_cast<uint32_t>(i) + run - 1u);
+                    after_skip = true;
+                    if (bw.overflow) return false;
+                    continue;
                 }
             } else {
-                if (n_grp >= 512u) return false;
-                const PreparedRansGroup& pg = pa.grps[g];
-                bw.put_bits(0u, 1u);
-                bw.put_bits(static_cast<uint32_t>(pg.model_id[0] >> 2u), 3u);
-                grp_ptrs[n_grp++] = &pg;
+                after_skip = false;
             }
-            if (bw.overflow) return false;
+
+            if (lay == 0u) {
+                const uint8_t aq_cls = static_cast<uint8_t>(sb.reserved[0] & 3u);
+                bw.put_bits(sb.is_intra ? 1u : 0u, 1u);
+                if (!sb.is_intra) {
+                    const uint8_t rsl = static_cast<uint8_t>(sb.ref_slot & 7u);
+                    const bool same_ref = (rsl == (def_ref & 7u));
+                    bw.put_bits(same_ref ? 1u : 0u, 1u);
+                    if (!same_ref) bw.put_bits(rsl, 3u);
+                    bw.put_bits((aq_cls != 0u) ? 1u : 0u, 1u);
+                    if (aq_cls != 0u) bw.put_bits(aq_cls, 2u);
+                    const bool zero_mvd = (sb.mv_diff_qpel[0] == 0 && sb.mv_diff_qpel[1] == 0 &&
+                                           sb.mv_diff_qpel[2] == 0 && sb.mv_diff_qpel[3] == 0);
+                    bw.put_bits(zero_mvd ? 1u : 0u, 1u);
+                    if (!zero_mvd) {
+                        for (int m = 0; m < 4; ++m) {
+                            const int16_t d = sb.mv_diff_qpel[m];
+                            bw.put_bits((d == 0) ? 1u : 0u, 1u);
+                            if (d != 0) bw.put_se(static_cast<int32_t>(d));
+                        }
+                    }
+                    bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
+                    if (mask == 0u) continue;
+                    bw.put_bits(mask, 2u);
+                } else {
+                    uint8_t tl7 = 64u, tr7 = 64u, bl7 = 64u, br7 = 64u, cb7 = 64u, cr7 = 64u;
+                    unpack_he_intra_planar7(sb, tl7, tr7, bl7, br7, cb7, cr7);
+                    const bool flat_y  = (tl7 == tr7 && tl7 == bl7 && tl7 == br7);
+                    const bool neut_uv = (cb7 == 64u && cr7 == 64u);
+                    bw.put_bits(flat_y ? 1u : 0u, 1u);
+                    if (flat_y) {
+                        bw.put_bits(tl7, 7u);
+                    } else {
+                        bw.put_bits(tl7, 7u); bw.put_bits(tr7, 7u);
+                        bw.put_bits(bl7, 7u); bw.put_bits(br7, 7u);
+                    }
+                    bw.put_bits(neut_uv ? 1u : 0u, 1u);
+                    if (!neut_uv) {
+                        bw.put_bits(cb7, 7u); bw.put_bits(cr7, 7u);
+                    }
+                    bw.put_bits((aq_cls != 0u) ? 1u : 0u, 1u);
+                    if (aq_cls != 0u) bw.put_bits(aq_cls, 2u);
+                    bw.put_bits((mask != 0u) ? 1u : 0u, 1u);
+                    if (mask == 0u) continue;
+                    bw.put_bits(mask, 2u);
+                }
+            } else if (lay == 1u) {
+                const uint32_t uv_m = (mask >> 7u) & 0x7u;
+                bw.put_bits((uv_m != 0u) ? 1u : 0u, 1u);
+                bw.put_bits(mask & 0x7Fu, 7u);
+                if (uv_m != 0u) bw.put_bits(uv_m, 3u);
+            } else {
+                const uint32_t uv_m = (mask >> 8u) & 0xFu;
+                bw.put_bits((uv_m != 0u) ? 1u : 0u, 1u);
+                bw.put_bits(mask & 0xFFu, 8u);
+                if (uv_m != 0u) bw.put_bits(uv_m, 4u);
+            }
+
+            for (uint32_t k = 0u; k < gcnt; ++k) {
+                if (((mask >> k) & 1u) == 0u) continue;
+                const uint8_t  g  = kLayerGroups[lay][k];
+                const int16_t* qg = &sb.q[static_cast<size_t>(g) * 32u];
+                const uint8_t  bw_w = pl.bypass_mask_w[k];
+                if (bw_w != 0u) {
+                    bw.put_bits(1u, 1u);
+                    bw.put_bits(static_cast<uint32_t>(bw_w) - 1u, 4u);
+                    for (int c = 0; c < 32; ++c) {
+                        const int v = static_cast<int>(qg[c]);
+                        const uint32_t a = static_cast<uint32_t>((v < 0) ? -v : v);
+                        bw.put_bits(a, bw_w);
+                        if (a != 0u) bw.put_bits((v < 0) ? 1u : 0u, 1u);
+                    }
+                } else {
+                    if (n_grp >= 512u) return false;
+                    const PreparedRansGroup& pg = pa.grps[g];
+                    bw.put_bits(0u, 1u);
+                    bw.put_bits(static_cast<uint32_t>(pg.model_id[0] >> 2u), 3u);
+                    grp_ptrs[n_grp++] = &pg;
+                }
+                if (bw.overflow) return false;
+            }
         }
     }
 
@@ -763,7 +974,7 @@ bool emit_planned_layer_packet(
         for (size_t k = 0; k < rev_pos; ++k) write_u16_le(w_dst + k * 2u, rev_words[rev_pos - 1u - k]);
     }
 
-    write_u32_le(pkt_ptr +  0u, kAlfMagicVer);
+    write_u32_le(pkt_ptr +  0u, he_mode ? kAlfMagicVerHe : kAlfMagicVer);
     write_u32_le(pkt_ptr +  4u, frame_id);
     write_u16_le(pkt_ptr +  8u, static_cast<uint16_t>(batch_sb_begin + plan.sb_off));
     write_u16_le(pkt_ptr + 10u, plan.sb_cnt);
@@ -810,6 +1021,8 @@ struct PrepParCtx {
     PreparedSbAll*                      dst;
     uint32_t                            bypass_thresh;
     size_t                              grain;
+    bool                                he_mode;
+    uint8_t                             def_ref_slot;
 };
 
 void prep_chunk_task(void* raw, uint32_t task_idx) noexcept {
@@ -817,7 +1030,7 @@ void prep_chunk_task(void* raw, uint32_t task_idx) noexcept {
     const size_t beg = static_cast<size_t>(task_idx) * c->grain;
     const size_t end = std::min<size_t>(c->sbs.size(), beg + c->grain);
     for (size_t i = beg; i < end; ++i) {
-        prepare_single_superblock(*c->rom, c->sbs[i], c->bypass_thresh, c->dst[i]);
+        prepare_single_superblock(*c->rom, c->sbs[i], c->bypass_thresh, c->dst[i], c->he_mode, c->def_ref_slot);
     }
 }
 
@@ -870,16 +1083,54 @@ void encode_batch_rans4_alf(
 
     const uint32_t bypass_thresh = 1u << (static_cast<uint32_t>(bit_depth) + 2u);
     const size_t   n_sbs         = batch_sbs.size();
+    const bool     he_mode       = ((flags & kAlfInFlagHighEfficiency) != 0u);
+    uint8_t        def_ref_slot  = 0u;
+    if (he_mode) {
+        for (size_t i = 0; i < n_sbs; ++i) {
+            if (!batch_sbs[i].is_intra) {
+                def_ref_slot = static_cast<uint8_t>(batch_sbs[i].ref_slot & 7u);
+                break;
+            }
+        }
+    }
 
     // Phase A: Prepare all superblocks into L0 / L1 / L2 (parallelized across 64-SB sub-slices if par_fn provided!)
     if (par_fn && n_sbs > 96u) {
         constexpr size_t kGrain = 64u;
         const uint32_t n_tasks = static_cast<uint32_t>((n_sbs + kGrain - 1u) / kGrain);
-        PrepParCtx pctx{&rom, batch_sbs, ws.prep.data(), bypass_thresh, kGrain};
+        PrepParCtx pctx{&rom, batch_sbs, ws.prep.data(), bypass_thresh, kGrain, he_mode, def_ref_slot};
         par_fn(par_ctx, n_tasks, &prep_chunk_task, &pctx);
     } else {
         for (size_t i = 0; i < n_sbs; ++i) {
-            prepare_single_superblock(rom, batch_sbs[i], bypass_thresh, ws.prep[i]);
+            prepare_single_superblock(rom, batch_sbs[i], bypass_thresh, ws.prep[i], he_mode, def_ref_slot);
+        }
+    }
+
+    if (he_mode) {
+        for (uint32_t lay = 0u; lay < 3u; ++lay) {
+            size_t i = 0u;
+            while (i < n_sbs) {
+                const bool sk = (lay == 0u)
+                    ? is_he_l0_skip_sb(batch_sbs[i], ws.prep[i].lay[0].layer_nz_mask, def_ref_slot)
+                    : (ws.prep[i].lay[lay].layer_nz_mask == 0u);
+                if (!sk) {
+                    ++i;
+                    continue;
+                }
+                size_t run = 1u;
+                while (i + run < n_sbs) {
+                    const bool sk2 = (lay == 0u)
+                        ? is_he_l0_skip_sb(batch_sbs[i + run], ws.prep[i + run].lay[0].layer_nz_mask, def_ref_slot)
+                        : (ws.prep[i + run].lay[lay].layer_nz_mask == 0u);
+                    if (!sk2) break;
+                    ++run;
+                }
+                ws.prep[i].lay[lay].fwd_bits = static_cast<uint16_t>(1u + ue_bit_len(static_cast<uint32_t>(run - 1u)));
+                for (size_t k = 1u; k < run; ++k) {
+                    ws.prep[i + k].lay[lay].fwd_bits = 0u;
+                }
+                i += run;
+            }
         }
     }
 
@@ -905,7 +1156,7 @@ void encode_batch_rans4_alf(
 
         size_t cur = 0u;
         while (cur < n_sbs) {
-            uint32_t sum_fwd_bits = ws.prep[cur].lay[lay].fwd_bits;
+            uint32_t sum_fwd_bits = ws.prep[cur].lay[lay].fwd_bits + (he_mode ? 32u : 0u);
             uint32_t sum_rbits_q8 = ws.prep[cur].lay[lay].rans_bits_q8;
             uint32_t sum_rgrps    = ws.prep[cur].lay[lay].n_rans_grps;
             size_t   cnt          = 1u;
@@ -925,10 +1176,10 @@ void encode_batch_rans4_alf(
             }
 
             PacketSlicePlan plan{};
-            plan.layer  = lay;
-            plan.flags  = pkt_flags;
-            plan.sb_off = static_cast<uint16_t>(cur);
-            plan.sb_cnt = static_cast<uint16_t>(cnt);
+            plan.layer_meta = PacketSlicePlan::pack_meta(lay, def_ref_slot, he_mode);
+            plan.flags      = pkt_flags;
+            plan.sb_off     = static_cast<uint16_t>(cur);
+            plan.sb_cnt     = static_cast<uint16_t>(cnt);
             ws.plans.push_back(plan);
             cur += cnt;
         }
@@ -969,7 +1220,9 @@ bool decode_alf_packet_rans4(
 {
     if (datagram.size() < kAlfHeaderBytes || datagram.size() > kAlfMaxDatagramBytes) return false;
     const uint8_t* b = datagram.data();
-    if (read_u32_le(b + 0u) != kAlfMagicVer) return false;
+    const uint32_t wire_magic = read_u32_le(b + 0u);
+    if (wire_magic != kAlfMagicVer && wire_magic != kAlfMagicVerHe) return false;
+    const bool he_mode = (wire_magic == kAlfMagicVerHe);
 
     const uint16_t sb_start   = read_u16_le(b +  8u);
     const uint16_t sb_count   = read_u16_le(b + 10u);
@@ -1018,81 +1271,197 @@ bool decode_alf_packet_rans4(
     const uint32_t gcnt = kLayerGroupCount[lay];
 
     // Phase 1: Decode SoA layer headers & bypass groups, touching ONLY `lay`'s groups/fields!
-    for (uint16_t sbi = 0u; sbi < sb_count; ++sbi) {
-        QuantizedSuperblock& sb = out_frame_sbs[sb_start + sbi];
-        uint32_t mask = 0u;
+    auto clear_unreceived_upper_layers = [&](QuantizedSuperblock& dst_sb, size_t cur_sb_idx) noexcept {
+        if (((act_mask & 2u) == 0u) || (rx_tracker && !rx_tracker->has_layer(cur_sb_idx, SubbandLayer::L1_Mid))) {
+            for (uint32_t k = 0u; k < kLayerGroupCount[1]; ++k) {
+                std::memset(&dst_sb.q[static_cast<size_t>(kLayerGroups[1][k]) * 32u], 0, 32u * sizeof(int16_t));
+            }
+        }
+        if (((act_mask & 4u) == 0u) || (rx_tracker && !rx_tracker->has_layer(cur_sb_idx, SubbandLayer::L2_Detail))) {
+            for (uint32_t k = 0u; k < kLayerGroupCount[2]; ++k) {
+                std::memset(&dst_sb.q[static_cast<size_t>(kLayerGroups[2][k]) * 32u], 0, 32u * sizeof(int16_t));
+            }
+        }
+    };
 
-        if (lay == 0u) {
-            sb.mv_diff_qpel[0] = 0; sb.mv_diff_qpel[1] = 0;
-            sb.mv_diff_qpel[2] = 0; sb.mv_diff_qpel[3] = 0;
-            sb.ref_slot = 0u;
-            sb.is_intra = static_cast<uint8_t>(br.get_bit());
-            if (!sb.is_intra) {
-                sb.ref_slot = static_cast<uint8_t>(br.get_bits(3u));
-                const bool zero_mvd = (br.get_bit() != 0u);
-                if (zero_mvd) {
-                    const bool l0_skip = (br.get_bit() != 0u);
-                    if (!l0_skip) mask = br.get_bits(2u);
-                } else {
-                    for (int m = 0; m < 4; ++m) {
-                        const bool z = (br.get_bit() != 0u);
-                        sb.mv_diff_qpel[m] = z ? int16_t(0) : static_cast<int16_t>(br.get_se());
+    if (!he_mode) {
+        for (uint16_t sbi = 0u; sbi < sb_count; ++sbi) {
+            QuantizedSuperblock& sb = out_frame_sbs[sb_start + sbi];
+            uint32_t mask = 0u;
+
+            if (lay == 0u) {
+                sb.mv_diff_qpel[0] = 0; sb.mv_diff_qpel[1] = 0;
+                sb.mv_diff_qpel[2] = 0; sb.mv_diff_qpel[3] = 0;
+                sb.ref_slot = 0u;
+                sb.reserved[0] = 0u;
+                sb.is_intra = static_cast<uint8_t>(br.get_bit());
+                if (!sb.is_intra) {
+                    sb.ref_slot = static_cast<uint8_t>(br.get_bits(3u));
+                    const bool zero_mvd = (br.get_bit() != 0u);
+                    if (zero_mvd) {
+                        const bool l0_skip = (br.get_bit() != 0u);
+                        if (!l0_skip) mask = br.get_bits(2u);
+                    } else {
+                        for (int m = 0; m < 4; ++m) {
+                            const bool z = (br.get_bit() != 0u);
+                            sb.mv_diff_qpel[m] = z ? int16_t(0) : static_cast<int16_t>(br.get_se());
+                        }
+                        if (br.get_bit() != 0u) mask = br.get_bits(2u);
                     }
+                } else {
                     if (br.get_bit() != 0u) mask = br.get_bits(2u);
                 }
+                clear_unreceived_upper_layers(sb, static_cast<size_t>(sb_start) + sbi);
+            } else if (lay == 1u) {
+                if (br.get_bit() != 0u) {
+                    const bool uv_any = (br.get_bit() != 0u);
+                    const uint32_t ym = br.get_bits(7u);
+                    const uint32_t um = uv_any ? br.get_bits(3u) : 0u;
+                    mask = ym | (um << 7u);
+                }
             } else {
-                if (br.get_bit() != 0u) mask = br.get_bits(2u);
-            }
-            // Zero any layer not yet received (or omitted by batch) so missing L1/L2 packets never leave stale data
-            const size_t cur_sb_idx = static_cast<size_t>(sb_start) + sbi;
-            if (((act_mask & 2u) == 0u) || (rx_tracker && !rx_tracker->has_layer(cur_sb_idx, SubbandLayer::L1_Mid))) {
-                for (uint32_t k = 0u; k < kLayerGroupCount[1]; ++k) {
-                    std::memset(&sb.q[static_cast<size_t>(kLayerGroups[1][k]) * 32u], 0, 32u * sizeof(int16_t));
+                if (br.get_bit() != 0u) {
+                    const bool uv_any = (br.get_bit() != 0u);
+                    const uint32_t ym = br.get_bits(8u);
+                    const uint32_t um = uv_any ? br.get_bits(4u) : 0u;
+                    mask = ym | (um << 8u);
                 }
             }
-            if (((act_mask & 4u) == 0u) || (rx_tracker && !rx_tracker->has_layer(cur_sb_idx, SubbandLayer::L2_Detail))) {
-                for (uint32_t k = 0u; k < kLayerGroupCount[2]; ++k) {
-                    std::memset(&sb.q[static_cast<size_t>(kLayerGroups[2][k]) * 32u], 0, 32u * sizeof(int16_t));
+
+            for (uint32_t k = 0u; k < gcnt; ++k) {
+                int16_t* qg = &sb.q[static_cast<size_t>(kLayerGroups[lay][k]) * 32u];
+                if (((mask >> k) & 1u) == 0u) {
+                    std::memset(qg, 0, 32u * sizeof(int16_t));
+                    continue;
                 }
+                const bool bypass = (br.get_bit() != 0u);
+                if (bypass) {
+                    const uint32_t w = br.get_bits(4u) + 1u;
+                    if (w > static_cast<uint32_t>(bit_depth) + 7u) return false;
+                    for (int c = 0; c < 32; ++c) {
+                        const uint32_t a = br.get_bits(w);
+                        int v = static_cast<int>(a);
+                        if (a != 0u && br.get_bit() != 0u) v = -v;
+                        qg[c] = static_cast<int16_t>(v);
+                    }
+                } else {
+                    const uint8_t s_bin = static_cast<uint8_t>(br.get_bits(3u));
+                    if (t_cnt >= rans_grps) return false;
+                    targets[t_cnt++] = {qg, s_bin};
+                }
+                if (br.bad) return false;
             }
-        } else if (lay == 1u) {
-            if (br.get_bit() != 0u) {
+        }
+    } else {
+        const uint8_t pkt_def_ref = (lay == 0u) ? static_cast<uint8_t>(br.get_bits(3u)) : 0u;
+        bool after_skip = false;
+        for (uint16_t sbi = 0u; sbi < sb_count; ++sbi) {
+            const bool is_skip = (!after_skip) ? (br.get_bit() == 0u) : false;
+            if (is_skip) {
+                const uint32_t run = br.get_ue() + 1u;
+                if (br.bad || run > static_cast<uint32_t>(sb_count - sbi)) return false;
+                for (uint32_t r = 0u; r < run; ++r) {
+                    const size_t cur_sb_idx = static_cast<size_t>(sb_start) + sbi + r;
+                    QuantizedSuperblock& rsb = out_frame_sbs[cur_sb_idx];
+                    if (lay == 0u) {
+                        rsb.mv_diff_qpel[0] = 0; rsb.mv_diff_qpel[1] = 0;
+                        rsb.mv_diff_qpel[2] = 0; rsb.mv_diff_qpel[3] = 0;
+                        rsb.ref_slot    = pkt_def_ref;
+                        rsb.is_intra    = 0u;
+                        rsb.reserved[0] = 0u;
+                        clear_unreceived_upper_layers(rsb, cur_sb_idx);
+                    }
+                    for (uint32_t k = 0u; k < gcnt; ++k) {
+                        std::memset(&rsb.q[static_cast<size_t>(kLayerGroups[lay][k]) * 32u], 0, 32u * sizeof(int16_t));
+                    }
+                }
+                sbi = static_cast<uint16_t>(static_cast<uint32_t>(sbi) + run - 1u);
+                after_skip = true;
+                continue;
+            }
+            after_skip = false;
+
+            QuantizedSuperblock& sb = out_frame_sbs[sb_start + sbi];
+            uint32_t mask = 0u;
+            if (lay == 0u) {
+                sb.mv_diff_qpel[0] = 0; sb.mv_diff_qpel[1] = 0;
+                sb.mv_diff_qpel[2] = 0; sb.mv_diff_qpel[3] = 0;
+                sb.ref_slot = 0u;
+                sb.is_intra = static_cast<uint8_t>(br.get_bit());
+                if (!sb.is_intra) {
+                    const bool same_ref = (br.get_bit() != 0u);
+                    sb.ref_slot = same_ref ? pkt_def_ref : static_cast<uint8_t>(br.get_bits(3u));
+                    const uint8_t aq_cls = (br.get_bit() != 0u) ? static_cast<uint8_t>(br.get_bits(2u)) : 0u;
+                    sb.reserved[0] = static_cast<uint8_t>(aq_cls & 3u);
+                    const bool zero_mvd = (br.get_bit() != 0u);
+                    if (!zero_mvd) {
+                        for (int m = 0; m < 4; ++m) {
+                            const bool z = (br.get_bit() != 0u);
+                            sb.mv_diff_qpel[m] = z ? int16_t(0) : static_cast<int16_t>(br.get_se());
+                        }
+                    }
+                    if (br.get_bit() != 0u) mask = br.get_bits(2u);
+                } else {
+                    const bool flat_y = (br.get_bit() != 0u);
+                    uint8_t tl7 = 64u, tr7 = 64u, bl7 = 64u, br7 = 64u;
+                    if (flat_y) {
+                        tl7 = tr7 = bl7 = br7 = static_cast<uint8_t>(br.get_bits(7u));
+                    } else {
+                        tl7 = static_cast<uint8_t>(br.get_bits(7u));
+                        tr7 = static_cast<uint8_t>(br.get_bits(7u));
+                        bl7 = static_cast<uint8_t>(br.get_bits(7u));
+                        br7 = static_cast<uint8_t>(br.get_bits(7u));
+                    }
+                    const bool neut_uv = (br.get_bit() != 0u);
+                    uint8_t cb7 = 64u, cr7 = 64u;
+                    if (!neut_uv) {
+                        cb7 = static_cast<uint8_t>(br.get_bits(7u));
+                        cr7 = static_cast<uint8_t>(br.get_bits(7u));
+                    }
+                    const uint8_t aq_cls = (br.get_bit() != 0u) ? static_cast<uint8_t>(br.get_bits(2u)) : 0u;
+                    sb.mv_diff_qpel[0] = static_cast<int16_t>(static_cast<uint16_t>(tl7) | (static_cast<uint16_t>(tr7) << 8u));
+                    sb.mv_diff_qpel[1] = static_cast<int16_t>(static_cast<uint16_t>(bl7) | (static_cast<uint16_t>(br7) << 8u));
+                    sb.mv_diff_qpel[2] = static_cast<int16_t>(static_cast<uint16_t>(cb7) | (static_cast<uint16_t>(cr7) << 8u));
+                    sb.mv_diff_qpel[3] = 0;
+                    sb.reserved[0]     = static_cast<uint8_t>((aq_cls & 3u) | 4u);
+                    if (br.get_bit() != 0u) mask = br.get_bits(2u);
+                }
+                clear_unreceived_upper_layers(sb, static_cast<size_t>(sb_start) + sbi);
+            } else if (lay == 1u) {
                 const bool uv_any = (br.get_bit() != 0u);
                 const uint32_t ym = br.get_bits(7u);
                 const uint32_t um = uv_any ? br.get_bits(3u) : 0u;
                 mask = ym | (um << 7u);
-            }
-        } else {
-            if (br.get_bit() != 0u) {
+            } else {
                 const bool uv_any = (br.get_bit() != 0u);
                 const uint32_t ym = br.get_bits(8u);
                 const uint32_t um = uv_any ? br.get_bits(4u) : 0u;
                 mask = ym | (um << 8u);
             }
-        }
 
-        for (uint32_t k = 0u; k < gcnt; ++k) {
-            int16_t* qg = &sb.q[static_cast<size_t>(kLayerGroups[lay][k]) * 32u];
-            if (((mask >> k) & 1u) == 0u) {
-                std::memset(qg, 0, 32u * sizeof(int16_t));
-                continue;
-            }
-            const bool bypass = (br.get_bit() != 0u);
-            if (bypass) {
-                const uint32_t w = br.get_bits(4u) + 1u;
-                if (w > static_cast<uint32_t>(bit_depth) + 7u) return false;
-                for (int c = 0; c < 32; ++c) {
-                    const uint32_t a = br.get_bits(w);
-                    int v = static_cast<int>(a);
-                    if (a != 0u && br.get_bit() != 0u) v = -v;
-                    qg[c] = static_cast<int16_t>(v);
+            for (uint32_t k = 0u; k < gcnt; ++k) {
+                int16_t* qg = &sb.q[static_cast<size_t>(kLayerGroups[lay][k]) * 32u];
+                if (((mask >> k) & 1u) == 0u) {
+                    std::memset(qg, 0, 32u * sizeof(int16_t));
+                    continue;
                 }
-            } else {
-                const uint8_t s_bin = static_cast<uint8_t>(br.get_bits(3u));
-                if (t_cnt >= rans_grps) return false;
-                targets[t_cnt++] = {qg, s_bin};
+                const bool bypass = (br.get_bit() != 0u);
+                if (bypass) {
+                    const uint32_t w = br.get_bits(4u) + 1u;
+                    if (w > static_cast<uint32_t>(bit_depth) + 7u) return false;
+                    for (int c = 0; c < 32; ++c) {
+                        const uint32_t a = br.get_bits(w);
+                        int v = static_cast<int>(a);
+                        if (a != 0u && br.get_bit() != 0u) v = -v;
+                        qg[c] = static_cast<int16_t>(v);
+                    }
+                } else {
+                    const uint8_t s_bin = static_cast<uint8_t>(br.get_bits(3u));
+                    if (t_cnt >= rans_grps) return false;
+                    targets[t_cnt++] = {qg, s_bin};
+                }
+                if (br.bad) return false;
             }
-            if (br.bad) return false;
         }
     }
     if (t_cnt != rans_grps) return false;

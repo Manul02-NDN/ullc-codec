@@ -433,7 +433,8 @@ void EwRlcEncoder::encode_batch(std::span<AlfPacket> batch_pkts,
         if (pkt.size < kAlfHeaderBytes || pkt.size > kAlfMaxDatagramBytes) continue;
         tally_on_air = (pkt.tally() == TallyState::ProgramOnAir);
         const SubbandLayer lay = pkt.layer();
-        if (lay == SubbandLayer::L2_Detail) {
+        const bool protect_l2  = !pkt.ref_excludes_l2();
+        if (lay == SubbandLayer::L2_Detail && !protect_l2) {
             if (stream_id != 0u) {
                 stamp_alf_stream_and_fec_tag(pkt, stream_id, 0u, 0u);
             }
@@ -653,7 +654,8 @@ void EwRlcDecoder::try_extract_solved(uint8_t gen_id, std::vector<AlfPacket>& ou
                 }
                 const uint8_t* raw_pkt   = pr.rhs.data() + 2u;
                 const uint16_t pay_bytes = static_cast<uint16_t>(read_u16_le(raw_pkt + 22u) & 0x07FFu);
-                if (read_u32_le(raw_pkt + 0u) != kAlfMagicVer || kAlfHeaderBytes + pay_bytes != true_len) {
+                const uint32_t pkt_magic = read_u32_le(raw_pkt + 0u);
+                if ((pkt_magic != kAlfMagicVer && pkt_magic != kAlfMagicVerHe) || kAlfHeaderBytes + pay_bytes != true_len) {
                     continue;
                 }
                 uint32_t h = fnv1a_32_wire(raw_pkt, 28u);
@@ -702,7 +704,7 @@ void EwRlcDecoder::try_extract_solved(uint8_t gen_id, std::vector<AlfPacket>& ou
 
 void EwRlcDecoder::observe_source_packet(const AlfPacket& pkt, std::vector<AlfPacket>& out_recovered) {
     if (pkt.size < kAlfHeaderBytes || pkt.size > kAlfMaxDatagramBytes) return;
-    if (pkt.layer() == SubbandLayer::L2_Detail) return;
+    if (pkt.layer() == SubbandLayer::L2_Detail && pkt.ref_excludes_l2()) return;
 
     const uint32_t fid = pkt.frame_id();
     if (!has_frame_ || fid != frame_id_) {

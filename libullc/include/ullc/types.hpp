@@ -26,6 +26,37 @@ inline constexpr std::array<uint16_t, 3> kChromaLayerScaleQ8 = {346u, 397u, 461u
 inline constexpr int      kAnchorPeriodFrames      = 8;     // Whole-frame Anchor-Slot Stepping period K = 8
 inline constexpr uint16_t kAnchorStepScaleQ8       = 210u;  // 0.82 * delta* on anchor frames
 
+// ULLC High-Efficiency ("LU13") integer perceptual AQ & chroma refinement constants (0 FP, 0 LSB TX == RX)
+inline constexpr std::array<uint16_t, 4> kAqClassScaleQ8    = {256u, 176u, 216u, 336u}; // {1.00, 0.6875, 0.84375, 1.3125} in Q8
+inline constexpr std::array<uint16_t, 4> kAqClassInvScaleQ8 = {256u, 372u, 303u, 195u}; // round(65536 / kAqClassScaleQ8)
+inline constexpr uint16_t kHeChromaRefineQ8                 = 208u;                     // 0.8125x -> chroma {1.10, 1.26, 1.46}
+inline constexpr uint16_t kHeChromaInvRefineQ8              = 315u;                     // round(65536 / 208)
+
+constexpr uint16_t scale_aq_step_q4(uint16_t step_q4, uint8_t aq_class) noexcept {
+    const uint32_t cls = static_cast<uint32_t>(aq_class) & 3u;
+    if (cls == 0u) return step_q4;
+    const uint32_t scaled = (static_cast<uint32_t>(step_q4) * kAqClassScaleQ8[cls] + 128u) >> 8u;
+    return static_cast<uint16_t>((scaled < 1u) ? 1u : ((scaled > 65535u) ? 65535u : scaled));
+}
+
+constexpr uint16_t refine_he_chroma_step_q4(uint16_t duv_q4) noexcept {
+    const uint32_t scaled = (static_cast<uint32_t>(duv_q4) * kHeChromaRefineQ8 + 128u) >> 8u;
+    return static_cast<uint16_t>((scaled < 1u) ? 1u : ((scaled > 65535u) ? 65535u : scaled));
+}
+
+// Pure-integer 4-corner bilinear planar intra predictor for 32x16 luma superblock (power-of-2 >> 9, 0 FP, 0 LSB)
+constexpr uint8_t intra_planar_luma_px(int lx, int ly, uint8_t tl7, uint8_t tr7, uint8_t bl7, uint8_t br7) noexcept {
+    const int tl = static_cast<int>(tl7 & 0x7Fu) << 1;
+    const int tr = static_cast<int>(tr7 & 0x7Fu) << 1;
+    const int bl = static_cast<int>(bl7 & 0x7Fu) << 1;
+    const int br = static_cast<int>(br7 & 0x7Fu) << 1;
+    const int v  = ((32 - lx) * (16 - ly) * tl + lx * (16 - ly) * tr +
+                    (32 - lx) * ly * bl + lx * ly * br + 256) >> 9;
+    return static_cast<uint8_t>((v < 0) ? 0 : ((v > 255) ? 255 : v));
+}
+
+struct alignas(4) QuantizedSuperblock;
+
 enum class SubbandLayer : uint8_t {
     L0_Base   = 0, // Y groups 0..1 + UV group 16 (3 groups, never RDO-zeroed; DSCP CS6 / AC_VO)
     L1_Mid    = 1, // Y groups 2..7 + UV groups 17..19 (9 groups; DSCP CS4 / AC_VI)
@@ -154,6 +185,24 @@ void deblock_8x8_luma_normative(
     uint16_t frame_delta_q4,
     int batch_height_px,
     int eff_y_clean = -1,
+    const ReferenceSlotBank* slot_bank = nullptr,
+    int slot_idx = 0
+) noexcept;
+
+// ULLC High-Efficiency ("LU13") normative deblocking with pure-integer Boundary Strength (bS == 0) gate:
+// Skips 8x8 boundary filtering (d = 0) when both adjacent 8x8 blocks are Inter, share the same ref_slot,
+// have zero quantized luma coefficients (CBF == 0), and have continuous motion vectors (|dMV_x| < 4 && |dMV_y| < 4 qpel).
+// Eliminates 60 Hz iterative reference-slot erosion on static detail while remaining 100% bit-exact (0 FP, 0 LSB).
+void deblock_8x8_luma_normative_he(
+    uint8_t* img,
+    int width,
+    int height,
+    int stride,
+    uint16_t frame_delta_q4,
+    int batch_height_px,
+    int eff_y_clean,
+    std::span<const QuantizedSuperblock> frame_sbs,
+    bool ref_excludes_l2,
     const ReferenceSlotBank* slot_bank = nullptr,
     int slot_idx = 0
 ) noexcept;

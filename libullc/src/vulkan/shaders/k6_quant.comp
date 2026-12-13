@@ -1,11 +1,13 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "tx_common.glsl"
-// k6a / k6b: deadzone quantization with LUT[delta*] steps; an L1/L2 group whose only non-zero level is a single +-1 is
-// dropped (same integer rule as the former NEON quantizer).
-// Gate M9.8: In deep dark shadow blocks (mean_Y < 36) at coarse quantization (delta_q4 > 220), widens the deadzone
-// strictly for high-frequency chroma AC groups (g >= 17, L1/L2 chroma) to suppress ISO noise q_uv=+-1 color flashes
-// on black monitors/shadows (100% encoder-side, 0 LSB normative decoder compatible).
+// k6a / k6b: deadzone quantization with LUT[delta*] steps.
+// - In "LU12" baseline mode: bit-identical to Gate M9.8.
+// - In "LU13" High-Efficiency mode:
+//   * Per-SB 4-class perceptual AQ (kAqInvScaleQ8) + sharper chroma scales (315/256)
+//   * Texture-preserving rounding offsets xi_he = {0.30, 0.32, 0.33} with zero luma s_sum==1 texture wipe
+//   * Caches 8-bit `luma_cbf_mask8` in `qsb.reserved[1]` for `k7b/k7c` bS==0 deblock gate and normalizes
+//     zero-coeff Inter SBs to aq_class=0 so they merge into 0-bit Skip Run-Length sequences.
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 1, std430) readonly buffer Coeff { uint coeff[]; };
 layout(set = 0, binding = 4, std430) readonly buffer Cur   { uint cur[]; };
@@ -15,6 +17,8 @@ layout(set = 0, binding = 7, std430) readonly buffer State { uint st[]; };
 shared uint s_q[384];
 shared uint s_sum[24];
 shared uint s_sum_y;
+shared uint s_any_nz;
+shared uint s_cbf_mask8;
 
 uint group_layer(uint g) {
     return (g < 16u) ? ((g < 2u) ? 0u : ((g < 8u) ? 1u : 2u)) : ((g == 16u) ? 0u : ((g < 20u) ? 1u : 2u));
@@ -26,10 +30,13 @@ void main() {
     if (sb >= pc.sb_cols * pc.sb_rows) return;
     uint tid = gl_LocalInvocationID.x;
     if (tid < 24u) s_sum[tid] = 0u;
-    if (tid == 0u) s_sum_y = 0u;
+    if (tid == 0u) {
+        s_sum_y     = 0u;
+        s_any_nz    = 0u;
+        s_cbf_mask8 = 0u;
+    }
     barrier();
 
-    // Sample 256 luma pixels of this 32x16 superblock (64 coalesced uint32 loads -> 4 px/thread) for dark-block detection
     {
         uint sbx = sb % pc.sb_cols, sby = sb / pc.sb_cols;
         uint row = (tid >> 3u) * 2u;
@@ -40,15 +47,27 @@ void main() {
     }
     barrier();
 
+    bool he          = (pc.flags & kFlagHe) != 0u;
+    uint q0          = sb * kQsbWords;
+    uint hdr         = qsb[q0 + 2u];
+    bool intra       = ((hdr >> 8u) & 0xFFu) != 0u;
+    uint aq_cls      = he ? ((hdr >> 16u) & 3u) : 0u;
+    uint aq_inv_q8   = kAqInvScaleQ8[aq_cls];
     bool dark_coarse = ((s_sum_y >> 8u) < 36u) && (st[0] > 220u);
 
-    const uint xi[3] = uint[3](17039u, 14418u, 12452u);
+    const uint xi_base[3] = uint[3](17039u, 14418u, 12452u);
+    const uint xi_he[3]   = uint[3](19661u, 20972u, 21627u);
+
     for (uint k = 0u; k < 6u; ++k) {
         uint idx = k * 64u + tid;
         uint g = idx >> 4u, lay = group_layer(g);
         uint inv = (g >= 16u) ? st[kStLut + 4u + lay]
                               : ((g == 0u && (idx & 15u) < 4u) ? st[kStLut + 3u] : st[kStLut + lay]);
-        uint xi_eff = (dark_coarse && g >= 17u) ? 7864u : xi[lay];
+        if (he) {
+            if (g >= 16u) inv = max(1u, (inv * 315u + 128u) >> 8u);
+            if (aq_cls != 0u) inv = max(1u, (inv * aq_inv_q8 + 128u) >> 8u);
+        }
+        uint xi_eff = (dark_coarse && g >= 17u) ? 7864u : (he ? xi_he[lay] : xi_base[lay]);
         uint p = coeff[sb * 384u + idx];
         int c0 = lo16(p), c1 = hi16(p);
         uint m0 = uint(abs(c0)), m1 = uint(abs(c1));
@@ -58,9 +77,35 @@ void main() {
         if (a0 + a1 != 0u) atomicAdd(s_sum[g], a0 + a1);
     }
     barrier();
-    uint base = sb * kQsbWords + kQsbCoeff;
+
+    uint base      = q0 + kQsbCoeff;
+    uint max_ref_g = ((pc.flags & kFlagExclL2) != 0u) ? 8u : 16u;
     for (uint k = 0u; k < 6u; ++k) {
         uint idx = k * 64u + tid, g = idx >> 4u;
-        qsb[base + idx] = (group_layer(g) != 0u && s_sum[g] == 1u) ? 0u : s_q[idx];
+        bool drop_grp = (!he && group_layer(g) != 0u && s_sum[g] == 1u) ||
+                        (he && dark_coarse && g >= 17u && s_sum[g] == 1u);
+        uint out_w = drop_grp ? 0u : s_q[idx];
+        qsb[base + idx] = out_w;
+        if (he && out_w != 0u) {
+            atomicOr(s_any_nz, 1u);
+            if (g < max_ref_g) {
+                uint bp = idx & 3u;
+                uint m8 = ((lo16(out_w) != 0) ? (1u << (bp * 2u)) : 0u) |
+                          ((hi16(out_w) != 0) ? (1u << (bp * 2u + 1u)) : 0u);
+                atomicOr(s_cbf_mask8, m8);
+            }
+        }
+    }
+
+    if (he) {
+        barrier();
+        if (tid == 0u) {
+            uint new_hdr = hdr & 0x00FFFFFFu;
+            if (!intra && s_any_nz == 0u) {
+                new_hdr &= ~0x00030000u; // Zero-coeff Inter SB -> neutral aq_class=0 for Skip Run-Length
+            }
+            new_hdr |= ((s_cbf_mask8 & 0xFFu) << 24u);
+            qsb[q0 + 2u] = new_hdr;
+        }
     }
 }

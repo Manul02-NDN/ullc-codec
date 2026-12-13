@@ -886,12 +886,13 @@ bool UllcD3d11ReceiverEngine::reconstruct_frame_gpu(
     bool     gmc_identity,
     bool     use_single_step,
     double&  out_gpu_us,
-    uint64_t& out_shared_handle)
+    uint64_t& out_shared_handle,
+    bool     high_efficiency)
 {
     // Synchronous form (offline tests / readback paths). The live RX thread uses submit + poll instead.
     uint32_t ring = 0u;
     if (!submit_frame_gpu(frame_sbs, slot_bank, cur_slot, fallback_slot, frame_delta_q4, batch_height_px, eff_y_clean,
-                          ref_excludes_l2, gmc_identity, use_single_step, ring)) {
+                          ref_excludes_l2, gmc_identity, use_single_step, ring, false, nullptr, high_efficiency)) {
         return false;
     }
     (void)poll_frame_gpu(ring, true, out_gpu_us);
@@ -945,7 +946,8 @@ bool UllcD3d11ReceiverEngine::submit_frame_gpu(
     bool     use_single_step,
     uint32_t& out_ring,
     bool     skip_slot_writeback,
-    const bool* clean_slot_mask)
+    const bool* clean_slot_mask,
+    bool     high_efficiency)
 {
     const uint32_t total_sb = impl_->sb_cols_ * impl_->sb_rows_;
     if (!impl_->dev_ || frame_sbs.size() < total_sb || cur_slot >= 5u || fallback_slot >= 5u) return false;
@@ -976,11 +978,19 @@ bool UllcD3d11ReceiverEngine::submit_frame_gpu(
 
         const uint32_t mv0 = is_dirty ? 0u : (uint32_t(uint16_t(qsb.mv_diff_qpel[0])) | (uint32_t(uint16_t(qsb.mv_diff_qpel[1])) << 16u));
         const uint32_t mv1 = is_dirty ? 0u : (uint32_t(uint16_t(qsb.mv_diff_qpel[2])) | (uint32_t(uint16_t(qsb.mv_diff_qpel[3])) << 16u));
+        const uint32_t he_meta = (high_efficiency && !is_dirty) ? (uint32_t(qsb.reserved[0] & 0x07u) << 16u) : 0u;
         const uint32_t flg = (qsb.is_intra && !is_dirty ? 1u : 0u)
                            | (is_dirty ? 2u : 0u)
                            | (gmc_identity ? 4u : 0u)
-                           | (ref_slot << 8u);
-        impl_->cpu_meta_upload_[sb] = SbMetaGpu{int32_t(mv0), int32_t(mv1), int32_t(flg), 0};
+                           | (ref_slot << 8u)
+                           | he_meta;
+        int32_t cbf_packed = 0;
+        if (high_efficiency && !is_dirty) {
+            const uint8_t cbf_ref = compute_sb_luma_cbf_mask8(qsb, ref_excludes_l2);
+            const uint8_t cbf_dsp = ref_excludes_l2 ? compute_sb_luma_cbf_mask8(qsb, false) : cbf_ref;
+            cbf_packed = static_cast<int32_t>(uint32_t(cbf_ref) | (uint32_t(cbf_dsp) << 8u));
+        }
+        impl_->cpu_meta_upload_[sb] = SbMetaGpu{int32_t(mv0), int32_t(mv1), int32_t(flg), cbf_packed};
     }
 
     const uint32_t ibuf = impl_->in_flight_cursor_ % uint32_t(Impl::kInFlightBufs);
@@ -1008,7 +1018,7 @@ bool UllcD3d11ReceiverEngine::submit_frame_gpu(
     cb.frame_delta_q4  = frame_delta_q4;
     cb.batch_height_px = batch_height_px;
     cb.eff_y_clean     = eff_y_clean;
-    cb.ref_excludes_l2 = (ref_excludes_l2 ? 1u : 0u) | (skip_slot_writeback ? 2u : 0u);
+    cb.ref_excludes_l2 = (ref_excludes_l2 ? 1u : 0u) | (skip_slot_writeback ? 2u : 0u) | (high_efficiency ? 4u : 0u);
     cb.use_single_step = use_single_step ? 1u : 0u;
     for (size_t i = 0; i < 16u; ++i) cb.pos_of_rank_words[i] = impl_->packed_pos_lut_[i];
 
@@ -1225,6 +1235,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         int16_t  cur_eff_y_clean       = -1;
         bool     cur_is_anchor         = false;
         bool     cur_ref_excl_l2       = false;
+        bool     cur_is_he             = false;
         uint8_t  cur_active_layers     = 7u;
         uint8_t  cur_b7_expect_mask    = 0u; // active layers of the final batch (7) of the current frame
         uint8_t  cur_b7_done_mask      = 0u; // layers whose LAST batch-7 source packet arrived
@@ -1805,7 +1816,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             const bool sub_ok = submit_frame_gpu(cur_sbs, &slot_bank, dst_slot, conceal_slot,
                                                  cur_delta_q4, batch_h_px, cur_eff_y_clean,
                                                  cur_ref_excl_l2, true, false, out_ring,
-                                                 !can_commit_slot, clean_mask_snap.data());
+                                                 !can_commit_slot, clean_mask_snap.data(),
+                                                 cur_is_he);
             {
                 const double wall_us = static_cast<double>(mono_qpc_ns() - recon_t0) * 1e-3;
                 std::lock_guard<std::mutex> lk(impl_->stats_mu_);
@@ -1877,6 +1889,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             cur_b0_rx_ns    = 0ull;
             cur_first_rx_ns = rx_ns;
             cur_l2_rx_cnt   = 0u;
+            cur_is_he       = false;
             cur_b7_expect_mask = 0u;
             cur_b7_done_mask   = 0u;
             std::fill(cur_sbs.begin(), cur_sbs.end(), QuantizedSuperblock{});
@@ -1941,6 +1954,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             cur_eff_y_clean   = static_cast<int16_t>(read_u16_le(dgram.data() + 14u));
             cur_is_anchor     = is_anc;
             cur_ref_excl_l2   = unpack_alf_ref_excludes_l2(flg);
+            cur_is_he         = (read_u32_le(dgram.data()) == kAlfMagicVerHe);
             cur_active_layers = unpack_alf_active_layers(flg);
             if ((dgram[16] & 0x0Fu) == 0u && cur_b0_rx_ns == 0ull) {
                 cur_b0_rx_ns = rx_ns;
@@ -1948,16 +1962,16 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             if (unpack_alf_layer(flg) == SubbandLayer::L2_Detail) {
                 ++cur_l2_rx_cnt;
             }
-            if ((dgram[16] & 0x0Fu) == 7u) {
-                // Final-batch bookkeeping for the quiet-gap partial finalize (see the `got == 0` branch below).
+            const uint16_t sb_start_hdr  = read_u16_le(dgram.data() + 8u);
+            const uint16_t sb_count_hdr  = read_u16_le(dgram.data() + 10u);
+            if ((dgram[16] & 0x0Fu) == 7u || (uint32_t(sb_start_hdr) + uint32_t(sb_count_hdr) >= total_sb)) {
+                // Final-batch bookkeeping for the quiet-gap partial finalize & coalesced slices.
                 cur_b7_expect_mask = unpack_alf_active_layers(flg);
                 if (dgram[18] != 0u && static_cast<uint8_t>(dgram[17] + 1u) == dgram[18]) {
                     cur_b7_done_mask = static_cast<uint8_t>(cur_b7_done_mask | (1u << static_cast<uint32_t>(unpack_alf_layer(flg))));
                 }
             }
 
-            const uint16_t sb_start_hdr  = read_u16_le(dgram.data() + 8u);
-            const uint16_t sb_count_hdr  = read_u16_le(dgram.data() + 10u);
             const uint8_t  inactive_bits = static_cast<uint8_t>((~cur_active_layers) & 0x7u);
             const uint64_t d0 = mono_qpc_ns();
             const bool dec_ok = decode_alf_packet_rans4(dgram, 8u, cur_sbs, nullptr, 0, &rx_trk);
@@ -2125,6 +2139,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 impl_.get(), impl_->local_obs_tally_.load(std::memory_order_relaxed));
             if (impl_->cfg_.is_obs_host) {
                 impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, obs_lvl, now_ns);
+            } else {
+                impl_->tdma_reg_.update_monitor_tally(impl_->cfg_.stream_id, obs_lvl);
             }
 
             if (!impl_->owner_mutex_.is_primary()) {
@@ -2350,7 +2366,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         }
                     } else if (magic == kUllcWakeMagic) {
                         accum_wire_bytes -= len; // Cross-process tally wake: `check_and_send_urgent_tally_c` above did the work
-                    } else if (magic == kAlfMagicVer && len <= kAlfMaxDatagramBytes) {
+                    } else if ((magic == kAlfMagicVer || magic == kAlfMagicVerHe) && len <= kAlfMaxDatagramBytes) {
                         // Gate M6 §2.3: Never allow U2 (CS0) or U1 (CS1) source ports on 4-socket Darwin TX
                         // to hijack `ctrl_peer`! If LVSP supplied `camera_ctrl_port`, force `sin_port` to it;
                         // in signalless mode, only seed `ctrl_peer` from `SubbandLayer::L0_Base` (`fd_cs4`).
@@ -2452,6 +2468,8 @@ bool UllcD3d11ReceiverEngine::stop_and_check_last_consumer() {
             if (local.after != local.before) {
                 if (impl_->cfg_.is_obs_host) {
                     impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, local.after, mono_qpc_ns());
+                } else {
+                    impl_->tdma_reg_.update_monitor_tally(impl_->cfg_.stream_id, local.after);
                 }
                 impl_->shm_ring_.request_urgent_tally_push();
                 send_loopback_wake(impl_->shm_ring_.bound_udp_port(), impl_->cfg_.stream_id);
@@ -2485,6 +2503,8 @@ void UllcD3d11ReceiverEngine::set_obs_tally_state(uint8_t obs_level) noexcept {
     const uint8_t after  = c.attached ? c.after  : obs_level;
     if (impl_->cfg_.is_obs_host) {
         impl_->tdma_reg_.update_obs_tally(impl_->cfg_.stream_id, after, mono_qpc_ns());
+    } else {
+        impl_->tdma_reg_.update_monitor_tally(impl_->cfg_.stream_id, after);
     }
     if (after != before) {
         impl_->shm_ring_.request_urgent_tally_push();

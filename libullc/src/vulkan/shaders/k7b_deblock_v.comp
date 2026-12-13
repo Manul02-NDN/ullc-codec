@@ -6,10 +6,29 @@
 // neighbouring edges are two words apart, so no word is shared between invocations.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 5, std430) buffer Slots { uint slots[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Qsb   { uint qsb[]; };
 layout(set = 0, binding = 7, std430) readonly buffer State { uint st[]; };
+
+bool bs_zero_edge(int px_p, int py_p, int px_q, int py_q) {
+    uint sb_p = uint(py_p >> 4) * pc.sb_cols + uint(px_p >> 5);
+    uint sb_q = uint(py_q >> 4) * pc.sb_cols + uint(px_q >> 5);
+    uint hp   = qsb[sb_p * kQsbWords + 2u];
+    uint hq   = qsb[sb_q * kQsbWords + 2u];
+    if ((((hp | hq) >> 8u) & 0xFFu) != 0u) return false;
+    uint bp = uint(((py_p >> 3) & 1) * 4 + ((px_p >> 3) & 3));
+    uint bq = uint(((py_q >> 3) & 1) * 4 + ((px_q >> 3) & 3));
+    if ((((hp >> (24u + bp)) | (hq >> (24u + bq))) & 1u) != 0u) return false;
+    if ((hp & 7u) != (hq & 7u)) return false;
+    uint wp = qsb[sb_p * kQsbWords + uint((px_p >> 4) & 1)];
+    uint wq = qsb[sb_q * kQsbWords + uint((px_q >> 4) & 1)];
+    if (abs(lo16(wp) - lo16(wq)) >= 4 || abs(hi16(wp) - hi16(wq)) >= 4) return false;
+    return true;
+}
+
 void main() {
     uint x = (gl_GlobalInvocationID.x + 1u) * 8u, y = gl_GlobalInvocationID.y;
     if (x + 2u > pc.width || y >= pc.height) return;
+    if (((pc.flags & kFlagHe) != 0u) && bs_zero_edge(int(x - 1u), int(y), int(x), int(y))) return;
     uint i = (pc.dst_slot * frame_bytes() + y * pc.width + x) >> 2u;
     uint a = slots[i - 1u], b = slots[i];
     int p1 = int((a >> 16u) & 0xFFu), p0 = int(a >> 24u), q0 = int(b & 0xFFu), q1 = int((b >> 8u) & 0xFFu);

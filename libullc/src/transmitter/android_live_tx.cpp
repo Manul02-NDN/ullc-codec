@@ -169,6 +169,8 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<bool>     auto_tally_bitrate{true};
     std::atomic<uint32_t> desired_width{1920u};
     std::atomic<uint32_t> desired_height{1080u};
+    std::atomic<uint32_t> target_fps{60u};
+    std::atomic<int64_t>  next_accept_ts_ns{0};
     // Gate M7 thermal guard: the resolution OBS asked for, and the guard level (0 = normal, 1 = SEVERE 720p30,
     // 2 = CRITICAL 720p15 + forced DropL2).
     std::atomic<uint32_t> user_width{1920u};
@@ -312,6 +314,8 @@ struct UllcAndroidLiveTransmitter::Impl {
         int16_t                                           eff_y_clean   = -1;
         uint8_t                                           pkt_flags     = 0u;
         uint8_t                                           tally_air     = 0u;
+        uint32_t                                          eff_kbps      = 35000u;
+        uint32_t                                          active_fps    = 60u;
         uint32_t                                          target_frame_bytes = 0u; // tally/thermal target before rc_corr
         uint64_t                                          capture_ts_ns = 0ull;
         uint64_t                                          tx_slot_hash  = 0ull;
@@ -395,6 +399,42 @@ struct UllcAndroidLiveTransmitter::Impl {
     std::atomic<uint32_t> cadence_stride{1u};   // current camera-frame decimation (1 = every frame)
     std::atomic<uint32_t> sensor_dt_us{16667u}; // EMA of the camera frame period
 
+    bool should_skip_for_target_cadence(int64_t frame_ts_ns) noexcept {
+        const uint32_t therm_lvl = thermal_level.load(std::memory_order_acquire);
+        const uint32_t usr_fps   = std::clamp(target_fps.load(std::memory_order_relaxed), 15u, 60u);
+        const bool pvw_slow      = cfg.preview_half_cadence &&
+                                   (active_tally_on_air.load(std::memory_order_acquire) == 0u);
+        uint32_t want_fps = usr_fps;
+        if (therm_lvl >= 2u)      want_fps = std::min(want_fps, 15u);
+        else if (therm_lvl >= 1u) want_fps = std::min(want_fps, 30u);
+        else if (pvw_slow)        want_fps = std::min(want_fps, 30u);
+
+        const double sens_us  = std::max(4000.0, double(sensor_dt_us.load(std::memory_order_relaxed)));
+        const double sens_fps = 1e6 / sens_us;
+        if (sens_fps <= double(want_fps) * 1.08) {
+            next_accept_ts_ns.store(0, std::memory_order_relaxed);
+            cadence_phase.store(0u, std::memory_order_relaxed);
+            cadence_stride.store(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const int64_t want_period_ns = int64_t(1'000'000'000LL / int64_t(want_fps));
+        const int64_t tol_ns         = int64_t(sens_us * 420.0);
+        int64_t nxt = next_accept_ts_ns.load(std::memory_order_relaxed);
+        if (frame_ts_ns <= 0 || nxt <= 0 ||
+            frame_ts_ns > nxt + 4 * want_period_ns ||
+            frame_ts_ns < nxt - 8 * want_period_ns) {
+            next_accept_ts_ns.store(frame_ts_ns + want_period_ns, std::memory_order_relaxed);
+            return false;
+        }
+        if (frame_ts_ns + tol_ns < nxt) {
+            return true;
+        }
+        int64_t updated = nxt + want_period_ns;
+        if (updated <= frame_ts_ns) updated = frame_ts_ns + want_period_ns;
+        next_accept_ts_ns.store(updated, std::memory_order_relaxed);
+        return false;
+    }
+
     mutable std::mutex stats_mu;
     AndroidLiveTxStats stats{};
     std::vector<double> rtt_samples_ms;
@@ -436,19 +476,27 @@ uint8_t UllcAndroidLiveTransmitter::reconfigure(uint32_t on_air_kbps,
                                                 uint32_t preview_kbps,
                                                 bool     auto_tally_bitrate,
                                                 uint32_t width,
-                                                uint32_t height) noexcept {
-    if (on_air_kbps >= 4000u) {
+                                                uint32_t height,
+                                                uint32_t target_fps) noexcept {
+    if (on_air_kbps >= 3000u) {
         impl_->target_on_air_kbps.store(on_air_kbps, std::memory_order_relaxed);
     }
     if (preview_kbps >= 2000u) {
         impl_->target_preview_kbps.store(preview_kbps, std::memory_order_relaxed);
     }
+    if (target_fps >= 15u && target_fps <= 60u) {
+        impl_->target_fps.store(target_fps, std::memory_order_relaxed);
+        impl_->next_accept_ts_ns.store(0, std::memory_order_relaxed);
+    }
     impl_->auto_tally_bitrate.store(auto_tally_bitrate, std::memory_order_relaxed);
     impl_->last_peer_alive_ns.store(mono_ns(), std::memory_order_release);
     impl_->in_warm_standby.store(false, std::memory_order_release);
 
-    const uint32_t user_w = (width > 0u && width <= 1280u) ? 1280u : 1920u;
-    const uint32_t user_h = (user_w == 1280u || (height > 0u && height <= 720u)) ? 720u : 1080u;
+    const uint32_t cur_uw = impl_->user_width.load(std::memory_order_relaxed);
+    const uint32_t cur_uh = impl_->user_height.load(std::memory_order_relaxed);
+    const uint32_t user_w = (width == 0u) ? (cur_uw ? cur_uw : 1920u) : ((width <= 1280u) ? 1280u : 1920u);
+    const uint32_t user_h = (width == 0u && height == 0u) ? (cur_uh ? cur_uh : 1080u)
+                                                          : ((user_w == 1280u || (height > 0u && height <= 720u)) ? 720u : 1080u);
     impl_->user_width.store(user_w, std::memory_order_relaxed);
     impl_->user_height.store(user_h, std::memory_order_relaxed);
     // While the thermal guard holds 720p30, an OBS-side resolution request only updates what is restored later.
@@ -543,17 +591,20 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
     const uint32_t init_pvw_kbps    = (cfg.preview_kbps > 0u) ? cfg.preview_kbps : 12000u;
     const uint8_t  init_ep          = (cfg.initial_epoch_id == 0u) ? 1u : cfg.initial_epoch_id;
 
+    const uint32_t init_fps         = std::clamp(cfg.target_fps > 0u ? cfg.target_fps : 60u, 15u, 60u);
     impl_->target_on_air_kbps.store(init_on_air_kbps, std::memory_order_relaxed);
     impl_->target_preview_kbps.store(init_pvw_kbps, std::memory_order_relaxed);
     impl_->auto_tally_bitrate.store(cfg.auto_tally_bitrate, std::memory_order_relaxed);
     impl_->desired_width.store(init_w, std::memory_order_relaxed);
     impl_->desired_height.store(init_h, std::memory_order_relaxed);
+    impl_->target_fps.store(init_fps, std::memory_order_relaxed);
+    impl_->next_accept_ts_ns.store(0, std::memory_order_relaxed);
     impl_->user_width.store(init_w, std::memory_order_relaxed);
     impl_->user_height.store(init_h, std::memory_order_relaxed);
     impl_->thermal_level.store(0u, std::memory_order_relaxed);
     impl_->cadence_phase.store(0u, std::memory_order_relaxed);
     impl_->cadence_stride.store(1u, std::memory_order_relaxed);
-    impl_->sensor_dt_us.store(16667u, std::memory_order_relaxed);
+    impl_->sensor_dt_us.store(static_cast<uint32_t>(1'000'000u / init_fps), std::memory_order_relaxed);
     impl_->active_epoch_id.store(init_ep, std::memory_order_relaxed);
     impl_->force_anchor_req.store(true, std::memory_order_relaxed);
     impl_->epoch_reset_req.store(false, std::memory_order_relaxed);
@@ -572,6 +623,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         impl_->stats                   = AndroidLiveTxStats{};
         impl_->stats.active_width      = init_w;
         impl_->stats.active_height     = init_h;
+        impl_->stats.active_fps        = init_fps;
         impl_->stats.active_epoch_id   = init_ep;
         impl_->stats.last_tally_on_air = cfg.initial_tally_on_air ? 1u : 0u;
         impl_->stats.target_kbps       = (cfg.initial_tally_on_air || !cfg.auto_tally_bitrate) ? init_on_air_kbps : init_pvw_kbps;
@@ -1019,38 +1071,90 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const uint64_t t_rans0 = mono_ns();
             std::atomic<bool> gpu_lost{false};
             const uint16_t batch_stride = job.is_720p ? 240u : 540u;
-            const uint16_t last_cnt     = job.is_720p ? 120u : 300u;
+            const uint16_t total_sbs_u16 = static_cast<uint16_t>(job_sbs.size());
+            for (int b = 0; b < 8; ++b) batch_pkts[b].clear();
+
+            // Adaptive ALF packet coalescing across 6..65 Mbps:
+            //   <= 15 Mbps : 1 full-frame coalesced slice (batch_id=7) -> fills ~1168 B MTU, eliminates tiny fragments!
+            //   16..28 Mbps: 2 slices (Batch 0 on fence[0] + coalesced Batches 1..7 on fence[1] with batch_id=7)
+            //   29..42 Mbps: 4 slices (batch_ids {0, 2, 4, 7})
+            //   >  42 Mbps : 8 subframe slices (batch_ids {0..7})
+            struct CoalescedSlice { uint8_t bid; uint16_t sb0; uint16_t cnt; };
+            CoalescedSlice slices[8]{};
+            int n_slices = 0;
+            if (job.eff_kbps <= 15000u) {
+                slices[0] = {7u, 0u, total_sbs_u16};
+                n_slices  = 1;
+            } else if (job.eff_kbps <= 28000u) {
+                const uint16_t c0 = std::min<uint16_t>(batch_stride, total_sbs_u16);
+                slices[0] = {0u, 0u, c0};
+                slices[1] = {7u, c0, static_cast<uint16_t>(total_sbs_u16 - c0)};
+                n_slices  = (slices[1].cnt > 0u) ? 2 : 1;
+                if (n_slices == 1) slices[0].bid = 7u;
+            } else if (job.eff_kbps <= 42000u) {
+                const uint16_t s2 = static_cast<uint16_t>(batch_stride * 2u);
+                slices[0] = {0u, 0u,               s2};
+                slices[1] = {2u, s2,               s2};
+                slices[2] = {4u, uint16_t(s2 * 2u), s2};
+                slices[3] = {7u, uint16_t(s2 * 3u), static_cast<uint16_t>(total_sbs_u16 - s2 * 3u)};
+                n_slices  = 4;
+            } else {
+                const uint16_t last_cnt = job.is_720p ? 120u : 300u;
+                for (int b = 0; b < 8; ++b) {
+                    slices[b] = {static_cast<uint8_t>(b),
+                                 static_cast<uint16_t>(b * batch_stride),
+                                 (b == 7) ? last_cnt : batch_stride};
+                }
+                n_slices = 8;
+            }
 
             std::atomic<uint64_t> frame_intra_sbs_atomic{0ull};
             const uint64_t frame_total_sbs = uint64_t(job_sbs.size());
-            rans_pool.run_3way([&](int wid) {
-                const int b0 = (wid == 0) ? 0 : (wid == 1 ? 3 : 6);
-                const int b1 = (wid == 0) ? 3 : (wid == 1 ? 6 : 8);
-                uint64_t local_intra = 0ull;
-                for (int b = b0; b < b1; ++b) {
-                    const uint16_t sb0 = static_cast<uint16_t>(b * batch_stride);
-                    const uint16_t cnt = (b == 7) ? last_cnt : batch_stride;
-                    batch_pkts[b].clear();
+            auto encode_one_slice = [&](const CoalescedSlice& sl) {
+                if (sl.cnt == 0u) return;
 #if defined(__ANDROID__)
-                    if (b > 0 && job.gpu && !job.gpu->enc->wait_rest(job.gpu->ring)) {
-                        gpu_lost.store(true, std::memory_order_relaxed);
-                        return;
-                    }
+                if (sl.sb0 > 0u && job.gpu && !job.gpu->enc->wait_rest(job.gpu->ring)) {
+                    gpu_lost.store(true, std::memory_order_relaxed);
+                    return;
+                }
 #endif
-                    for (uint16_t i = 0u; i < cnt; ++i) {
-                        local_intra += job_sbs[sb0 + i].is_intra ? 1ull : 0ull;
-                    }
-                    encode_batch_rans4_alf({&job_sbs[sb0], cnt}, job.frame_id, static_cast<uint8_t>(b), sb0,
-                                           job.delta_q4, job.eff_y_clean, job.pkt_flags, 8u,
-                                           batch_pkts[b]);
-                    if (job.epoch_id != 0u || job.is_720p) {
-                        for (auto& pkt : batch_pkts[b]) {
-                            stamp_alf_epoch_and_res(pkt, job.epoch_id, job.is_720p);
-                        }
-                    }
+                uint64_t local_intra = 0ull;
+                for (uint16_t i = 0u; i < sl.cnt; ++i) {
+                    local_intra += job_sbs[sl.sb0 + i].is_intra ? 1ull : 0ull;
                 }
                 frame_intra_sbs_atomic.fetch_add(local_intra, std::memory_order_relaxed);
-            });
+                encode_batch_rans4_alf({&job_sbs[sl.sb0], sl.cnt}, job.frame_id, sl.bid, sl.sb0,
+                                       job.delta_q4, job.eff_y_clean, job.pkt_flags, 8u,
+                                       batch_pkts[sl.bid]);
+                if (job.epoch_id != 0u || job.is_720p) {
+                    for (auto& pkt : batch_pkts[sl.bid]) {
+                        stamp_alf_epoch_and_res(pkt, job.epoch_id, job.is_720p);
+                    }
+                }
+            };
+
+            if (n_slices == 1) {
+#if defined(__ANDROID__)
+                if (job.gpu && !job.gpu->enc->wait_rest(job.gpu->ring)) {
+                    gpu_lost.store(true, std::memory_order_relaxed);
+                } else
+#endif
+                {
+                    encode_one_slice(slices[0]);
+                }
+            } else if (n_slices == 2) {
+                encode_one_slice(slices[0]); // Runs immediately on fence[0] while GPU finishes rest!
+                encode_one_slice(slices[1]);
+            } else {
+                rans_pool.run_3way([&](int wid) {
+                    const int s0 = (wid * n_slices) / 3;
+                    const int s1 = ((wid + 1) * n_slices) / 3;
+                    for (int s = s0; s < s1; ++s) {
+                        encode_one_slice(slices[s]);
+                        if (gpu_lost.load(std::memory_order_relaxed)) return;
+                    }
+                });
+            }
             const uint64_t frame_intra_sbs = frame_intra_sbs_atomic.load(std::memory_order_relaxed);
             if (gpu_lost.load(std::memory_order_relaxed)) {
                 impl_->force_anchor_req.store(true, std::memory_order_release);
@@ -1100,19 +1204,46 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             uint64_t frame_pkts = 0ull, frame_reps = 0ull, frame_inj_drop = 0ull, frame_bytes = 0ull;
             uint64_t frame_layer_bytes[3] = {0ull, 0ull, 0ull}, frame_fec_bytes = 0ull;
             if (fec_profile_air != job.tally_air) {
-                fec_enc.set_config((job.tally_air != 0u) ? on_air_fec_cfg : preview_fec_cfg);
                 fec_profile_air = job.tally_air;
                 dq4_sat_frames  = 0u;
                 l2_cut          = false;
                 impl_->preview_l2_cut.store(false, std::memory_order_relaxed);
             }
-            if (job.target_frame_bytes != 0u) {
-                const uint64_t tgt_bps = uint64_t(job.target_frame_bytes) * 8ull * 60ull;
-                pacer.set_estimated_capacity_bps(std::clamp<uint64_t>(tgt_bps * 8ull, 160'000'000ULL, 400'000'000ULL));
+            // Proportional full-layer EW-RLC FEC (~10-12% overhead across 6..65 Mbps, min 1 Cauchy W_01 repair):
+            size_t total_src_pkts = 0u;
+            for (uint8_t b = 0u; b < 8u; ++b) total_src_pkts += batch_pkts[b].size();
+            EwRlcConfig dyn_fec{};
+            dyn_fec.w0_u0_window_pkts    = 32u;
+            dyn_fec.w01_u0u1_window_pkts = 128u;
+            if (total_src_pkts <= 9u) {
+                dyn_fec.u0_parities_per_batch   = 0u;
+                dyn_fec.u01_period_batches      = 0u;
+                dyn_fec.tail_flush_u0_parities  = 0u;
+                dyn_fec.tail_flush_u01_parities = 1u;
+            } else if (total_src_pkts <= 18u) {
+                dyn_fec.u0_parities_per_batch   = 0u;
+                dyn_fec.u01_period_batches      = 0u;
+                dyn_fec.tail_flush_u0_parities  = (job.tally_air != 0u) ? 1u : 0u;
+                dyn_fec.tail_flush_u01_parities = 1u;
+            } else if (total_src_pkts <= 32u) {
+                dyn_fec.u0_parities_per_batch   = 0u;
+                dyn_fec.u01_period_batches      = 4u;
+                dyn_fec.tail_flush_u0_parities  = 1u;
+                dyn_fec.tail_flush_u01_parities = (job.tally_air != 0u) ? 2u : 1u;
+            } else {
+                dyn_fec = (job.tally_air != 0u) ? on_air_fec_cfg : preview_fec_cfg;
+                dyn_fec.w01_u0u1_window_pkts = 96u;
             }
-            fec_enc.reset_frame(job.frame_id);
+            fec_enc.set_config(dyn_fec);
+
+            if (job.target_frame_bytes != 0u) {
+                const uint64_t fps_u64 = std::clamp<uint64_t>(job.active_fps > 0u ? job.active_fps : 60u, 15ull, 60ull);
+                const uint64_t tgt_bps = uint64_t(job.target_frame_bytes) * 8ull * fps_u64;
+                pacer.set_estimated_capacity_bps(std::clamp<uint64_t>(tgt_bps * 8ull, 96'000'000ULL, 400'000'000ULL));
+            }
+            fec_enc.reset_frame(job.frame_id, impl_->cfg.stream_id);
             for (uint8_t b = 0u; b < 8u; ++b) {
-                if (b == 4u) {
+                if (b == 4u && total_src_pkts >= 10u) {
                     send_ulhi_beacon(static_cast<uint16_t>(hold_us),
                                      static_cast<uint8_t>(0x80u | (job.dst_slot & 0x07u)),
                                      static_cast<uint8_t>(job.frame_id & 0xFFu),
@@ -1120,6 +1251,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                                      &job.ulhi_slot_tag16);
                 }
                 auto& pkts = batch_pkts[b];
+                if (pkts.empty() && b != 7u) continue;
                 reps.clear();
                 fec_enc.encode_batch(pkts, job.frame_id, impl_->cfg.stream_id, b, b == 7u, reps);
 
@@ -1285,7 +1417,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         uint32_t prev_dst_slot = 0u;
         uint64_t pending_ack_sent_ns = 0ull;
         uint16_t cur_delta_q4 = 64u;
-        double smooth_dt_s = 1.0 / 60.0;
+        double smooth_dt_s = 1.0 / double(std::clamp(impl_->target_fps.load(std::memory_order_relaxed), 15u, 60u));
         bool   prev_slow_cadence = false;
         double smooth_thermal_scale = 1.0;
         uint64_t prev_enc_start_ns = 0ull;
@@ -1459,15 +1591,19 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
 #endif
             service_pending_ahb_flush();
             if (prev_enc_start_ns != 0ull) {
-                const uint64_t since_prev = mono_ns() - prev_enc_start_ns;
-                if (since_prev >= 11'500'000ULL && since_prev <= 18'500'000ULL) {
+                const uint32_t cur_cfg_fps = std::clamp(impl_->target_fps.load(std::memory_order_relaxed), 15u, 60u);
+                const uint64_t nom_dt_ns   = 1'000'000'000ULL / uint64_t(cur_cfg_fps);
+                const uint64_t since_prev  = mono_ns() - prev_enc_start_ns;
+                const uint64_t spin_lo_ns  = (nom_dt_ns * 70ULL) / 100ULL;
+                const uint64_t spin_hi_ns  = (nom_dt_ns * 110ULL) / 100ULL;
+                if (cur_cfg_fps >= 50u && since_prev >= spin_lo_ns && since_prev <= spin_hi_ns) {
                     {
                         std::lock_guard<std::mutex> lk(impl_->in_mu);
                         if (!impl_->in_ahb_ready && !impl_->in_direct_ready && impl_->in_ready_slot < 0) {
                             impl_->in_enc_waiting = true;
                         }
                     }
-                    const uint64_t spin_deadline = prev_enc_start_ns + 18'200'000ULL;
+                    const uint64_t spin_deadline = prev_enc_start_ns + spin_hi_ns;
                     while (mono_ns() < spin_deadline &&
                            !impl_->in_work_hint.load(std::memory_order_acquire) &&
                            impl_->running.load(std::memory_order_relaxed)) {
@@ -1632,9 +1768,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
                 impl_->stats.last_exposure_ms = double(exp_ns) * 1e-6;
             }
+            const uint32_t cfg_fps = std::clamp(impl_->target_fps.load(std::memory_order_relaxed), 15u, 60u);
+            const double   cfg_dt  = 1.0 / double(cfg_fps);
             if (prev_enc_start_ns != 0ull) {
-                const double inst_dt = std::clamp(double(t0 - prev_enc_start_ns) * 1e-9, 0.010, 0.050);
+                const double inst_dt = std::clamp(double(t0 - prev_enc_start_ns) * 1e-9, 0.010, 0.065);
                 smooth_dt_s = 0.85 * smooth_dt_s + 0.15 * inst_dt;
+            } else {
+                smooth_dt_s = cfg_dt;
             }
             prev_enc_start_ns = t0;
 
@@ -1649,17 +1789,20 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const double desired_therm_scale = thermal_severe ? 0.70 : 1.00;
             smooth_thermal_scale = 0.90 * smooth_thermal_scale + 0.10 * desired_therm_scale;
             const uint32_t eff_kbps = static_cast<uint32_t>(std::max(3000.0, double(base_kbps) * smooth_thermal_scale));
-            // Reduced cadence (Preview 30 fps, thermal guard 30/15 fps): keep the 60 fps per-frame budget, so the wire
-            // rate falls with the frame rate; on leaving it the dt estimate snaps back to one sensor period at once.
             const uint32_t therm_level = impl_->thermal_level.load(std::memory_order_acquire);
-            const bool slow_cadence = (impl_->cfg.preview_half_cadence && !tally_air) || therm_level >= 1u;
+            const bool slow_cadence = (impl_->cfg.preview_half_cadence && !tally_air && cfg_fps > 30u) || therm_level >= 1u;
             if (!slow_cadence && prev_slow_cadence) {
                 smooth_dt_s = std::clamp(double(impl_->sensor_dt_us.load(std::memory_order_relaxed)) * 1e-6,
-                                         1.0 / 60.0, 0.050);
+                                         1.0 / 60.0, 0.065);
             }
             prev_slow_cadence = slow_cadence;
-            const double budget_dt_s = slow_cadence ? std::min(smooth_dt_s, 1.0 / 60.0) : smooth_dt_s;
+            const double budget_dt_s = slow_cadence ? std::min(smooth_dt_s, cfg_dt) : std::max(smooth_dt_s, cfg_dt * 0.90);
             const double target_frame_bytes = (double(eff_kbps) * 1000.0 / 8.0) * budget_dt_s;
+            const uint32_t active_fps_est   = static_cast<uint32_t>(std::clamp(std::lround(1.0 / std::max(0.010, smooth_dt_s)), 15L, 60L));
+            {
+                std::lock_guard<std::mutex> slk(impl_->stats_mu);
+                impl_->stats.active_fps = active_fps_est;
+            }
 
 #if defined(__ANDROID__)
             if (vk) vk->keep_warm();
@@ -1745,13 +1888,14 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
 
-            // Gate M9.6: 2-row Rolling Refresh sweep (68 / 2 = 34 frames = 0.56 s @ 60 fps, low U0 overhead)
-            const int eff_y_clean = is_anchor ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
-            // Keep `ref_excludes_l2 = true` (parity with Darwin Metal TX `T14`): 100% of received L2 high-frequency
-            // detail is still transmitted and rendered on display (`u_disp_luma`), while reference slots depend solely
-            // on EW-RLC FEC-protected L0+L1 — preventing isolated Wi-Fi L2 drops from invalidating slots!
+            // ULLC High-Efficiency ("LU13") profile on Vulkan TX:
+            //  - Disables blind 2-row forced Intra sweep (causal slot bank has 0 LSB drift; saves ~3.0 Mbps!)
+            //  - Stores L2 high-frequency detail in reference slots (`ref_excl_l2 = false`) when ON AIR under
+            //    proportional full-layer (U0+U1+U2) EW-RLC FEC protection -> progressive 45+ dB static locking!
+            const bool he_active   = !cpu_path();
+            const int  eff_y_clean = (is_anchor || he_active) ? -1 : int(((fid * 2u) % uint32_t(SB_ROWS)) * 16u);
             (void)impl_->consecutive_clean_l2_frames.load(std::memory_order_relaxed);
-            const bool ref_excl_l2   = true;
+            const bool ref_excl_l2 = (!he_active) || (!tally_air) || (therm_level >= 2u);
 
             const int slice_r1 = SB_ROWS / 3;
             const int slice_r2 = (2 * SB_ROWS) / 3;
@@ -1783,10 +1927,13 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             out_job.is_720p       = is_720p;
             out_job.eff_y_clean   = static_cast<int16_t>(eff_y_clean);
             out_job.pkt_flags     = static_cast<uint8_t>((is_anchor ? kAlfInFlagAnchor : 0u)
+                                                       | (he_active ? kAlfInFlagHighEfficiency : 0u)
                                                        | (ref_excl_l2 ? kAlfInFlagRefExcludesL2 : 0u)
                                                        | (tally_air ? 0u : kAlfInFlagPreviewOffAir)
                                                        | (drop_l2 ? kAlfInFlagDropL2 : 0u));
             out_job.tally_air     = tally_air ? 1u : 0u;
+            out_job.eff_kbps      = eff_kbps;
+            out_job.active_fps    = active_fps_est;
             out_job.target_frame_bytes = static_cast<uint32_t>(std::clamp(target_frame_bytes, 0.0, 4.0e6));
             out_job.capture_ts_ns = static_cast<uint64_t>(cap_ts);
             auto post_job = [&]() {
@@ -1905,14 +2052,16 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 fp.batch_height_px  = batch_h_px;
                 fp.is_anchor        = is_anchor;
                 fp.ref_excludes_l2  = ref_excl_l2;
+                fp.high_efficiency  = he_active;
+                fp.temporal_denoise = he_active;
                 fp.reconstruct      = is_ref_candidate;
                 fp.read_back_slot_y = impl_->cfg.audit_slot_hash;
                 fp.probe_grid_q4    = build_delta_probe_grid_q4(cur_delta_q4);
                 fp.probe_sub_shift  = thermal_severe ? 3u : 2u;
                 fp.frame_phase      = fid & 7u;
                 fp.target_total_bits = static_cast<uint32_t>(
-                    std::max(10000.0, target_frame_bytes * anchor_boost * rc_corr_enc * 8.0 * 0.88));
-                fp.target_reliable_bits = static_cast<uint32_t>(double(fp.target_total_bits) * 0.84);
+                    std::max(4000.0, target_frame_bytes * anchor_boost * rc_corr_enc * 8.0 * 0.90));
+                fp.target_reliable_bits = static_cast<uint32_t>(double(fp.target_total_bits) * 0.88);
 
                 const uint64_t t_sub0 = mono_ns();
                 bool submitted_ok = false;
@@ -2393,25 +2542,11 @@ bool UllcAndroidLiveTransmitter::push_camera_ahb(void* ahb,
         return true;
     }
 
-    const uint32_t therm_level = impl_->thermal_level.load(std::memory_order_acquire);
-    const bool preview_slow = impl_->cfg.preview_half_cadence &&
-                              impl_->active_tally_on_air.load(std::memory_order_acquire) == 0u;
-    uint32_t stride = 1u;
-    if (therm_level >= 1u || preview_slow) {
-        const double period_us = std::max(4000.0, double(impl_->sensor_dt_us.load(std::memory_order_relaxed)));
-        const double target_fps = (therm_level >= 2u) ? 15.0 : 30.0;
-        stride = static_cast<uint32_t>(std::clamp(std::lround(1e6 / (period_us * target_fps)), 1L, 8L));
-    }
-    impl_->cadence_stride.store(stride, std::memory_order_relaxed);
-    if (stride > 1u) {
-        if ((impl_->cadence_phase.fetch_add(1u, std::memory_order_relaxed) % stride) != 0u) {
-            std::lock_guard<std::mutex> slk(impl_->stats_mu);
-            ++impl_->stats.frames_cadence_skipped;
-            Impl::release_ahb_frame(f);
-            return true;
-        }
-    } else {
-        impl_->cadence_phase.store(0u, std::memory_order_relaxed);
+    if (impl_->should_skip_for_target_cadence(frame_ts_ns)) {
+        std::lock_guard<std::mutex> slk(impl_->stats_mu);
+        ++impl_->stats.frames_cadence_skipped;
+        Impl::release_ahb_frame(f);
+        return true;
     }
 
     Impl::AhbFrame dropped{};
@@ -2473,27 +2608,10 @@ bool UllcAndroidLiveTransmitter::push_camera_yuv420(const uint8_t* y_src, int y_
         return true;
     }
 
-    // Gate M7 reduced cadence: skip camera frames before any copy. Target 30 fps in PreviewOffAir and at thermal SEVERE,
-    // 15 fps at thermal CRITICAL; the stride follows the real sensor rate, so a 30 fps sensor is never cut to 15 in
-    // Preview. The phase resets at full cadence, so the first ON AIR frame is never the skipped one.
-    const uint32_t therm_level = impl_->thermal_level.load(std::memory_order_acquire);
-    const bool preview_slow = impl_->cfg.preview_half_cadence &&
-                              impl_->active_tally_on_air.load(std::memory_order_acquire) == 0u;
-    uint32_t stride = 1u;
-    if (therm_level >= 1u || preview_slow) {
-        const double period_us = std::max(4000.0, double(impl_->sensor_dt_us.load(std::memory_order_relaxed)));
-        const double target_fps = (therm_level >= 2u) ? 15.0 : 30.0;
-        stride = static_cast<uint32_t>(std::clamp(std::lround(1e6 / (period_us * target_fps)), 1L, 8L));
-    }
-    impl_->cadence_stride.store(stride, std::memory_order_relaxed);
-    if (stride > 1u) {
-        if ((impl_->cadence_phase.fetch_add(1u, std::memory_order_relaxed) % stride) != 0u) {
-            std::lock_guard<std::mutex> slk(impl_->stats_mu);
-            ++impl_->stats.frames_cadence_skipped;
-            return true;
-        }
-    } else {
-        impl_->cadence_phase.store(0u, std::memory_order_relaxed);
+    if (impl_->should_skip_for_target_cadence(frame_ts_ns)) {
+        std::lock_guard<std::mutex> slk(impl_->stats_mu);
+        ++impl_->stats.frames_cadence_skipped;
+        return true;
     }
 
     std::lock_guard<std::mutex> plk(impl_->in_prod_mu);

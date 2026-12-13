@@ -22,6 +22,7 @@ struct AndroidLiveTxConfig {
     uint16_t    stream_id            = 1u;
     uint32_t    width                = 1920u;  // 1920 or 1280
     uint32_t    height               = 1080u;  // 1080 or 720
+    uint32_t    target_fps           = 60u;    // 24, 25, 30, 50, or 60 fps
     uint32_t    target_mbps          = 35u;    // Legacy fallback if on_air_kbps == 0
     uint32_t    on_air_kbps          = 0u;     // ProgramOnAir target kbps (0 => target_mbps * 1000)
     uint32_t    preview_kbps         = 12000u; // PreviewOffAir target kbps when auto_tally_bitrate == true
@@ -62,6 +63,7 @@ struct AndroidLiveTxStats {
     uint16_t canonical_ctrl_port    = 0u;
     uint32_t active_width           = 1920u;
     uint32_t active_height          = 1080u;
+    uint32_t active_fps             = 60u;
     uint32_t target_kbps            = 35000u;
     uint8_t  last_tally_on_air      = 0u;
     uint8_t  active_epoch_id        = 1u;
@@ -109,13 +111,14 @@ public:
 
     uint16_t canonical_ctrl_port() const noexcept;
 
-    // Hot LVSP_ULLC_RECONFIG: updates bitrates immediately; if resolution changes (1080p <-> 720p),
+    // Hot LVSP_ULLC_RECONFIG: updates bitrates & target_fps immediately; if resolution changes (1080p <-> 720p),
     // bumps epoch_id, resets slots, and switches pipeline on the next frame without restarting sockets!
     uint8_t reconfigure(uint32_t on_air_kbps,
                         uint32_t preview_kbps,
                         bool     auto_tally_bitrate,
                         uint32_t width,
-                        uint32_t height) noexcept;
+                        uint32_t height,
+                        uint32_t target_fps = 0u) noexcept;
 
     // Hot lens switch (0.5x / 1x / 5x / Front): increments epoch_id (1..255), updates IMU-GMC intrinsics,
     // resets reference slots, and forces S_anchor on the very next frame without stopping Vulkan/UDP!

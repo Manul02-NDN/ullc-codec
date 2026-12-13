@@ -42,7 +42,9 @@ int sample_s6(uint base, int w, int h, int xq, int yq) {
 ivec2 mv16(int bx, int by) {
     bx = clamp(bx, 0, int(pc.sb_cols * 2u) - 1);
     by = clamp(by, 0, int(pc.sb_rows) - 1);
-    uint w = qsb[(uint(by) * pc.sb_cols + uint(bx >> 1)) * kQsbWords + uint(bx & 1)];
+    uint base = (uint(by) * pc.sb_cols + uint(bx >> 1)) * kQsbWords;
+    if (((qsb[base + 2u] >> 8u) & 0xFFu) != 0u) return ivec2(0);
+    uint w = qsb[base + uint(bx & 1)];
     return ivec2(lo16(w), hi16(w));
 }
 
@@ -74,6 +76,9 @@ void main() {
     uint q0 = sb * kQsbWords;
     uint hdr = qsb[q0 + 2u];
     bool intra = ((hdr >> 8u) & 0xFFu) != 0u;
+    bool he_planar = ((pc.flags & kFlagHe) != 0u) && intra && (((hdr >> 18u) & 1u) != 0u);
+    uint pw0 = he_planar ? qsb[q0] : 0x40404040u;
+    uint pw1 = he_planar ? qsb[q0 + 1u] : 0x00004040u;
     uint ref_slot = min(hdr & 0xFFu, 4u);
     uint ref_base = ref_slot * frame_bytes();
 
@@ -110,6 +115,9 @@ void main() {
                     p0 = obmc_luma_px(ref_base, W, H, sbx, sby, lx,     ly, mc1, ml1, mr1, mt1, mb1, all_z1);
                     p1 = obmc_luma_px(ref_base, W, H, sbx, sby, lx + 1, ly, mc1, ml1, mr1, mt1, mb1, all_z1);
                 }
+            } else if (he_planar) {
+                p0 = intra_planar_y(lx,     ly, pw0);
+                p1 = intra_planar_y(lx + 1, ly, pw0);
             }
         } else {
             uint pl = (b - 8u) >> 1u;
@@ -130,6 +138,10 @@ void main() {
                     p0 = clamp((s0 + 32) >> 6, 0, 255);
                     p1 = clamp((s1 + 32) >> 6, 0, 255);
                 }
+            } else if (he_planar) {
+                int puv = int(((pw1 >> (pl * 8u)) & 0x7Fu) << 1u);
+                p0 = puv;
+                p1 = puv;
             }
         }
         uint sh = (off & 2u) * 8u;

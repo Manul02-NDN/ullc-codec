@@ -226,11 +226,22 @@ struct VulkanTxEncoder::Impl {
     std::array<VkShaderModule, kPipeCount> mods{};
     std::array<VkPipeline, kPipeCount>     pipes{};
 
+    struct K0bPush { uint32_t luma_words, total_words, seed_only, strength; };
+    VkDescriptorSetLayout k0b_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout      k0b_layout = VK_NULL_HANDLE;
+    VkShaderModule        k0b_mod = VK_NULL_HANDLE;
+    VkPipeline            k0b_pipe = VK_NULL_HANDLE;
+    VkDescriptorPool      k0b_dpool = VK_NULL_HANDLE;
+    Buf                   b_prev_raw;
+    bool                  prev_raw_valid = false;
+    uint32_t              prev_raw_w = 0u, prev_raw_h = 0u;
+
     Buf b_res, b_coeff, b_probe, b_slots, b_lut, b_staging;
 
     struct Ring {
         Buf cur, qsb, state, params, luma;
         VkDescriptorSet ds = VK_NULL_HANDLE;
+        VkDescriptorSet k0b_ds = VK_NULL_HANDLE;
         std::array<VkCommandBuffer, 3> cb{};
         std::array<VkFence, 3> fence{};
         VkQueryPool qp = VK_NULL_HANDLE;
@@ -428,7 +439,7 @@ struct VulkanTxEncoder::Impl {
         vkGetPipelineCacheData = reinterpret_cast<PFN_vkGetPipelineCacheData>(api.vkGetDeviceProcAddr(dev, "vkGetPipelineCacheData"));
         std::vector<uint8_t> disk_cache_bytes;
 #if defined(__ANDROID__)
-        static constexpr const char* kDiskPipeCachePath = "/data/data/com.lanvid.app/cache/ullc_vk_pipe_v122.bin";
+        static constexpr const char* kDiskPipeCachePath = "/data/data/com.lanvid.app/cache/ullc_vk_pipe_v130.bin";
         if (vkCreatePipelineCache) {
             if (FILE* cf = std::fopen(kDiskPipeCachePath, "rb")) {
                 std::fseek(cf, 0, SEEK_END);
@@ -502,6 +513,7 @@ struct VulkanTxEncoder::Impl {
             !make_buf(b_coeff, coeff_bytes, S, Mem::DeviceLocal) ||
             !make_buf(b_probe, bench::kProbeBufWords * sizeof(uint32_t), S | XFR, Mem::DeviceLocal) ||
             !make_buf(b_slots, kMaxFrameBytes * kSlots, S | XFR, Mem::DeviceLocal) ||
+            !make_buf(b_prev_raw, kMaxFrameBytes, S | XFR, Mem::DeviceLocal) ||
             !make_buf(b_lut, lut_bytes, S, Mem::Upload)) return false;
         for (uint32_t d = kLutMin; d <= kLutMax; ++d) {
             const auto row = VulkanTxEncoder::lut_row(static_cast<uint16_t>(d));
@@ -537,6 +549,50 @@ struct VulkanTxEncoder::Impl {
             !make_pipe(kRecon, kK7aReconSpv, kK7aReconSpvWords) ||
             !make_pipe(kDeblockV, kK7bDeblockVSpv, kK7bDeblockVSpvWords) ||
             !make_pipe(kDeblockH, kK7cDeblockHSpv, kK7cDeblockHSpvWords)) return false;
+
+        // Build k0b Edge-Preserving Motion-Adaptive Temporal Sensor Denoiser pipeline (2 storage buffers)
+        {
+            std::array<VkDescriptorSetLayoutBinding, 2> k0b_binds{};
+            for (uint32_t i = 0; i < 2u; ++i) {
+                k0b_binds[i].binding = i;
+                k0b_binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                k0b_binds[i].descriptorCount = 1;
+                k0b_binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            }
+            VkDescriptorSetLayoutCreateInfo k0b_lci{};
+            k0b_lci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            k0b_lci.bindingCount = 2;
+            k0b_lci.pBindings = k0b_binds.data();
+            if (vkCreateDescriptorSetLayout(dev, &k0b_lci, nullptr, &k0b_dsl) != VK_SUCCESS) return false;
+            VkPushConstantRange k0b_pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(K0bPush)};
+            VkPipelineLayoutCreateInfo k0b_plci{};
+            k0b_plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            k0b_plci.setLayoutCount = 1;
+            k0b_plci.pSetLayouts = &k0b_dsl;
+            k0b_plci.pushConstantRangeCount = 1;
+            k0b_plci.pPushConstantRanges = &k0b_pcr;
+            if (vkCreatePipelineLayout(dev, &k0b_plci, nullptr, &k0b_layout) != VK_SUCCESS) return false;
+            VkShaderModuleCreateInfo k0b_smci{};
+            k0b_smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            k0b_smci.codeSize = kK0bTemporalCleanSpvWords * sizeof(uint32_t);
+            k0b_smci.pCode = kK0bTemporalCleanSpv;
+            if (vkCreateShaderModule(dev, &k0b_smci, nullptr, &k0b_mod) != VK_SUCCESS) return false;
+            VkComputePipelineCreateInfo k0b_cpci{};
+            k0b_cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            k0b_cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            k0b_cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            k0b_cpci.stage.module = k0b_mod;
+            k0b_cpci.stage.pName = "main";
+            k0b_cpci.layout = k0b_layout;
+            if (vkCreateComputePipelines(dev, pipe_cache, 1, &k0b_cpci, nullptr, &k0b_pipe) != VK_SUCCESS) return false;
+            VkDescriptorPoolSize k0b_psz{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2u * kFrameRing};
+            VkDescriptorPoolCreateInfo k0b_dpci{};
+            k0b_dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            k0b_dpci.maxSets = kFrameRing;
+            k0b_dpci.poolSizeCount = 1;
+            k0b_dpci.pPoolSizes = &k0b_psz;
+            if (vkCreateDescriptorPool(dev, &k0b_dpci, nullptr, &k0b_dpool) != VK_SUCCESS) return false;
+        }
 #if defined(__ANDROID__)
         if (pipe_cache && vkGetPipelineCacheData) {
             size_t out_sz = 0u;
@@ -613,6 +669,24 @@ struct VulkanTxEncoder::Impl {
                 ws[i].pBufferInfo = &dbi[i];
             }
             vkUpdateDescriptorSets(dev, 9, ws.data(), 0, nullptr);
+
+            VkDescriptorSetAllocateInfo k0b_dsai{};
+            k0b_dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            k0b_dsai.descriptorPool = k0b_dpool;
+            k0b_dsai.descriptorSetCount = 1;
+            k0b_dsai.pSetLayouts = &k0b_dsl;
+            if (vkAllocateDescriptorSets(dev, &k0b_dsai, &r.k0b_ds) != VK_SUCCESS) return false;
+            std::array<VkDescriptorBufferInfo, 2> k0b_dbi{{{r.cur.buf, 0, VK_WHOLE_SIZE}, {b_prev_raw.buf, 0, VK_WHOLE_SIZE}}};
+            std::array<VkWriteDescriptorSet, 2> k0b_ws{};
+            for (uint32_t i = 0; i < 2u; ++i) {
+                k0b_ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                k0b_ws[i].dstSet = r.k0b_ds;
+                k0b_ws[i].dstBinding = i;
+                k0b_ws[i].descriptorCount = 1;
+                k0b_ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                k0b_ws[i].pBufferInfo = &k0b_dbi[i];
+            }
+            vkUpdateDescriptorSets(dev, 2, k0b_ws.data(), 0, nullptr);
         }
 
         VkCommandBufferBeginInfo bi{};
@@ -972,7 +1046,7 @@ struct VulkanTxEncoder::Impl {
                 if (k0_mod) { vkDestroyShaderModule(dev, k0_mod, nullptr); k0_mod = VK_NULL_HANDLE; }
             }
 #endif
-            for (auto* b : {&b_res, &b_coeff, &b_probe, &b_slots, &b_lut, &b_staging}) free_buf(*b);
+            for (auto* b : {&b_res, &b_coeff, &b_probe, &b_slots, &b_prev_raw, &b_lut, &b_staging}) free_buf(*b);
             for (auto& r : rings) {
                 for (auto* b : {&r.cur, &r.qsb, &r.state, &r.params, &r.luma}) free_buf(*b);
                 for (auto f : r.fence) if (f) vkDestroyFence(dev, f, nullptr);
@@ -982,6 +1056,11 @@ struct VulkanTxEncoder::Impl {
             if (f_util) vkDestroyFence(dev, f_util, nullptr);
             if (cpool) vkDestroyCommandPool(dev, cpool, nullptr);
             if (dpool) vkDestroyDescriptorPool(dev, dpool, nullptr);
+            if (k0b_dpool) vkDestroyDescriptorPool(dev, k0b_dpool, nullptr);
+            if (k0b_pipe) vkDestroyPipeline(dev, k0b_pipe, nullptr);
+            if (k0b_mod) vkDestroyShaderModule(dev, k0b_mod, nullptr);
+            if (k0b_layout) vkDestroyPipelineLayout(dev, k0b_layout, nullptr);
+            if (k0b_dsl) vkDestroyDescriptorSetLayout(dev, k0b_dsl, nullptr);
             for (auto p : pipes) if (p) vkDestroyPipeline(dev, p, nullptr);
             for (auto m : mods) if (m) vkDestroyShaderModule(dev, m, nullptr);
             if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
@@ -1054,8 +1133,12 @@ struct VulkanTxEncoder::Impl {
         return queue_submit(cb_util, f_util) && wait_fence(f_util);
     }
     bool clear_all(bool probe) {
+        prev_raw_valid = false;
+        prev_raw_w = 0u;
+        prev_raw_h = 0u;
         return run_util([&](VkCommandBuffer cb) {
             vkCmdFillBuffer(cb, b_slots.buf, 0, VK_WHOLE_SIZE, 0x80808080u);
+            vkCmdFillBuffer(cb, b_prev_raw.buf, 0, VK_WHOLE_SIZE, 0x80808080u);
             if (probe) vkCmdFillBuffer(cb, b_probe.buf, 0, VK_WHOLE_SIZE, 0u);
         });
     }
@@ -1212,7 +1295,7 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
     pc.dst_slot = p.dst_slot;
     pc.eff_y_clean = p.eff_y_clean;
     pc.batch_height = p.batch_height_px;
-    pc.flags = (p.is_anchor ? 1u : 0u) | (p.ref_excludes_l2 ? 2u : 0u);
+    pc.flags = (p.is_anchor ? 1u : 0u) | (p.ref_excludes_l2 ? 2u : 0u) | (p.high_efficiency ? 4u : 0u);
     pc.target_bits = (p.ref_excludes_l2 && p.target_reliable_bits > 0u) ? p.target_reliable_bits : p.target_total_bits;
     pc.fixed_delta_q4 = p.fixed_delta_q4;
     for (size_t i = 0; i < kProbeCount; ++i) pc.probe_q4[i] = p.probe_grid_q4[i];
@@ -1226,7 +1309,15 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
     r.b0_sb = b0;
     r.has_recon = recon;
     r.inv_b0 = r.inv_rest = r.inv_luma = false;
-    if (p.recon_only) m.sync_range(r.qsb, 0, VkDeviceSize(total) * sizeof(QuantizedSuperblock), false);
+    if (p.recon_only) {
+        if (p.high_efficiency) {
+            auto* hsbs = reinterpret_cast<QuantizedSuperblock*>(r.qsb.mapped);
+            for (uint32_t i = 0; i < total; ++i) {
+                hsbs[i].reserved[1] = compute_sb_luma_cbf_mask8(hsbs[i], p.ref_excludes_l2);
+            }
+        }
+        m.sync_range(r.qsb, 0, VkDeviceSize(total) * sizeof(QuantizedSuperblock), false);
+    }
 
     // CB_A
     VkCommandBuffer a = r.cb[0];
@@ -1278,6 +1369,25 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
         m.barrier_compute(a);
     }
 #endif
+    if (!p.recon_only && p.temporal_denoise) {
+        if (ahb == nullptr) {
+            m.sync_range(r.cur, 0, VkDeviceSize(p.width) * p.height * 3u / 2u, false);
+        }
+        const bool seed_only = p.is_anchor || !m.prev_raw_valid || m.prev_raw_w != p.width || m.prev_raw_h != p.height;
+        m.prev_raw_valid = true;
+        m.prev_raw_w     = p.width;
+        m.prev_raw_h     = p.height;
+        const uint32_t luma_words  = (p.width * p.height) >> 2u;
+        const uint32_t total_words = ((p.width * p.height * 3u) >> 1u) >> 2u;
+        const Impl::K0bPush k0bp{luma_words, total_words, seed_only ? 1u : 0u, 1u};
+        m.vkCmdBindPipeline(a, VK_PIPELINE_BIND_POINT_COMPUTE, m.k0b_pipe);
+        m.vkCmdBindDescriptorSets(a, VK_PIPELINE_BIND_POINT_COMPUTE, m.k0b_layout, 0, 1, &r.k0b_ds, 0, nullptr);
+        m.vkCmdPushConstants(a, m.k0b_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k0bp), &k0bp);
+        m.vkCmdDispatch(a, (total_words + 63u) / 64u, 1u, 1u);
+        m.barrier_compute(a);
+    } else if (!p.recon_only && p.is_anchor) {
+        m.prev_raw_valid = false;
+    }
     m.bind(a, r, pc);
     if (!p.recon_only) {
         m.dispatch(a, Impl::kMe, total, 1u);

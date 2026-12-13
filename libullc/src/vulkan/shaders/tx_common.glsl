@@ -21,6 +21,19 @@ layout(push_constant) uniform TxPush {
 
 const uint kFlagAnchor = 1u;
 const uint kFlagExclL2 = 2u;
+const uint kFlagHe     = 4u; // ULLC High-Efficiency ("LU13") profile
+
+const uint kAqScaleQ8[4]    = uint[4](256u, 176u, 216u, 336u);
+const uint kAqInvScaleQ8[4] = uint[4](256u, 372u, 303u, 195u);
+
+int intra_planar_y(int lx, int ly, uint w0) {
+    int tl = int(w0 & 0x7Fu) << 1;
+    int tr = int((w0 >> 8u) & 0x7Fu) << 1;
+    int bl = int((w0 >> 16u) & 0x7Fu) << 1;
+    int br = int((w0 >> 24u) & 0x7Fu) << 1;
+    return clamp(((32 - lx) * (16 - ly) * tl + lx * (16 - ly) * tr +
+                  (32 - lx) * ly * bl + lx * ly * br + 256) >> 9, 0, 255);
+}
 
 // QuantizedSuperblock: w0 = mv0 (x, y), w1 = mv1 (x, y), w2 = ref_slot | is_intra << 8, w3.. = 768 int16 coefficients
 const uint kQsbWords = 387u;

@@ -13,18 +13,20 @@ namespace ullc {
 inline constexpr size_t   kAlfHeaderBytes      = 32u;
 inline constexpr size_t   kAlfMaxPayloadBytes  = 1168u;
 inline constexpr size_t   kAlfMaxDatagramBytes = kAlfHeaderBytes + kAlfMaxPayloadBytes; // 1200 B Wi-Fi MTU safe
-inline constexpr uint32_t kAlfMagicVer         = 0x3231554Cu; // "LU12" little-endian
+inline constexpr uint32_t kAlfMagicVer         = 0x3231554Cu; // "LU12" little-endian (baseline v12.2)
+inline constexpr uint32_t kAlfMagicVerHe       = 0x3331554Cu; // "LU13" little-endian (ULLC High-Efficiency profile)
 
 inline constexpr uint32_t kDefaultBatchCount    = 8u;
 inline constexpr int      kDefaultBatchHeightPx = 144;
 
 // Input flag bits passed via `flags` parameter to `encode_batch_rans4_alf`:
-inline constexpr uint8_t kAlfInFlagAnchor        = 0x01u; // bit 0: is_anchor_frame
-inline constexpr uint8_t kAlfInFlagDropL2        = 0x02u; // bit 1 (encoder input only, never on the wire): emit no L2
-                                                         // packets for this batch, exactly as if every L2 coefficient
-                                                         // were zero (valid only with kAlfInFlagRefExcludesL2)
-inline constexpr uint8_t kAlfInFlagRefExcludesL2 = 0x40u; // bit 6: non-reference L2 mode (0 Dirty SBs on CS0 loss!)
-inline constexpr uint8_t kAlfInFlagPreviewOffAir = 0x80u; // bit 7: 0 = ProgramOnAir (default), 1 = PreviewOffAir
+inline constexpr uint8_t kAlfInFlagAnchor         = 0x01u; // bit 0: is_anchor_frame
+inline constexpr uint8_t kAlfInFlagDropL2         = 0x02u; // bit 1 (encoder input only, never on the wire): emit no L2
+                                                           // packets for this batch, exactly as if every L2 coefficient
+                                                           // were zero (valid only with kAlfInFlagRefExcludesL2)
+inline constexpr uint8_t kAlfInFlagHighEfficiency = 0x04u; // bit 2 (encoder input): emit "LU13" High-Efficiency bitstream
+inline constexpr uint8_t kAlfInFlagRefExcludesL2  = 0x40u; // bit 6: non-reference L2 mode (0 Dirty SBs on CS0 loss!)
+inline constexpr uint8_t kAlfInFlagPreviewOffAir  = 0x80u; // bit 7: 0 = ProgramOnAir (default), 1 = PreviewOffAir
 
 enum class TallyState : uint8_t {
     PreviewOffAir = 0,
@@ -140,6 +142,11 @@ struct AlfPacketHeader {
 static_assert(sizeof(AlfPacketHeader) == kAlfHeaderBytes, "AlfPacketHeader must be exactly 32 bytes");
 
 // 387 little-endian 32-bit words: the Vulkan TX writes this struct directly from the GPU (explicit zero padding).
+// In "LU13" High-Efficiency mode:
+//   - `reserved[0]` bits 0..1: `aq_class` (0..3 -> Q8 step scale {256, 176, 216, 336})
+//   - `reserved[0]` bit  2   : `he_planar_intra` (1 => on `is_intra != 0`, `mv_diff_qpel[0..2]` holds packed 7-bit
+//                              corners `TL7|(TR7<<8)`, `BL7|(BR7<<8)`, `Cb7|(Cr7<<8)`)
+//   - `reserved[1]`          : 8-bit `luma_cbf_mask8` (cached by GPU `k6` / CPU for `bS == 0` deblock gate)
 struct alignas(4) QuantizedSuperblock {
     int16_t mv_diff_qpel[4]{};
     uint8_t ref_slot = 0u;
@@ -148,6 +155,22 @@ struct alignas(4) QuantizedSuperblock {
     int16_t q[kGroupsPerSb * kGroupSize]{}; // 768 int16 quantized coefficients
 };
 static_assert(sizeof(QuantizedSuperblock) == 1548u);
+
+constexpr uint8_t compute_sb_luma_cbf_mask8(const QuantizedSuperblock& qsb, bool ref_excludes_l2) noexcept {
+    const uint32_t max_g = ref_excludes_l2 ? 8u : 16u;
+    uint8_t mask = 0u;
+    for (uint32_t g = 0u; g < max_g; ++g) {
+        const int16_t* qg = &qsb.q[g * 32u];
+        for (uint32_t f = 0u; f < 4u; ++f) {
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                if (qg[f * 8u + b] != 0) {
+                    mask = static_cast<uint8_t>(mask | (1u << b));
+                }
+            }
+        }
+    }
+    return mask;
+}
 
 struct AlfPacket {
     std::array<uint8_t, kAlfMaxDatagramBytes> bytes{};

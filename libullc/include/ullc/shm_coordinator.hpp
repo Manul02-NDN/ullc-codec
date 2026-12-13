@@ -713,6 +713,15 @@ public:
         slot->tally_heartbeat_ns.store(now_ns, std::memory_order_release);
     }
 
+    // Called by standalone `LanVid Monitor` (`is_obs_host == false`):
+    // `monitor_level`: 0 = Inactive, 1 = 2x2 Quad Preview, 2 = Solo Full-Quality ON AIR (used ONLY when no OBS host is live!).
+    void update_monitor_tally(uint16_t stream_id, uint8_t monitor_level) noexcept {
+        if (!tbl_ || stream_id == 0u) return;
+        UllcTdmaSlotEntry* slot = find_or_claim(stream_id);
+        if (!slot) return;
+        slot->monitor_active.store(monitor_level, std::memory_order_relaxed);
+    }
+
     void unregister_stream_owner(uint16_t stream_id, uint32_t pid_override = 0u) noexcept {
         if (!tbl_ || stream_id == 0u) return;
         const uint32_t pid = (pid_override != 0u) ? pid_override : detail::current_process_id();
@@ -742,6 +751,16 @@ public:
         uint32_t psi_self_us = 0xFFFFFFFFu;
         UllcTdmaSlotEntry* self_entry = nullptr;
 
+        bool any_obs_host_fresh = false;
+        for (const auto& e : tbl_->entries) {
+            if (e.stream_id.load(std::memory_order_acquire) == 0u) continue;
+            const uint64_t thb = e.tally_heartbeat_ns.load(std::memory_order_acquire);
+            if ((thb != 0ull) && (now_ns <= thb || (now_ns - thb) <= kStaleTimeoutNs)) {
+                any_obs_host_fresh = true;
+                break;
+            }
+        }
+
         for (auto& e : tbl_->entries) {
             const uint32_t sid = e.stream_id.load(std::memory_order_acquire);
             if (sid == 0u) continue;
@@ -751,7 +770,9 @@ public:
 
             const uint64_t thb = e.tally_heartbeat_ns.load(std::memory_order_acquire);
             const bool tally_fresh = (thb != 0ull) && (now_ns <= thb || (now_ns - thb) <= kStaleTimeoutNs);
-            const bool is_on_air = tally_fresh && (e.obs_tally_state.load(std::memory_order_relaxed) >= 2u);
+            const bool is_on_air = any_obs_host_fresh
+                                       ? (tally_fresh && (e.obs_tally_state.load(std::memory_order_relaxed) >= 2u))
+                                       : (e.monitor_active.load(std::memory_order_relaxed) >= 2u);
             const uint32_t psi_e = e.natural_b0_phase_us.load(std::memory_order_acquire);
 
             if (is_on_air && psi_e != 0xFFFFFFFFu && psi_prog_us == 0xFFFFFFFFu) {
@@ -765,12 +786,15 @@ public:
         }
 
         if (n_active == 0u) {
-            // Even before the Primary's first packet/heartbeat arrives, honor fresh OBS ProgramOnAir tally!
+            // Even before the Primary's first packet/heartbeat arrives, honor fresh OBS ProgramOnAir (or standalone Monitor Solo)!
             for (auto& e : tbl_->entries) {
                 if (e.stream_id.load(std::memory_order_acquire) == stream_id) {
                     const uint64_t thb = e.tally_heartbeat_ns.load(std::memory_order_acquire);
                     const bool tally_fresh = (thb != 0ull) && (now_ns <= thb || (now_ns - thb) <= kStaleTimeoutNs);
-                    if (tally_fresh && e.obs_tally_state.load(std::memory_order_relaxed) >= 2u) {
+                    const bool is_on_air = any_obs_host_fresh
+                                               ? (tally_fresh && e.obs_tally_state.load(std::memory_order_relaxed) >= 2u)
+                                               : (e.monitor_active.load(std::memory_order_relaxed) >= 2u);
+                    if (is_on_air) {
                         out.effective_tally = TallyState::ProgramOnAir;
                     }
                     break;

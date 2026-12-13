@@ -330,6 +330,7 @@ struct UllcIosLiveTransmitter::Impl {
     std::mutex                geom_mu;
     std::atomic<uint32_t>     desired_width{1920u};
     std::atomic<uint32_t>     desired_height{1080u};
+    std::atomic<uint32_t>     target_fps{60u};
     std::atomic<uint32_t>     on_air_kbps{35000u};
     std::atomic<uint32_t>     preview_kbps{12000u};
     std::atomic<bool>         auto_tally_bitrate{true};
@@ -439,15 +440,22 @@ uint8_t UllcIosLiveTransmitter::reconfigure(uint32_t on_air_kbps,
                                             uint32_t preview_kbps,
                                             bool     auto_tally_bitrate,
                                             uint32_t width,
-                                            uint32_t height) noexcept
+                                            uint32_t height,
+                                            uint32_t target_fps) noexcept
 {
     if (!impl_) return 1u;
     if (on_air_kbps > 0u)  impl_->on_air_kbps.store(on_air_kbps, std::memory_order_relaxed);
     if (preview_kbps > 0u) impl_->preview_kbps.store(preview_kbps, std::memory_order_relaxed);
+    if (target_fps >= 15u && target_fps <= 60u) {
+        impl_->target_fps.store(target_fps, std::memory_order_relaxed);
+    }
     impl_->auto_tally_bitrate.store(auto_tally_bitrate, std::memory_order_relaxed);
 
-    const uint32_t norm_w = (width <= 1280u && width > 0u) ? 1280u : 1920u;
-    const uint32_t norm_h = (height <= 720u && height > 0u) ? 720u : 1080u;
+    const uint32_t cur_dw = impl_->desired_width.load(std::memory_order_relaxed);
+    const uint32_t cur_dh = impl_->desired_height.load(std::memory_order_relaxed);
+    const uint32_t norm_w = (width == 0u) ? (cur_dw ? cur_dw : 1920u) : ((width <= 1280u) ? 1280u : 1920u);
+    const uint32_t norm_h = (width == 0u && height == 0u) ? (cur_dh ? cur_dh : 1080u)
+                                                          : ((norm_w == 1280u || (height > 0u && height <= 720u)) ? 720u : 1080u);
     uint8_t ep = 0u;
     {
         std::lock_guard<std::mutex> g(impl_->geom_mu);
@@ -703,6 +711,8 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
     const uint32_t init_h = (cfg.height <= 720u && cfg.height > 0u) ? 720u : 1080u;
     impl_->desired_width.store(init_w, std::memory_order_relaxed);
     impl_->desired_height.store(init_h, std::memory_order_relaxed);
+    const uint32_t init_fps = std::clamp(cfg.target_fps > 0u ? cfg.target_fps : 60u, 15u, 60u);
+    impl_->target_fps.store(init_fps, std::memory_order_relaxed);
     impl_->on_air_kbps.store(cfg.on_air_kbps > 0u ? cfg.on_air_kbps : 55000u, std::memory_order_relaxed);
     impl_->preview_kbps.store(cfg.preview_kbps > 0u ? cfg.preview_kbps : 12000u, std::memory_order_relaxed);
     impl_->auto_tally_bitrate.store(cfg.auto_tally_bitrate, std::memory_order_relaxed);
@@ -738,6 +748,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
         impl_->stats                 = IosLiveTxStats{};
         impl_->stats.active_width    = init_w;
         impl_->stats.active_height   = init_h;
+        impl_->stats.active_fps      = init_fps;
         impl_->stats.last_tally_on_air = cfg.initial_tally_on_air ? 1u : 0u;
         impl_->stats.active_epoch_id = cfg.initial_epoch_id ? cfg.initial_epoch_id : 1u;
         impl_->t_hal_win_ms.clear();
@@ -1220,12 +1231,26 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                                          ? impl_->preview_kbps.load(std::memory_order_relaxed)
                                          : impl_->on_air_kbps.load(std::memory_order_relaxed);
             if (therm_sev) {
-                eff_kbps = std::max(8000u, (eff_kbps * 72u) / 100u);
+                eff_kbps = std::max(6000u, (eff_kbps * 72u) / 100u);
             }
-            const uint32_t target_frame_bytes = std::max(8000u, (eff_kbps * 1000u) / (60u * 8u));
+            const uint32_t cfg_fps = std::clamp(impl_->target_fps.load(std::memory_order_relaxed), 15u, 60u);
+            const uint32_t eff_fps = (tally_air == 0u && impl_->cfg.preview_half_cadence && cfg_fps > 30u) ? 30u : cfg_fps;
+            const uint32_t target_frame_bytes = std::max(2500u, (eff_kbps * 1000u) / (eff_fps * 8u));
             const int      rc_idx             = (tally_air != 0u) ? 1 : 0;
+            EwRlcConfig dyn_ios_fec = (tally_air != 0u) ? on_air_fec_cfg : preview_fec_cfg;
+            if (eff_kbps <= 15000u) {
+                dyn_ios_fec.u0_parities_per_batch   = 0u;
+                dyn_ios_fec.u01_period_batches      = 8u;
+                dyn_ios_fec.tail_flush_u0_parities  = 1u;
+                dyn_ios_fec.tail_flush_u01_parities = 1u;
+            } else if (eff_kbps <= 25000u) {
+                dyn_ios_fec.u0_parities_per_batch   = 0u;
+                dyn_ios_fec.u01_period_batches      = 4u;
+                dyn_ios_fec.tail_flush_u0_parities  = 1u;
+                dyn_ios_fec.tail_flush_u01_parities = 2u;
+            }
+            fec_enc.set_config(dyn_ios_fec);
             if (fec_profile_air != tally_air) {
-                fec_enc.set_config((tally_air != 0u) ? on_air_fec_cfg : preview_fec_cfg);
                 fec_profile_air = tally_air;
                 preview_l2_cut  = false;
                 dq4_sat_frames  = 0u;
@@ -1458,6 +1483,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 impl_->stats.last_delta_q4          = mout.solved_delta_q4;
                 impl_->stats.active_width           = cur_w;
                 impl_->stats.active_height          = cur_h;
+                impl_->stats.active_fps             = eff_fps;
                 impl_->stats.target_kbps            = eff_kbps;
                 impl_->stats.active_epoch_id        = epoch_id;
                 impl_->stats.thermal_state          = therm;

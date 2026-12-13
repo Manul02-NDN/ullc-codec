@@ -26,6 +26,7 @@ struct IosLiveTxConfig {
     uint16_t    stream_id            = 1u;
     uint32_t    width                = 1920u;  // 1920 or 1280
     uint32_t    height               = 1080u;  // 1080 or 720
+    uint32_t    target_fps           = 60u;    // 24, 25, 30, 50, or 60 fps
     uint32_t    on_air_kbps          = 35000u; // ProgramOnAir target kbps
     uint32_t    preview_kbps         = 12000u; // PreviewOffAir target kbps when auto_tally_bitrate == true
     bool        auto_tally_bitrate   = true;
@@ -63,6 +64,7 @@ struct IosLiveTxStats {
     uint16_t cs4_video_port          = 0u;
     uint32_t active_width            = 1920u;
     uint32_t active_height           = 1080u;
+    uint32_t active_fps              = 60u;
     uint32_t target_kbps             = 35000u;
     uint8_t  last_tally_on_air       = 1u;
     uint8_t  active_epoch_id         = 1u;
@@ -126,7 +128,8 @@ public:
                         uint32_t preview_kbps,
                         bool     auto_tally_bitrate,
                         uint32_t width,
-                        uint32_t height) noexcept;
+                        uint32_t height,
+                        uint32_t target_fps = 0u) noexcept;
 
     // Hot physical camera switch (`Back Wide <-> Ultra-Wide <-> Front`): increments `epoch_id` (1..255),
     // clears reference slots, updates intrinsics/mirror state, and forces 1 clean `S_anchor` frame!

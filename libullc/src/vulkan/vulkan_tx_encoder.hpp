@@ -35,6 +35,8 @@ struct FrameParams {
     int32_t  batch_height_px = 144;
     bool     is_anchor = false;
     bool     ref_excludes_l2 = true;
+    bool     high_efficiency = false; // "LU13" High-Efficiency profile (Planar Intra, Perceptual AQ, bS=0 Deblock)
+    bool     temporal_denoise = false;// k0b Edge-Preserving Motion-Adaptive Temporal Sensor Denoiser
     bool     reconstruct = true;      // run k7 (reference candidates only)
     bool     recon_only = false;      // test hook: host-written superblocks, k5b (fixed delta) + k7 only
     bool     read_back_slot_y = false;// copy the reconstructed luma plane to host memory (slot-hash audit)

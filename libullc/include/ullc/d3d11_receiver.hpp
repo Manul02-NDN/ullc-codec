@@ -253,7 +253,8 @@ public:
                                bool     gmc_identity,
                                bool     use_single_step,
                                double&  out_gpu_us,
-                               uint64_t& out_shared_handle);
+                               uint64_t& out_shared_handle,
+                               bool     high_efficiency = false);
 
     // Reads back VRAM reference `slot` to CPU memory (used strictly by `T25` silicon bit-exact test!)
     bool readback_slot_yuv(uint32_t slot,
@@ -329,7 +330,8 @@ private:
                           uint32_t cur_slot, uint32_t fallback_slot, uint16_t frame_delta_q4, int32_t batch_height_px,
                           int32_t eff_y_clean, bool ref_excludes_l2, bool gmc_identity, bool use_single_step,
                           uint32_t& out_ring, bool skip_slot_writeback = false,
-                          const bool* clean_slot_mask = nullptr);
+                          const bool* clean_slot_mask = nullptr,
+                          bool high_efficiency = false);
     bool poll_frame_gpu(uint32_t ring, bool block, double& out_gpu_us) noexcept;
 
     struct Impl;

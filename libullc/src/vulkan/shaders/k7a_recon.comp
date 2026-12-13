@@ -78,7 +78,9 @@ int sample_s6(uint base, int w, int h, int xq, int yq) {
 ivec2 mv16(int bx, int by) {
     bx = clamp(bx, 0, int(pc.sb_cols * 2u) - 1);
     by = clamp(by, 0, int(pc.sb_rows) - 1);
-    uint w = qsb[(uint(by) * pc.sb_cols + uint(bx >> 1)) * kQsbWords + uint(bx & 1)];
+    uint base = (uint(by) * pc.sb_cols + uint(bx >> 1)) * kQsbWords;
+    if (((qsb[base + 2u] >> 8u) & 0xFFu) != 0u) return ivec2(0);
+    uint w = qsb[base + uint(bx & 1)];
     return ivec2(lo16(w), hi16(w));
 }
 
@@ -102,6 +104,11 @@ void main() {
     uint q0 = sb * kQsbWords;
     uint hdr = qsb[q0 + 2u];
     bool intra = ((hdr >> 8u) & 0xFFu) != 0u;
+    bool he = (pc.flags & kFlagHe) != 0u;
+    bool he_planar = he && intra && (((hdr >> 18u) & 1u) != 0u);
+    uint pw0 = he_planar ? qsb[q0] : 0x40404040u;
+    uint pw1 = he_planar ? qsb[q0 + 1u] : 0x00004040u;
+    uint aq_cls = he ? ((hdr >> 16u) & 3u) : 0u;
     uint ref_slot = min(hdr & 0xFFu, 4u);
 
     // Each invocation owns one radial rank of all 12 blocks
@@ -110,6 +117,14 @@ void main() {
     bool drop = lay == 2u && (pc.flags & kFlagExclL2) != 0u;
     uint dy  = (rk == 0u) ? st[kStLut + 8u] : st[kStLut + 9u + lay];
     uint duv = st[kStLut + 12u + lay];
+    if (he) {
+        duv = max(1u, (duv * 208u + 128u) >> 8u);
+        if (aq_cls != 0u) {
+            uint sc = kAqScaleQ8[aq_cls];
+            dy  = max(1u, (dy  * sc + 128u) >> 8u);
+            duv = max(1u, (duv * sc + 128u) >> 8u);
+        }
+    }
     uint qc = q0 + kQsbCoeff;
     uint wy = qc + ((rk >> 2u) * 32u + (rk & 3u) * 8u) / 2u;
     uint wc = qc + ((16u + (rk >> 3u)) * 32u + (rk & 7u) * 4u) / 2u;
@@ -165,6 +180,11 @@ void main() {
                     pred |= uint(clamp((acc + 8192) >> 14, 0, 255)) << uint(i * 8);
                 }
             }
+        } else if (he_planar) {
+            pred = 0u;
+            for (int i = 0; i < 4; ++i) {
+                pred |= uint(intra_planar_y(lx + i, ly, pw0)) << uint(i * 8);
+            }
         }
         int b = (ly >> 3) * 4 + (lx >> 3);
         slots[(dst + uint(gy * W + gx)) >> 2u] = add_clamped(pred, b, (ly & 7) * 8 + (lx & 7));
@@ -186,6 +206,9 @@ void main() {
                     pred |= uint(clamp((s6 + 32) >> 6, 0, 255)) << uint(i * 8);
                 }
             }
+        } else if (he_planar) {
+            uint puv = ((pw1 >> uint(pl * 8)) & 0x7Fu) << 1u;
+            pred = puv * 0x01010101u;
         }
         slots[(dst + plane + uint(gy * CW + gx)) >> 2u] =
             add_clamped(pred, 8 + pl * 2 + (cx >> 3), cy * 8 + (cx & 7));

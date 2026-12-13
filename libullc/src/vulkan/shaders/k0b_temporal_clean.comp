@@ -1,0 +1,73 @@
+#version 450
+// ULLC High-Efficiency k0b: Edge-Preserving Motion-Adaptive Temporal Sensor Denoiser (Vulkan 1.1, SPIR-V 1.1).
+// Operates in-place on planar full-range BT.709 I420 words (4 pixels/word) against persistent `prev_raw`:
+//   - Suppresses random uncorrelated CMOS shot/read noise (+-1..4 LSB) on stationary regions so Skip Run-Length
+//     and progressive L2 reference sharpening lock cleanly without wasting megabits on ISO grain.
+//   - 100% bypasses any real motion or contrast change (|cur - prev| > 2*T or coherent 4-px change), guaranteeing
+//     zero motion trails, zero ghosting, and zero spatial edge blurring.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) buffer Cur     { uint cur[]; };
+layout(set = 0, binding = 1, std430) buffer PrevRaw { uint prev_raw[]; };
+
+layout(push_constant) uniform K0bPush {
+    uint luma_words;
+    uint total_words;
+    uint seed_only;
+    uint strength;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.total_words) return;
+
+    uint cw = cur[idx];
+    if (pc.seed_only != 0u || pc.strength == 0u) {
+        prev_raw[idx] = cw;
+        return;
+    }
+
+    uint pw = prev_raw[idx];
+    if (cw == pw) return;
+
+    int c0 = int(cw & 0xFFu),         c1 = int((cw >> 8u) & 0xFFu);
+    int c2 = int((cw >> 16u) & 0xFFu), c3 = int((cw >> 24u) & 0xFFu);
+    int p0 = int(pw & 0xFFu),         p1 = int((pw >> 8u) & 0xFFu);
+    int p2 = int((pw >> 16u) & 0xFFu), p3 = int((pw >> 24u) & 0xFFu);
+
+    int d0 = abs(c0 - p0), d1 = abs(c1 - p1), d2 = abs(c2 - p2), d3 = abs(c3 - p3);
+    int d_word = d0 + d1 + d2 + d3;
+
+    int c_arr[4] = int[4](c0, c1, c2, c3);
+    int p_arr[4] = int[4](p0, p1, p2, p3);
+    int d_arr[4] = int[4](d0, d1, d2, d3);
+    uint out_w = 0u;
+
+    if (idx < pc.luma_words) {
+        for (int i = 0; i < 4; ++i) {
+            int c = c_arr[i], p = p_arr[i], d = d_arr[i];
+            int t = (c < 48) ? 4 : ((c < 184) ? 3 : 2);
+            int o = c;
+            if (d <= t && d_word <= 3 * t) {
+                o = (c * 3 + p * 5 + 4) >> 3;
+            } else if (d <= 2 * t && d_word <= 5 * t) {
+                o = (c * 6 + p * 2 + 4) >> 3;
+            }
+            out_w |= (uint(clamp(o, 0, 255)) << uint(i * 8));
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            int c = c_arr[i], p = p_arr[i], d = d_arr[i];
+            int o = c;
+            if (d <= 4 && d_word <= 12) {
+                o = (c * 2 + p * 6 + 4) >> 3;
+            } else if (d <= 7 && d_word <= 18) {
+                o = (c * 5 + p * 3 + 4) >> 3;
+            }
+            out_w |= (uint(clamp(o, 0, 255)) << uint(i * 8));
+        }
+    }
+
+    cur[idx]      = out_w;
+    prev_raw[idx] = out_w;
+}

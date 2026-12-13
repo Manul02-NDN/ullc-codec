@@ -23,6 +23,7 @@
 #include "ullc/d3d11_receiver.hpp"
 #include "ullc/delta_solver.hpp"
 #include "ullc/rans4.hpp"
+#include "probe_host_common.hpp"
 #include "../../libullc/src/vulkan/vulkan_tx_encoder.hpp"
 
 #include <algorithm>
@@ -130,6 +131,115 @@ double psnr_u8(const uint8_t* a, const uint8_t* b, size_t n) {
     mse /= double(std::max<size_t>(1, n));
     if (mse < 1e-9) return 99.0;
     return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+// Pure-integer CPU normative "LU13" High-Efficiency decoder reconstruction:
+// 4-corner Planar Intra + 4-class AQ + refined chroma step + 14-bit OBMC (Intra MV guard) + bS=0 Deblock8x8.
+void cpu_reconstruct_he(std::span<const QuantizedSuperblock> sbs,
+                        const uint8_t* ref_y, const uint8_t* ref_cb, const uint8_t* ref_cr,
+                        int W, int H, uint16_t delta_q4, int batch_h, int eff_y_clean, bool excl_l2,
+                        uint8_t* out_y, uint8_t* out_cb, uint8_t* out_cr) {
+    static const auto kOrder = bench::build_freq_order();
+    const int cols = W / 32, rows = H / 16, CW = W / 2, CH = H / 2;
+    const uint16_t base = static_cast<uint16_t>(std::clamp<uint32_t>(uint32_t(delta_q4) * 32u, 1u, 65535u));
+    const uint16_t dc_base = scale_step_q4(base, kDcStepScaleQ8);
+
+    auto mv_inter_only = [&](int bx, int by, int16_t m[2]) {
+        bx = std::clamp(bx, 0, cols * 2 - 1);
+        by = std::clamp(by, 0, rows - 1);
+        const auto& s = sbs[size_t(by * cols + (bx >> 1))];
+        if (s.is_intra != 0u) {
+            m[0] = 0; m[1] = 0;
+        } else {
+            m[0] = s.mv_diff_qpel[(bx & 1) * 2];
+            m[1] = s.mv_diff_qpel[(bx & 1) * 2 + 1];
+        }
+    };
+
+    for (int sby = 0; sby < rows; ++sby) {
+        for (int sbx = 0; sbx < cols; ++sbx) {
+            const auto& q = sbs[size_t(sby * cols + sbx)];
+            const uint8_t aq_cls = static_cast<uint8_t>(q.reserved[0] & 3u);
+            uint8_t tl7 = 64u, tr7 = 64u, bl7 = 64u, br7 = 64u, cb7 = 64u, cr7 = 64u;
+            if (q.is_intra != 0u && (q.reserved[0] & 4u) != 0u) {
+                const uint16_t w00 = static_cast<uint16_t>(q.mv_diff_qpel[0]);
+                const uint16_t w01 = static_cast<uint16_t>(q.mv_diff_qpel[1]);
+                const uint16_t w10 = static_cast<uint16_t>(q.mv_diff_qpel[2]);
+                tl7 = static_cast<uint8_t>(w00 & 0x7Fu);
+                tr7 = static_cast<uint8_t>((w00 >> 8u) & 0x7Fu);
+                bl7 = static_cast<uint8_t>(w01 & 0x7Fu);
+                br7 = static_cast<uint8_t>((w01 >> 8u) & 0x7Fu);
+                cb7 = static_cast<uint8_t>(w10 & 0x7Fu);
+                cr7 = static_cast<uint8_t>((w10 >> 8u) & 0x7Fu);
+            }
+            uint8_t pred[512];
+            if (!q.is_intra) {
+                for (int s = 0; s < 2; ++s) {
+                    int16_t mc[2], ml[2], mr[2], mt[2], mb[2];
+                    mv_inter_only(sbx * 2 + s, sby, mc);
+                    mv_inter_only(sbx * 2 + s - 1, sby, ml);
+                    mv_inter_only(sbx * 2 + s + 1, sby, mr);
+                    mv_inter_only(sbx * 2 + s, sby - 1, mt);
+                    mv_inter_only(sbx * 2 + s, sby + 1, mb);
+                    obmc_luma_block_16x16_14b(ref_y, W, H, W, sbx * 32 + s * 16, sby * 16, 0, 0, nullptr, nullptr,
+                                              mc, ml, mr, mt, mb, true, pred + s * 16, 32);
+                }
+            } else {
+                for (int ly = 0; ly < 16; ++ly) {
+                    for (int lx = 0; lx < 32; ++lx) {
+                        pred[ly * 32 + lx] = intra_planar_luma_px(lx, ly, tl7, tr7, bl7, br7);
+                    }
+                }
+            }
+
+            for (int b = 0; b < 12; ++b) {
+                const bool uv = (b >= 8);
+                int16_t co[64]{}, res[64];
+                for (int rk = 0; rk < 64; ++rk) {
+                    const int g   = uv ? (16 + (rk >> 3)) : (rk >> 2);
+                    const int lay = uv ? ((g == 16) ? 0 : ((g < 20) ? 1 : 2))
+                                       : ((g < 2) ? 0 : ((g < 8) ? 1 : 2));
+                    if (excl_l2 && lay == 2) continue;
+                    const int idx = uv ? (g * 32 + (rk & 7) * 4 + (b - 8))
+                                       : (g * 32 + (rk & 3) * 8 + b);
+                    uint16_t dq = 0u;
+                    if (uv) {
+                        dq = scale_aq_step_q4(refine_he_chroma_step_q4(scale_step_q4(base, kChromaLayerScaleQ8[size_t(lay)])), aq_cls);
+                    } else if (rk == 0) {
+                        dq = scale_aq_step_q4(dc_base, aq_cls);
+                    } else {
+                        dq = scale_aq_step_q4(scale_step_q4(base, kLumaLayerScaleQ8[size_t(lay)]), aq_cls);
+                    }
+                    co[kOrder[size_t(rk)]] = dequantize_centroid_q4(q.q[idx], dq);
+                }
+                inverse_edct8x8(co, res, 8);
+                for (int r = 0; r < 8; ++r) {
+                    for (int c = 0; c < 8; ++c) {
+                        if (uv) {
+                            const int plane = (b - 8) >> 1;
+                            const uint8_t* rp = (plane == 0) ? ref_cb : ref_cr;
+                            uint8_t* dp       = (plane == 0) ? out_cb : out_cr;
+                            const int x = sbx * 16 + (b & 1) * 8 + c, y = sby * 8 + r;
+                            int pr = int((plane == 0) ? (cb7 << 1) : (cr7 << 1));
+                            if (!q.is_intra) {
+                                int16_t m[2];
+                                mv_inter_only(sbx * 2 + (b & 1), sby, m);
+                                const int s6 = sample_4tap_catmull_q4_s6(rp, CW, CH, CW, (x << 4) + m[0] * 2, (y << 4) + m[1] * 2);
+                                pr = std::clamp((s6 + 32) >> 6, 0, 255);
+                            }
+                            dp[y * CW + x] = static_cast<uint8_t>(std::clamp(pr + int(res[r * 8 + c]), 0, 255));
+                        } else {
+                            const int lx = (b & 3) * 8 + c, ly = (b >> 2) * 8 + r;
+                            const int pr = pred[ly * 32 + lx];
+                            out_y[(sby * 16 + ly) * W + sbx * 32 + lx] =
+                                static_cast<uint8_t>(std::clamp(pr + int(res[r * 8 + c]), 0, 255));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    deblock_8x8_luma_normative_he(out_y, W, H, W, delta_q4, batch_h, eff_y_clean, sbs, excl_l2, nullptr, 0);
 }
 
 } // namespace
@@ -1078,6 +1188,325 @@ int main(int argc, char** argv) {
                     "checked=%u KMT frames, min_KMT_PSNR=%.2f dB (>= 39.0 dB!)\n",
                     dropped_pkts, static_cast<unsigned long long>(st_end.frames_poison_rejected),
                     kmt_published_checked, min_kmt_psnr_db);
+    }
+
+    // =========================================================================
+    // T44: ULLC-HE ("LU13") Multi-Bitrate (6 / 15 / 35 Mbps) & Multi-FPS (30 / 24 / 60 fps)
+    //      3-Way 0-LSB Reference Parity + Coalesced ALF + Full-Layer EW-RLC FEC + Quality Gate
+    //   Simulates a studio desk scene matching the Larix NDI benchmark:
+    //     - Static dual-monitor UI with crisp 2-px taskbar icons, window chrome, and dark bezel shadows (Y=20)
+    //     - Moving hand / sleeve foreground across lower desk + camera ISO shot noise (+-2 Y, +-1 UV)
+    //   Verifies across (6 Mbps @ 30 fps), (15 Mbps @ 24 fps), and (35 Mbps @ 60 fps):
+    //     1) 0 LSB 3-way parity: Vulkan TX recon_luma == CPU normative_he == D3D11 HLSL slot (Y, Cb, Cr)!
+    //     2) Full-layer EW-RLC FEC ("LU13") heals 1 dropped packet per frame (including L2_Detail packets)!
+    //     3) Static-region Skip Run-Length + bS=0 gate + L2-in-Ref progressive sharpening reaches
+    //        clean-scene PSNR >= 42.5 dB even at 6.0 Mbps @ 30 fps!
+    // =========================================================================
+    {
+        struct HeProfileCase {
+            double   mbps;
+            double   fps;
+            uint32_t slices_per_frame;
+            double   min_final_psnr_y;
+            double   min_final_psnr_c;
+        };
+        const HeProfileCase kCases[3] = {
+            { 6.0, 30.0, 1u, 42.5, 42.5},
+            {15.0, 24.0, 1u, 44.0, 43.5},
+            {35.0, 60.0, 4u, 44.0, 43.5}
+        };
+
+        std::vector<uint8_t> clean_y(size_t(W * H)), clean_cb(size_t(CW * CH)), clean_cr(size_t(CW * CH));
+        std::vector<uint8_t> noisy_y(size_t(W * H)), noisy_cb(size_t(CW * CH)), noisy_cr(size_t(CW * CH));
+        std::vector<uint8_t> cpu_ref_y(size_t(W * H), 128u), cpu_ref_cb(size_t(CW * CH), 128u), cpu_ref_cr(size_t(CW * CH), 128u);
+        std::vector<uint8_t> cpu_out_y(size_t(W * H)), cpu_out_cb(size_t(CW * CH)), cpu_out_cr(size_t(CW * CH));
+
+        auto gen_studio_desk_scene = [&](int f, bool add_sensor_noise,
+                                         uint8_t* yd, uint8_t* cbd, uint8_t* crd) {
+            uint32_t lcg = 0xC0FFEE13u ^ (uint32_t(f + 1) * 2246822519u);
+            auto n_iso = [&](int amp) -> int {
+                if (!add_sensor_noise) return 0;
+                lcg = lcg * 1664525u + 1013904223u;
+                return int((lcg >> 25u) % uint32_t(2 * amp + 1)) - amp;
+            };
+            const int hand_x = 1180 + ((f < 12) ? (f * 10) : 120); // moves first 12 frames, settles for sharpness test
+            const int hand_y = 680 + ((f < 12) ? ((f & 1) * 4) : 0);
+
+            for (int y = 0; y < H; ++y) {
+                uint8_t* row = yd + size_t(y) * size_t(W);
+                for (int x = 0; x < W; ++x) {
+                    int yv = 56 + (y * 24) / H; // studio dark wood wall & shelf
+                    // Left & right 1080p desktop monitors with Windows wallpaper + crisp 2px taskbar icons
+                    const bool left_mon  = (x >= 70 && x < 880 && y >= 50 && y < 490);
+                    const bool right_mon = (x >= 990 && x < 1820 && y >= 50 && y < 490);
+                    if (left_mon || right_mon) {
+                        const int mx = left_mon ? (x - 70) : (x - 990);
+                        const int my = y - 50;
+                        if (mx < 14 || mx >= 796 || my < 14 || my >= 426) {
+                            yv = 22; // matte black monitor bezel (deep shadow test!)
+                        } else if (my >= 400) {
+                            yv = 30; // dark taskbar
+                            // Sharp 12x12 taskbar icons every 24 px with 2-px bright glyphs!
+                            if (mx >= 160 && mx < 640 && ((mx - 160) % 24) < 12 && my >= 406 && my < 418) {
+                                const int ix = (mx - 160) % 24, iy = my - 406;
+                                yv = ((ix == 2 || ix == 9 || iy == 2 || iy == 9)) ? 224 : 118;
+                            }
+                        } else {
+                            // Smooth wallpaper bloom folds + crisp window outline on left monitor
+                            yv = 74 + ((mx * 58) / 810) + (((mx + my * 2) % 140 < 70) ? 28 : 0);
+                            if (left_mon && (mx == 220 || mx == 610 || my == 90 || my == 320)) yv = 212;
+                        }
+                    }
+                    // Dark under-shelf shadow + keyboard keys
+                    if (y >= 520 && y < 780) yv = 24 + ((x / 64 + y / 64) & 1) * 3;
+                    if (y >= 810 && y < 980 && x >= 320 && x < 1450) {
+                        yv = (((x % 28) < 22) && ((y % 26) < 20)) ? 68 : 26;
+                    }
+                    // Moving hand & textured olive sleeve
+                    if (x >= hand_x && x < hand_x + 380 && y >= hand_y && y < hand_y + 240) {
+                        const int lx = x - hand_x, ly = y - hand_y;
+                        yv = (lx < 150) ? (152 + ((lx + ly) % 12)) : (84 + (((lx ^ ly) & 3) * 5));
+                    }
+                    row[x] = static_cast<uint8_t>(std::clamp(yv + n_iso(2), 16, 235));
+                }
+            }
+            for (int cy = 0; cy < CH; ++cy) {
+                const int y = cy * 2;
+                uint8_t* rcb = cbd + size_t(cy) * size_t(CW);
+                uint8_t* rcr = crd + size_t(cy) * size_t(CW);
+                for (int cx = 0; cx < CW; ++cx) {
+                    const int x = cx * 2;
+                    int cb = 122, cr = 134;
+                    const bool left_mon  = (x >= 70 && x < 880 && y >= 50 && y < 490);
+                    const bool right_mon = (x >= 990 && x < 1820 && y >= 50 && y < 490);
+                    if (left_mon || right_mon) {
+                        const int mx = left_mon ? (x - 70) : (x - 990);
+                        const int my = y - 50;
+                        if (mx < 14 || mx >= 796 || my < 14 || my >= 426 || my >= 400) {
+                            cb = 128; cr = 128;
+                        } else {
+                            cb = 188; cr = 96; // rich Windows 11 cobalt blue wallpaper
+                        }
+                    } else if (y >= 520 && y < 780) {
+                        cb = 128; cr = 128;
+                    }
+                    // Green cup on left speaker
+                    if (x >= 20 && x < 150 && y >= 680 && y < 940) { cb = 74; cr = 94; }
+                    if (x >= hand_x && x < hand_x + 380 && y >= hand_y && y < hand_y + 240) {
+                        const int lx = x - hand_x;
+                        if (lx < 150) { cb = 110; cr = 154; } // skin tone
+                        else          { cb = 116; cr = 134; } // olive sleeve
+                    }
+                    rcb[cx] = static_cast<uint8_t>(std::clamp(cb + n_iso(1), 16, 240));
+                    rcr[cx] = static_cast<uint8_t>(std::clamp(cr + n_iso(1), 16, 240));
+                }
+            }
+        };
+
+        for (const auto& tc : kCases) {
+            if (!vk.clear_slots()) return 1;
+            std::fill(cpu_ref_y.begin(), cpu_ref_y.end(), 128u);
+            std::fill(cpu_ref_cb.begin(), cpu_ref_cb.end(), 128u);
+            std::fill(cpu_ref_cr.begin(), cpu_ref_cr.end(), 128u);
+
+            constexpr int kHeFrames = 20;
+            uint16_t d_q4 = 160u;
+            double rc_c = 1.0;
+            uint64_t total_wire_bytes = 0ull;
+            uint32_t fec_healed_total = 0u;
+            double final_psnr_y = 0.0, final_psnr_cb = 0.0, final_psnr_cr = 0.0;
+
+            for (int f = 0; f < kHeFrames; ++f) {
+                gen_studio_desk_scene(f, false, clean_y.data(), clean_cb.data(), clean_cr.data());
+                gen_studio_desk_scene(f, true,  noisy_y.data(), noisy_cb.data(), noisy_cr.data());
+
+                const bool is_anc = (f == 0);
+                const uint32_t ref_sl = (f == 0) ? 0u : uint32_t((f - 1) % 5);
+                const uint32_t dst_sl = uint32_t(f % 5);
+                const uint32_t fid    = uint32_t(f + 1);
+
+                const int ring = vk.acquire();
+                uint8_t* up = vk.input_planes(ring);
+                std::memcpy(up, noisy_y.data(), size_t(W * H));
+                std::memcpy(up + size_t(W * H), noisy_cb.data(), size_t(CW * CH));
+                std::memcpy(up + size_t(W * H) + size_t(CW * CH), noisy_cr.data(), size_t(CW * CH));
+
+                vktx::FrameParams fp{};
+                fp.width               = W;
+                fp.height              = H;
+                fp.ref_slot            = ref_sl;
+                fp.dst_slot            = dst_sl;
+                fp.eff_y_clean         = -1; // ULLC-HE: 0 blind Intra wave!
+                fp.batch_height_px     = kDefaultBatchHeightPx;
+                fp.is_anchor           = is_anc;
+                fp.ref_excludes_l2     = false; // Progressive L2 sharpening in reference slot!
+                fp.high_efficiency     = true;  // "LU13" tools enabled!
+                fp.temporal_denoise    = !is_anc; // k0b edge-preserving sensor denoiser!
+                fp.reconstruct         = true;
+                fp.read_back_slot_y    = true;
+                fp.probe_grid_q4       = build_delta_probe_grid_q4(d_q4);
+                fp.probe_sub_shift     = 2u;
+                fp.frame_phase         = uint32_t(f & 7);
+
+                const double tgt_frame_bytes = (tc.mbps * 1e6 / 8.0) / tc.fps;
+                fp.target_total_bits    = static_cast<uint32_t>(std::max(10000.0, tgt_frame_bytes * rc_c * 8.0 * 0.90));
+                fp.target_reliable_bits = static_cast<uint32_t>(double(fp.target_total_bits) * 0.78);
+
+                if (!vk.submit(ring, fp) || !vk.wait_batch0(ring) || !vk.wait_rest(ring) || !vk.wait_recon(ring)) {
+                    std::fprintf(stderr, "[FAIL] T44: Vulkan submit failed on %.0fM@%.0ffps f=%d\n", tc.mbps, tc.fps, f);
+                    return 1;
+                }
+                d_q4 = vk.delta_q4(ring);
+                const uint64_t vk_y_hash = ReferenceSlotBank::fnv1a_hash64(vk.recon_luma(ring));
+                const QuantizedSuperblock* tx_sbs = vk.host_superblocks(ring);
+
+                // Coalesced ALF packing + proportional full-layer EW-RLC FEC (dropping 1 source packet per frame!)
+                const uint8_t in_flags = static_cast<uint8_t>(kAlfInFlagHighEfficiency | (is_anc ? kAlfInFlagAnchor : 0u));
+                const uint32_t batches_per_slice = 8u / tc.slices_per_frame;
+                EwRlcConfig fcfg{};
+                fcfg.u0_parities_per_batch   = 0u;
+                fcfg.u01_period_batches      = 16u;
+                fcfg.tail_flush_u0_parities  = 0u;
+                fcfg.tail_flush_u01_parities = (tc.mbps <= 15.0) ? 1u : 2u;
+                EwRlcEncoder fec_enc{fcfg};
+                EwRlcDecoder fec_dec{};
+                fec_enc.reset_frame(fid, 4400u);
+                fec_dec.reset_frame(fid);
+
+                std::vector<AlfPacket> frame_src_pkts;
+                std::vector<EwRlcRepairPacket> frame_rep_pkts;
+                uint16_t cur_sb = 0u;
+                for (uint32_t sl = 0u; sl < tc.slices_per_frame; ++sl) {
+                    const uint32_t b_last = (sl + 1u) * batches_per_slice - 1u;
+                    uint16_t sl_cnt = 0u;
+                    for (uint32_t b = sl * batches_per_slice; b <= b_last; ++b) {
+                        sl_cnt = static_cast<uint16_t>(sl_cnt + ((b == 7u) ? 300u : 540u));
+                    }
+                    std::vector<AlfPacket> pkts;
+                    encode_batch_rans4_alf({tx_sbs + cur_sb, sl_cnt}, fid, uint8_t(b_last), cur_sb, d_q4, -1, in_flags, 8u, pkts);
+                    cur_sb = static_cast<uint16_t>(cur_sb + sl_cnt);
+                    const bool is_final = (sl + 1u == tc.slices_per_frame);
+                    std::vector<EwRlcRepairPacket> reps;
+                    fec_enc.encode_batch(pkts, fid, 4400u, uint8_t(b_last), is_final, reps);
+                    for (const auto& p : pkts) frame_src_pkts.push_back(p);
+                    for (const auto& r : reps) frame_rep_pkts.push_back(r);
+                }
+                vk.release(ring);
+
+                size_t wire_b = 0u;
+                for (const auto& p : frame_src_pkts) wire_b += p.size;
+                for (const auto& r : frame_rep_pkts) wire_b += r.size;
+                if (f >= 2) total_wire_bytes += wire_b;
+                rc_c = std::clamp(rc_c * (0.70 + 0.30 * (tgt_frame_bytes / std::max(1.0, double(wire_b)))), 0.25, 1.45);
+
+                // Drop 1 packet per frame (preferring an L2_Detail packet on odd frames to prove L2-in-Ref FEC protection!)
+                size_t drop_idx = size_t(f) % frame_src_pkts.size();
+                if ((f & 1) != 0) {
+                    for (size_t pi = 0; pi < frame_src_pkts.size(); ++pi) {
+                        if (unpack_alf_layer(frame_src_pkts[pi].bytes[19]) == SubbandLayer::L2_Detail) {
+                            drop_idx = pi;
+                            break;
+                        }
+                    }
+                }
+
+                std::memset(rx_sbs.data(), 0, rx_sbs.size() * sizeof(QuantizedSuperblock));
+                ReferenceSlotBank dec_bank(W, H);
+                AlfFrameRxTracker trk{};
+                trk.reset();
+                std::vector<AlfPacket> healed;
+                for (size_t pi = 0; pi < frame_src_pkts.size(); ++pi) {
+                    const auto& p = frame_src_pkts[pi];
+                    const uint32_t mg = uint32_t(p.bytes[0]) | (uint32_t(p.bytes[1]) << 8u) |
+                                        (uint32_t(p.bytes[2]) << 16u) | (uint32_t(p.bytes[3]) << 24u);
+                    if (mg != kAlfMagicVerHe) {
+                        std::fprintf(stderr, "[FAIL] T44: expected LU13 magic on packet!\n");
+                        return 1;
+                    }
+                    if (pi == drop_idx) continue; // simulated Wi-Fi packet loss!
+                    fec_dec.observe_source_packet(p, healed);
+                    if (!decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, rx_sbs, &dec_bank, 0, &trk)) {
+                        std::fprintf(stderr, "[FAIL] T44: decode_alf_packet_rans4 failed on f=%d\n", f);
+                        return 1;
+                    }
+                }
+                for (const auto& r : frame_rep_pkts) {
+                    (void)fec_dec.ingest_repair_packet({r.bytes.data(), r.size}, healed);
+                }
+                for (const auto& hp : healed) {
+                    ++fec_healed_total;
+                    if (!decode_alf_packet_rans4({hp.bytes.data(), hp.size}, 8u, rx_sbs, &dec_bank, 0, &trk)) {
+                        std::fprintf(stderr, "[FAIL] T44: decode_alf_packet_rans4 failed on FEC-healed pkt f=%d\n", f);
+                        return 1;
+                    }
+                }
+                uint32_t clean_cnt = 0u;
+                for (int si = 0; si < TOTAL_SB; ++si) {
+                    if (dec_bank.state(0, si) != SuperblockCleanState::Dirty) ++clean_cnt;
+                }
+                if (clean_cnt != uint32_t(TOTAL_SB)) {
+                    std::fprintf(stderr, "[FAIL] T44: incomplete frame after EW-RLC FEC on %.0fM@%.0ffps f=%d (%u/%d)\n",
+                                 tc.mbps, tc.fps, f, clean_cnt, TOTAL_SB);
+                    return 1;
+                }
+
+                // 1) Reconstruct on D3D11 HLSL (high_efficiency = true)
+                double gpu_us = 0.0;
+                uint64_t kmt_h = 0ull;
+                if (!rx.reconstruct_frame_gpu(rx_sbs, nullptr, dst_sl, ref_sl, d_q4,
+                                              kDefaultBatchHeightPx, -1, false, true, false, gpu_us, kmt_h, true)) {
+                    std::fprintf(stderr, "[FAIL] T44: D3D11 reconstruct_frame_gpu(HE) failed on f=%d\n", f);
+                    return 1;
+                }
+                if (!rx.readback_slot_yuv(dst_sl, rx_y, rx_cb, rx_cr)) return 1;
+
+                // 2) Reconstruct on pure-integer normative CPU ("LU13")
+                cpu_reconstruct_he(rx_sbs, cpu_ref_y.data(), cpu_ref_cb.data(), cpu_ref_cr.data(),
+                                   W, H, d_q4, kDefaultBatchHeightPx, -1, false,
+                                   cpu_out_y.data(), cpu_out_cb.data(), cpu_out_cr.data());
+                cpu_ref_y.swap(cpu_out_y);
+                cpu_ref_cb.swap(cpu_out_cb);
+                cpu_ref_cr.swap(cpu_out_cr);
+
+                // 3) Verify strict 0-LSB 3-way parity: Vulkan TX == CPU normative_he == D3D11 HLSL!
+                const uint64_t d3d_y_hash = ReferenceSlotBank::fnv1a_hash64(rx_y);
+                const uint64_t cpu_y_hash = ReferenceSlotBank::fnv1a_hash64(cpu_ref_y);
+                int max_lsb = 0;
+                for (size_t i = 0; i < rx_y.size(); ++i)  max_lsb = std::max(max_lsb, std::abs(int(rx_y[i])  - int(cpu_ref_y[i])));
+                for (size_t i = 0; i < rx_cb.size(); ++i) max_lsb = std::max(max_lsb, std::abs(int(rx_cb[i]) - int(cpu_ref_cb[i])));
+                for (size_t i = 0; i < rx_cr.size(); ++i) max_lsb = std::max(max_lsb, std::abs(int(rx_cr[i]) - int(cpu_ref_cr[i])));
+
+                if (vk_y_hash != d3d_y_hash || cpu_y_hash != d3d_y_hash || max_lsb != 0) {
+                    std::fprintf(stderr,
+                                 "[FAIL] T44 0-LSB parity failed on %.0fM@%.0ffps f=%d: VK=0x%016llX CPU=0x%016llX D3D=0x%016llX max_lsb=%d\n",
+                                 tc.mbps, tc.fps, f,
+                                 static_cast<unsigned long long>(vk_y_hash),
+                                 static_cast<unsigned long long>(cpu_y_hash),
+                                 static_cast<unsigned long long>(d3d_y_hash), max_lsb);
+                    return 1;
+                }
+
+                if (f == kHeFrames - 1) {
+                    final_psnr_y  = psnr_u8(clean_y.data(),  rx_y.data(),  size_t(W * VH));
+                    final_psnr_cb = psnr_u8(clean_cb.data(), rx_cb.data(), size_t(CW * (VH / 2)));
+                    final_psnr_cr = psnr_u8(clean_cr.data(), rx_cr.data(), size_t(CW * (VH / 2)));
+                }
+            }
+
+            const double avg_wire_mbps = (double(total_wire_bytes) / double(kHeFrames - 2)) * 8.0 * tc.fps * 1e-6;
+            if (fec_healed_total < uint32_t(kHeFrames) ||
+                final_psnr_y < tc.min_final_psnr_y ||
+                std::min(final_psnr_cb, final_psnr_cr) < tc.min_final_psnr_c) {
+                std::fprintf(stderr,
+                             "[FAIL] T44 (ULLC-HE %.0f Mbps @ %.0f fps): wire=%.2f Mbps fec_healed=%u final PSNR=(%.2f/%.2f/%.2f) dB\n",
+                             tc.mbps, tc.fps, avg_wire_mbps, fec_healed_total, final_psnr_y, final_psnr_cb, final_psnr_cr);
+                return 1;
+            }
+            std::printf("[PASS] T44 (ULLC-HE LU13 %.0f Mbps @ %.0f fps, %u slice/fr, 1 pkt/fr healed by FEC): "
+                        "0-LSB VK==CPU==D3D11, wire=%.2f Mbps, clean-scene PSNR Y=%.2f Cb=%.2f Cr=%.2f dB, delta_end=%.2f\n",
+                        tc.mbps, tc.fps, tc.slices_per_frame, avg_wire_mbps,
+                        final_psnr_y, final_psnr_cb, final_psnr_cr, double(d_q4) / 16.0);
+        }
     }
     return 0;
 }

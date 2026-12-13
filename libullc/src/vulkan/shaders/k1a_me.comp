@@ -22,6 +22,11 @@ shared uint s_cost_y;
 shared uint s_cost_ia_y;
 shared uint s_cost_uv;
 shared uint s_cost_ia_uv;
+shared uint s_he_sum_y;
+shared uint s_he_max_grad;
+shared uint s_he_sum_grad;
+shared uint s_he_corners[4];
+shared uint s_he_sum_uv[2];
 
 // 9 x 7 = 63 symmetric coarse points (step 12 px) covering [-48..+48] x [-36..+36]
 const int kUCoarseX[9] = int[9](-48, -36, -24, -12, 0, 12, 24, 36, 48);
@@ -91,6 +96,88 @@ void main() {
     uint q0 = sb * kQsbWords;
 
     int y0_sb = sby * 16;
+    bool he = (pc.flags & kFlagHe) != 0u;
+    uint planar_w0 = 0x40404040u;
+    uint planar_w1 = 0x00004040u;
+    uint he_aq_cls = 0u;
+
+    if (he) {
+        if (tid == 0u) {
+            s_he_sum_y = 0u;
+            s_he_max_grad = 0u;
+            s_he_sum_grad = 0u;
+            s_he_sum_uv[0] = 0u;
+            s_he_sum_uv[1] = 0u;
+        }
+        if (tid < 4u) s_he_corners[tid] = 0u;
+        barrier();
+
+        // Coalesced 8-px/thread full-SB luma scan (64 threads x 8 px = 512 px)
+        int r16 = int(tid >> 2u);
+        int c8  = int(tid & 3u) * 8;
+        uint base_y = uint((y0_sb + r16) * W + sbx * 32 + c8) >> 2u;
+        uint w_lo = cur[base_y];
+        uint w_hi = cur[base_y + 1u];
+        int p[8] = int[8](
+            int(w_lo & 0xFFu), int((w_lo >> 8u) & 0xFFu), int((w_lo >> 16u) & 0xFFu), int((w_lo >> 24u) & 0xFFu),
+            int(w_hi & 0xFFu), int((w_hi >> 8u) & 0xFFu), int((w_hi >> 16u) & 0xFFu), int((w_hi >> 24u) & 0xFFu)
+        );
+        uint sum8 = uint(p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7]);
+        atomicAdd(s_he_sum_y, sum8);
+
+        if (r16 < 4 && c8 == 0)   atomicAdd(s_he_corners[0], uint(p[0] + p[1] + p[2] + p[3]));
+        if (r16 < 4 && c8 == 24)  atomicAdd(s_he_corners[1], uint(p[4] + p[5] + p[6] + p[7]));
+        if (r16 >= 12 && c8 == 0) atomicAdd(s_he_corners[2], uint(p[0] + p[1] + p[2] + p[3]));
+        if (r16 >= 12 && c8 == 24)atomicAdd(s_he_corners[3], uint(p[4] + p[5] + p[6] + p[7]));
+
+        uint gmax = 0u, gsum = 0u;
+        for (int i = 0; i < 7; ++i) {
+            uint d = uint(abs(p[i + 1] - p[i]));
+            gmax = max(gmax, d);
+            gsum += d;
+        }
+        atomicMax(s_he_max_grad, gmax);
+        atomicAdd(s_he_sum_grad, gsum);
+
+        // Coalesced 4-px/thread full-SB chroma scan (32 threads Cb, 32 threads Cr = 128 px each)
+        int pl  = int(tid >> 5u);
+        int ut  = int(tid & 31u);
+        int cy  = ut >> 2;
+        int cx4 = (ut & 3) * 4;
+        int CW  = W >> 1, CH = H >> 1;
+        uint uv_off = uint(W * H + pl * ((W * H) >> 2)) + uint((sby * 8 + cy) * CW + sbx * 16 + cx4);
+        uint uvw = cur[uv_off >> 2u];
+        uint uvs = (uvw & 0xFFu) + ((uvw >> 8u) & 0xFFu) + ((uvw >> 16u) & 0xFFu) + ((uvw >> 24u) & 0xFFu);
+        atomicAdd(s_he_sum_uv[pl], uvs);
+        barrier();
+
+        uint tl7 = clamp(((s_he_corners[0] + 8u) >> 4u + 0u) >> 1u, 0u, 127u);
+        uint tr7 = clamp(((s_he_corners[1] + 8u) >> 4u + 0u) >> 1u, 0u, 127u);
+        uint bl7 = clamp(((s_he_corners[2] + 8u) >> 4u + 0u) >> 1u, 0u, 127u);
+        uint br7 = clamp(((s_he_corners[3] + 8u) >> 4u + 0u) >> 1u, 0u, 127u);
+        tl7 = clamp(((s_he_corners[0] + 16u) >> 5u), 0u, 127u);
+        tr7 = clamp(((s_he_corners[1] + 16u) >> 5u), 0u, 127u);
+        bl7 = clamp(((s_he_corners[2] + 16u) >> 5u), 0u, 127u);
+        br7 = clamp(((s_he_corners[3] + 16u) >> 5u), 0u, 127u);
+        uint cb7 = clamp((s_he_sum_uv[0] + 128u) >> 8u, 0u, 127u);
+        uint cr7 = clamp((s_he_sum_uv[1] + 128u) >> 8u, 0u, 127u);
+        planar_w0 = tl7 | (tr7 << 8u) | (bl7 << 16u) | (br7 << 24u);
+        planar_w1 = cb7 | (cr7 << 8u);
+
+        uint mean_y   = (s_he_sum_y + 256u) >> 9u;
+        uint max_grad = s_he_max_grad;
+        uint avg_grad = s_he_sum_grad >> 6u; // per 8-px patch
+        if (max_grad >= 40u && avg_grad <= 160u) {
+            he_aq_cls = 1u; // Sharp UI text / monitor icons / crisp edges -> 0.6875x step (+3.3 dB)
+        } else if (mean_y >= 36u && mean_y <= 216u && avg_grad <= 220u) {
+            he_aq_cls = 2u; // Clean well-lit midtone detail -> 0.84375x step (+1.5 dB)
+        } else if ((mean_y < 24u && max_grad < 28u) || avg_grad > 380u) {
+            he_aq_cls = 3u; // Flat dark unlit shadow or chaotic high-energy texture -> 1.3125x step
+        } else {
+            he_aq_cls = 0u; // Neutral 1.00x
+        }
+    }
+
     bool wave = (pc.flags & kFlagAnchor) != 0u;
     if (!wave && pc.eff_y_clean >= 0) {
         int d = (y0_sb - pc.eff_y_clean + H) % H;
@@ -98,9 +185,15 @@ void main() {
     }
     if (wave) {
         if (tid == 0u) {
-            qsb[q0]      = 0u;
-            qsb[q0 + 1u] = 0u;
-            qsb[q0 + 2u] = 0x100u;
+            if (he) {
+                qsb[q0]      = planar_w0;
+                qsb[q0 + 1u] = planar_w1;
+                qsb[q0 + 2u] = 0x100u | ((he_aq_cls | 4u) << 16u);
+            } else {
+                qsb[q0]      = 0u;
+                qsb[q0 + 1u] = 0u;
+                qsb[q0 + 2u] = 0x100u;
+            }
         }
         return;
     }
@@ -265,8 +358,9 @@ void main() {
         uint o = uint(gy * W + gx);
         int cv = int((cur[o >> 2u] >> ((o & 3u) * 8u)) & 0xFFu);
         int rv = load_ref_y(ref_base, W, H, gx + (final_vx[sub] >> 2), gy + (final_vy[sub] >> 2));
+        int iv = he ? intra_planar_y(lx, ly, planar_w0) : 128;
         atomicAdd(s_cost_y, uint(abs(cv - rv)));
-        atomicAdd(s_cost_ia_y, uint(abs(cv - 128)));
+        atomicAdd(s_cost_ia_y, uint(abs(cv - iv)));
     } else {
         uint ut = tid - 32u;
         int pl = int(ut >> 4u);
@@ -276,8 +370,9 @@ void main() {
         int gx = sbx * 16 + ux, gy = sby * 8 + uy;
         int cv = load_cur_uv(W, H, pl, gx, gy);
         int rv = load_ref_uv(ref_base, W, H, pl, gx + (final_vx[sub] >> 3), gy + (final_vy[sub] >> 3));
+        int iv = he ? int(((planar_w1 >> uint(pl * 8)) & 0x7Fu) << 1u) : 128;
         atomicAdd(s_cost_uv, uint(abs(cv - rv)));
-        atomicAdd(s_cost_ia_uv, uint(abs(cv - 128)));
+        atomicAdd(s_cost_ia_uv, uint(abs(cv - iv)));
     }
     barrier();
 
@@ -287,13 +382,23 @@ void main() {
 
     if (tid == 0u) {
         if (intra) {
-            qsb[q0]      = 0u;
-            qsb[q0 + 1u] = 0u;
-            qsb[q0 + 2u] = 0x100u;
+            if (he) {
+                qsb[q0]      = planar_w0;
+                qsb[q0 + 1u] = planar_w1;
+                qsb[q0 + 2u] = 0x100u | ((he_aq_cls | 4u) << 16u);
+            } else {
+                qsb[q0]      = 0u;
+                qsb[q0 + 1u] = 0u;
+                qsb[q0 + 2u] = 0x100u;
+            }
         } else {
+            uint aq_inter = he ? he_aq_cls : 0u;
+            if (he && final_vx[0] == 0 && final_vy[0] == 0 && final_vx[1] == 0 && final_vy[1] == 0 && inter_tot <= 64u) {
+                aq_inter = 0u; // Static locked SB -> neutral AQ ready for 0-bit Skip Run-Length
+            }
             qsb[q0]      = pack16(final_vx[0], final_vy[0]);
             qsb[q0 + 1u] = pack16(final_vx[1], final_vy[1]);
-            qsb[q0 + 2u] = pc.ref_slot;
+            qsb[q0 + 2u] = pc.ref_slot | (aq_inter << 16u);
         }
     }
 }
