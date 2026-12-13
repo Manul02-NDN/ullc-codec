@@ -1323,6 +1323,7 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                 fec_enc.encode_batch(pkts, frame_id, impl_->cfg.stream_id, b, b == 7u, reps);
 
                 for (const auto& p : pkts) {
+                    if (p.size < kAlfHeaderBytes) continue;
                     const uint8_t dscp = p.dscp(DscpProfile::FlatCs4);
                     auto sr = paced_send(p.bytes.data(), p.size, dscp);
                     if (sr == CapacityPacedTxQueue::SendResult::WouldBlock && p.layer() != SubbandLayer::L2_Detail) {
@@ -1375,8 +1376,10 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
             min.on_batch0_ready = [&](std::span<const QuantizedSuperblock> b0_sbs, uint16_t solved_dq4) {
                 const uint64_t r0 = ios_host_time_ns();
                 batch_pkts[0].clear();
+                const int16_t wire_eff_y = pack_alf_eff_y_and_dst_slot(
+                    static_cast<int16_t>(eff_y_clean), static_cast<uint8_t>(dst_slot));
                 encode_batch_rans4_alf(b0_sbs, frame_id, 0u, 0u, solved_dq4,
-                                       static_cast<int16_t>(eff_y_clean), pkt_flags, 8u, batch_pkts[0]);
+                                       wire_eff_y, pkt_flags, 8u, batch_pkts[0]);
                 rans_ns_accum += (ios_host_time_ns() - r0);
 
                 if (hold_us > 0u) {
@@ -1402,8 +1405,10 @@ bool UllcIosLiveTransmitter::start(const IosLiveTxConfig& cfg) {
                         const uint16_t sb0 = static_cast<uint16_t>(b * batch_stride);
                         const uint16_t cnt = (b == 7) ? last_cnt : batch_stride;
                         batch_pkts[size_t(b)].clear();
+                        const int16_t wire_eff_y = pack_alf_eff_y_and_dst_slot(
+                            static_cast<int16_t>(eff_y_clean), static_cast<uint8_t>(dst_slot));
                         encode_batch_rans4_alf({&full_sbs[sb0], cnt}, frame_id, static_cast<uint8_t>(b), sb0,
-                                               solved_dq4, static_cast<int16_t>(eff_y_clean), pkt_flags, 8u,
+                                               solved_dq4, wire_eff_y, pkt_flags, 8u,
                                                batch_pkts[size_t(b)]);
                     }
                 });

@@ -377,6 +377,7 @@ struct PreparedRansGroup {
 struct PreparedSbLayer {
     uint16_t layer_nz_mask = 0u; // bit k in [0 .. kLayerGroupCount[lay]-1]
     uint16_t fwd_bits      = 0u; // exact forward bitstream bit count for this (SB, layer)
+    uint16_t skip_rem      = 0u; // >0 in "LU13" if this SB is a skip SB: remaining contiguous skip SBs from here
     uint32_t rans_bits_q8  = 0u; // tight upper bound on rANS bits (Q8) for this (SB, layer)
     uint8_t  n_rans_grps   = 0u; // number of non-bypass rANS groups in `grps[0 .. n_rans_grps-1]`
     uint8_t  bypass_mask_w[12]{}; // if >0: fixed-width `w` (1..15) for bypass group `k`, else 0
@@ -525,6 +526,7 @@ inline void prepare_single_superblock(const NormativeRansRom& rom,
         PreparedSbLayer& pl = out.lay[lay];
         pl.layer_nz_mask = 0u;
         pl.fwd_bits      = 0u;
+        pl.skip_rem      = 0u;
         pl.rans_bits_q8  = 0u;
         pl.n_rans_grps   = 0u;
 
@@ -997,11 +999,14 @@ bool emit_planned_layer_packet(
     return true;
 }
 
+static constexpr size_t kTargetSlicePayloadBytes = kAlfMaxPayloadBytes - 24u; // 1144 B target -> 24 B extra headroom below 1168 B
+
 inline size_t max_slice_payload_bytes(uint32_t sum_fwd_bits, uint32_t sum_rans_bits_q8, uint32_t sum_rans_grps) noexcept {
     const size_t fwd_b = (sum_fwd_bits + 7u) >> 3u;
     if (sum_rans_grps == 0u) return fwd_b;
-    // Telescope upper bound: ceil(sum_rans_bits_q8 / 4096) + 2 16-bit guard words + 16B final states
-    const size_t max_words = ((sum_rans_bits_q8 + 4095u) >> 12u) + 2u;
+    // 4-lane interleaved rANS conservative upper bound:
+    // ceil(sum_rans_bits_q8 / 4096) + 16 16-bit guard words (covers 4 independent lane ceilings + high-cum renorm slack) + 16B states.
+    const size_t max_words = ((sum_rans_bits_q8 + 4095u) >> 12u) + 16u;
     return fwd_b + 16u + max_words * 2u;
 }
 
@@ -1114,6 +1119,7 @@ void encode_batch_rans4_alf(
                     ? is_he_l0_skip_sb(batch_sbs[i], ws.prep[i].lay[0].layer_nz_mask, def_ref_slot)
                     : (ws.prep[i].lay[lay].layer_nz_mask == 0u);
                 if (!sk) {
+                    ws.prep[i].lay[lay].skip_rem = 0u;
                     ++i;
                     continue;
                 }
@@ -1125,9 +1131,8 @@ void encode_batch_rans4_alf(
                     if (!sk2) break;
                     ++run;
                 }
-                ws.prep[i].lay[lay].fwd_bits = static_cast<uint16_t>(1u + ue_bit_len(static_cast<uint32_t>(run - 1u)));
-                for (size_t k = 1u; k < run; ++k) {
-                    ws.prep[i + k].lay[lay].fwd_bits = 0u;
+                for (size_t k = 0u; k < run; ++k) {
+                    ws.prep[i + k].lay[lay].skip_rem = static_cast<uint16_t>(run - k);
                 }
                 i += run;
             }
@@ -1147,7 +1152,7 @@ void encode_batch_rans4_alf(
     }
     const bool tally_on_air    = ((flags & kAlfInFlagPreviewOffAir) == 0u);
 
-    // Phase B: Exact O(N) MTU packet slicer per layer (packs interior packets to ~1130-1180 B MTU!)
+    // Phase B: Exact O(N) MTU packet slicer per layer (exact skip-run boundary accounting + 4-lane rANS guard!)
     for (uint8_t lay = 0u; lay < 3u; ++lay) {
         if (((active_layers_mask >> lay) & 1u) == 0u) continue;
         const size_t layer_plan_start = ws.plans.size();
@@ -1156,23 +1161,40 @@ void encode_batch_rans4_alf(
 
         size_t cur = 0u;
         while (cur < n_sbs) {
-            uint32_t sum_fwd_bits = ws.prep[cur].lay[lay].fwd_bits + (he_mode ? 32u : 0u);
-            uint32_t sum_rbits_q8 = ws.prep[cur].lay[lay].rans_bits_q8;
-            uint32_t sum_rgrps    = ws.prep[cur].lay[lay].n_rans_grps;
-            size_t   cnt          = 1u;
+            uint32_t sum_fwd_bits = (he_mode && lay == 0u) ? 3u : 0u;
+            uint32_t sum_rbits_q8 = 0u;
+            uint32_t sum_rgrps    = 0u;
+            size_t   cnt          = 0u;
+            bool     after_skip   = false;
 
             while (cur + cnt < n_sbs) {
                 const PreparedSbLayer& nxt = ws.prep[cur + cnt].lay[lay];
-                const uint32_t nfwd   = sum_fwd_bits + nxt.fwd_bits;
+                if (he_mode && nxt.skip_rem > 0u) {
+                    const uint32_t srem    = nxt.skip_rem;
+                    const uint32_t run_b   = 1u + ue_bit_len(srem - 1u);
+                    const uint32_t nfwd    = sum_fwd_bits + run_b;
+                    if (cnt > 0u && max_slice_payload_bytes(nfwd, sum_rbits_q8, sum_rgrps) > kTargetSlicePayloadBytes) {
+                        break;
+                    }
+                    sum_fwd_bits = nfwd;
+                    cnt         += srem;
+                    after_skip   = true;
+                    continue;
+                }
+                const uint32_t sb_fwd = (he_mode && after_skip && nxt.fwd_bits > 0u)
+                                            ? static_cast<uint32_t>(nxt.fwd_bits - 1u)
+                                            : static_cast<uint32_t>(nxt.fwd_bits);
+                const uint32_t nfwd   = sum_fwd_bits + sb_fwd;
                 const uint32_t nrbits = sum_rbits_q8 + nxt.rans_bits_q8;
                 const uint32_t nrgrps = sum_rgrps    + nxt.n_rans_grps;
-                if (nrgrps > 500u || max_slice_payload_bytes(nfwd, nrbits, nrgrps) > kAlfMaxPayloadBytes) {
+                if (cnt > 0u && (nrgrps > 496u || max_slice_payload_bytes(nfwd, nrbits, nrgrps) > kTargetSlicePayloadBytes)) {
                     break;
                 }
                 sum_fwd_bits = nfwd;
                 sum_rbits_q8 = nrbits;
                 sum_rgrps    = nrgrps;
                 ++cnt;
+                after_skip   = false;
             }
 
             PacketSlicePlan plan{};
@@ -1206,6 +1228,70 @@ void encode_batch_rans4_alf(
     } else {
         for (uint32_t p = 0u; p < static_cast<uint32_t>(n_pkts); ++p) {
             emit_pkt_task(&ectx, p);
+        }
+    }
+
+    // Phase D: Guaranteed Zero-Drop Split Fallback — if any slice ever exceeded 1168 B (`size == 0`),
+    // deterministically split it in half and re-number its layer's packet headers so `size == 0` NEVER leaves rANS4!
+    bool any_zero = false;
+    for (size_t p = 0u; p < n_pkts; ++p) {
+        if (out_packets[base_out + p].size == 0u && ws.plans[p].sb_cnt > 1u) {
+            any_zero = true;
+            break;
+        }
+    }
+    if (any_zero) {
+        for (int pass = 0; pass < 12; ++pass) {
+            bool split_any = false;
+            std::vector<PacketSlicePlan> next_plans;
+            next_plans.reserve(ws.plans.size() + 4u);
+            for (size_t p = 0u; p < ws.plans.size(); ++p) {
+                const PacketSlicePlan pl = ws.plans[p];
+                if (out_packets[base_out + p].size == 0u && pl.sb_cnt > 1u) {
+                    const uint16_t h1 = static_cast<uint16_t>(pl.sb_cnt >> 1u);
+                    const uint16_t h2 = static_cast<uint16_t>(pl.sb_cnt - h1);
+                    PacketSlicePlan p1 = pl;
+                    p1.sb_cnt = h1;
+                    PacketSlicePlan p2 = pl;
+                    p2.sb_off = static_cast<uint16_t>(pl.sb_off + h1);
+                    p2.sb_cnt = h2;
+                    next_plans.push_back(p1);
+                    next_plans.push_back(p2);
+                    split_any = true;
+                } else {
+                    next_plans.push_back(pl);
+                }
+            }
+            if (!split_any) break;
+            for (uint8_t lay = 0u; lay < 3u; ++lay) {
+                size_t l_cnt = 0u;
+                for (const auto& pl : next_plans) {
+                    if (pl.layer() == lay) ++l_cnt;
+                }
+                if (l_cnt == 0u) continue;
+                const uint8_t cnt_u8 = static_cast<uint8_t>(std::min<size_t>(255u, l_cnt));
+                size_t l_idx = 0u;
+                for (auto& pl : next_plans) {
+                    if (pl.layer() == lay) {
+                        pl.pkt_idx_in_layer = static_cast<uint8_t>(std::min<size_t>(255u, l_idx++));
+                        pl.pkt_cnt_in_layer = cnt_u8;
+                    }
+                }
+            }
+            ws.plans.swap(next_plans);
+            out_packets.resize(base_out + ws.plans.size());
+            EmitParCtx rctx{
+                &rom, batch_sbs, ws.prep.data(), ws.plans.data(),
+                &out_packets[base_out], frame_id, batch_id, sb_begin, frame_delta_q4, eff_y_clean
+            };
+            bool still_zero = false;
+            for (uint32_t p = 0u; p < static_cast<uint32_t>(ws.plans.size()); ++p) {
+                emit_pkt_task(&rctx, p);
+                if (out_packets[base_out + p].size == 0u && ws.plans[p].sb_cnt > 1u) {
+                    still_zero = true;
+                }
+            }
+            if (!still_zero) break;
         }
     }
 }

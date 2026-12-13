@@ -1236,6 +1236,9 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
         bool     cur_is_anchor         = false;
         bool     cur_ref_excl_l2       = false;
         bool     cur_is_he             = false;
+        bool     cur_has_alf_dst_slot  = false;
+        uint8_t  cur_alf_dst_slot      = 0u;
+        bool     epoch_has_clean_kmt_frame = false;
         uint8_t  cur_active_layers     = 7u;
         uint8_t  cur_b7_expect_mask    = 0u; // active layers of the final batch (7) of the current frame
         uint8_t  cur_b7_done_mask      = 0u; // layers whose LAST batch-7 source packet arrived
@@ -1359,6 +1362,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             cur_epoch_id       = new_epoch;
             epoch_initialized  = true;
             last_finalized_fid = 0u;
+            epoch_has_clean_kmt_frame = false;
             reset_all_slot_states();
             hello_ring = {};
             next_stash.clear();
@@ -1702,6 +1706,9 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 eff_echo = hm.echo_tx_ns;
                 eff_echo_rx = hm.echo_rx_ns;
             }
+            if (cur_has_alf_dst_slot) {
+                dst_slot = static_cast<uint32_t>(cur_alf_dst_slot % 5u);
+            }
             (void)rolling_inter_slot;
             last_finalized_fid = std::max(last_finalized_fid, cur_frame_id);
 
@@ -1777,11 +1784,12 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             const bool frame_fully_clean  = (clean_cnt == total_sb);
             const bool frame_is_all_intra = cur_is_anchor || (u0_present_cnt == total_sb && non_intra_u0_cnt == 0u);
 
-            // Gate M9.9 Requirement 2.3: NEVER publish a poisoned Inter frame (`!ref_chain_valid`) or a U0/U1-torn Inter
-            // frame (`non_intra_u0_cnt > 0 && (dirty_l0 > 0 || dirty_l1 > 0)`) into the OBS KMT texture ring! Hold the
-            // previous clean KMT frame, unconditionally invalidate `dst_slot`, and fire urgent `C(t)`.
+            // Gate M9.9 Requirement 2.3 + All-Intra Strip Guard: NEVER publish a poisoned Inter frame (`!ref_chain_valid`)
+            // or ANY U0/U1-torn frame (`dirty_l0 > 0 || dirty_l1 > 0` once an epoch already has a clean KMT frame) into
+            // the OBS/Monitor KMT texture ring! Hold the previous clean KMT frame, invalidate `dst_slot`, and fire urgent `C(t)`.
+            const bool torn_u0_or_u1 = (dirty_l0 > 0u || dirty_l1 > 0u);
             if ((!cur_is_anchor && !ref_chain_valid) ||
-                (non_intra_u0_cnt > 0u && (dirty_l0 > 0u || dirty_l1 > 0u))) {
+                (torn_u0_or_u1 && (non_intra_u0_cnt > 0u || epoch_has_clean_kmt_frame))) {
                 (void)invalidate_rx_slot(dst_slot);
                 impl_->tdma_reg_.heartbeat_stream_owner(impl_->cfg_.stream_id, now_ns);
                 (void)send_feedback_ct_v2(cur_frame_id, 0xFFu, 0u, missing_l2_cnt, eff_echo, eff_echo_rx, 0ull, cur_epoch_id, false, now_ns);
@@ -1837,6 +1845,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                         slot_hash16[dst_slot]   = tag16;
                     }
                     prev_clean_slot = dst_slot;
+                    epoch_has_clean_kmt_frame = true;
                 } else {
                     // Gate M9.9 Requirement 2.1: TX already overwrote TX.slot[dst_slot], so RX.slot[dst_slot] is NOW STALE!
                     // Unconditionally invalidate dst_slot and immediately push out-of-band C(t) with bit dst_slot = 0!
@@ -1890,6 +1899,8 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             cur_first_rx_ns = rx_ns;
             cur_l2_rx_cnt   = 0u;
             cur_is_he       = false;
+            cur_has_alf_dst_slot = false;
+            cur_alf_dst_slot     = 0u;
             cur_b7_expect_mask = 0u;
             cur_b7_done_mask   = 0u;
             std::fill(cur_sbs.begin(), cur_sbs.end(), QuantizedSuperblock{});
@@ -1917,6 +1928,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                 last_finalized_fid  = 0u;
                 cur_epoch_id        = 0u;
                 epoch_initialized   = false;
+                epoch_has_clean_kmt_frame = false;
                 reset_all_slot_states();
                 hello_ring          = {};
                 next_stash.clear();
@@ -1951,7 +1963,16 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
             }
 
             cur_delta_q4      = read_u16_le(dgram.data() + 12u);
-            cur_eff_y_clean   = static_cast<int16_t>(read_u16_le(dgram.data() + 14u));
+            {
+                const int16_t raw_eff_y = static_cast<int16_t>(read_u16_le(dgram.data() + 14u));
+                uint8_t pkt_ds = 0u;
+                bool    has_ds = false;
+                cur_eff_y_clean = unpack_alf_eff_y_clean(raw_eff_y, &pkt_ds, &has_ds);
+                if (has_ds) {
+                    cur_has_alf_dst_slot = true;
+                    cur_alf_dst_slot     = pkt_ds;
+                }
+            }
             cur_is_anchor     = is_anc;
             cur_ref_excl_l2   = unpack_alf_ref_excludes_l2(flg);
             cur_is_he         = (read_u32_le(dgram.data()) == kAlfMagicVerHe);
@@ -2120,6 +2141,7 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                     total_sb  = impl_->sb_cols_ * impl_->sb_rows_;
                     slot_bank = ReferenceSlotBank(int(impl_->width_), int(impl_->aligned_height_));
                     cur_sbs.assign(total_sb, QuantizedSuperblock{});
+                    epoch_has_clean_kmt_frame = false;
                     reset_all_slot_states();
                     hello_ring = {};
                     next_stash.clear();
@@ -2335,9 +2357,11 @@ bool UllcD3d11ReceiverEngine::start(const UllcD3d11ReceiverConfig& cfg) {
                             }
                             if (has_cur_frame) {
                                 const auto& chm = hello_ring[cur_frame_id & 15u];
-                                const uint32_t c_dst = (chm.valid && chm.fid_lsb == static_cast<uint8_t>(cur_frame_id & 0xFFu))
-                                                           ? static_cast<uint32_t>(chm.dst_slot % 5u)
-                                                           : (cur_is_anchor ? 0u : (((cur_frame_id - 1u) % 4u) + 1u));
+                                const uint32_t c_dst = cur_has_alf_dst_slot
+                                    ? static_cast<uint32_t>(cur_alf_dst_slot % 5u)
+                                    : ((chm.valid && chm.fid_lsb == static_cast<uint8_t>(cur_frame_id & 0xFFu))
+                                           ? static_cast<uint32_t>(chm.dst_slot % 5u)
+                                           : (cur_is_anchor ? 0u : (((cur_frame_id - 1u) % 4u) + 1u)));
                                 inflight_mask |= static_cast<uint8_t>(1u << c_dst);
                             }
                             for (const auto& pf : gpu_pending) {

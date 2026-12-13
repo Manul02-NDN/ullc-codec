@@ -122,6 +122,39 @@ constexpr TallyState unpack_alf_tally(uint8_t flags) noexcept {
     return ((flags & 0x80u) != 0u) ? TallyState::ProgramOnAir : TallyState::PreviewOffAir;
 }
 
+// Backward-compatible in-band packing of `dst_slot` (0..4) into `AlfPacketHeader::eff_y_clean` (`bytes[14..15]`):
+//   - When `eff_y_clean < 0` (Anchor or "LU13" no-wave frame): wire = `-2 - (dst_slot & 7)` (`-2..-6`, still `< 0` for all deblockers!).
+//     Legacy wire `-1` unpacks as `(eff_y_clean = -1, has_dst_slot = false)`.
+//   - When `eff_y_clean >= 0` (always a 16-px row boundary, `(eff_y_clean & 15) == 0`): wire = `(eff_y_clean & ~15) | 8 | (dst_slot & 7)`.
+//     Legacy wire with bit 3 == 0 unpacks as `(eff_y_clean = wire, has_dst_slot = false)`.
+constexpr int16_t pack_alf_eff_y_and_dst_slot(int16_t eff_y_clean, uint8_t dst_slot) noexcept {
+    const int ds = static_cast<int>(dst_slot) & 7;
+    if (eff_y_clean < 0) {
+        return static_cast<int16_t>(-2 - ds);
+    }
+    return static_cast<int16_t>((static_cast<int>(eff_y_clean) & ~15) | 8 | ds);
+}
+
+constexpr int16_t unpack_alf_eff_y_clean(int16_t wire_val,
+                                         uint8_t* out_dst_slot = nullptr,
+                                         bool* out_has_dst_slot = nullptr) noexcept {
+    if (wire_val < 0) {
+        if (wire_val <= -2 && wire_val >= -9) {
+            if (out_has_dst_slot) *out_has_dst_slot = true;
+            if (out_dst_slot) *out_dst_slot = static_cast<uint8_t>((-2 - static_cast<int>(wire_val)) % 5);
+        } else if (out_has_dst_slot) {
+            *out_has_dst_slot = false;
+        }
+        return -1;
+    }
+    const bool has_ds = ((static_cast<int>(wire_val) & 8) != 0);
+    if (out_has_dst_slot) *out_has_dst_slot = has_ds;
+    if (has_ds && out_dst_slot) {
+        *out_dst_slot = static_cast<uint8_t>((static_cast<int>(wire_val) & 7) % 5);
+    }
+    return static_cast<int16_t>(static_cast<int>(wire_val) & ~15);
+}
+
 struct AlfPacketHeader {
     uint32_t magic_ver        = kAlfMagicVer;
     uint32_t frame_id         = 0u;

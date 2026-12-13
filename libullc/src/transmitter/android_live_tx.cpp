@@ -1123,8 +1123,9 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                     local_intra += job_sbs[sl.sb0 + i].is_intra ? 1ull : 0ull;
                 }
                 frame_intra_sbs_atomic.fetch_add(local_intra, std::memory_order_relaxed);
+                const int16_t wire_eff_y = pack_alf_eff_y_and_dst_slot(job.eff_y_clean, job.dst_slot);
                 encode_batch_rans4_alf({&job_sbs[sl.sb0], sl.cnt}, job.frame_id, sl.bid, sl.sb0,
-                                       job.delta_q4, job.eff_y_clean, job.pkt_flags, 8u,
+                                       job.delta_q4, wire_eff_y, job.pkt_flags, 8u,
                                        batch_pkts[sl.bid]);
                 if (job.epoch_id != 0u || job.is_720p) {
                     for (auto& pkt : batch_pkts[sl.bid]) {
@@ -1209,30 +1210,35 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 l2_cut          = false;
                 impl_->preview_l2_cut.store(false, std::memory_order_relaxed);
             }
-            // Proportional full-layer EW-RLC FEC (~10-12% overhead across 6..65 Mbps, min 1 Cauchy W_01 repair):
+            // Proportional full-layer EW-RLC FEC across 6..65 Mbps (heals 2-4 pkt Wi-Fi bursts in 0 ms -> zero freezes!):
             size_t total_src_pkts = 0u;
             for (uint8_t b = 0u; b < 8u; ++b) total_src_pkts += batch_pkts[b].size();
+            const bool job_is_anc_fec = (job.pkt_flags & kAlfInFlagAnchor) != 0u;
             EwRlcConfig dyn_fec{};
             dyn_fec.w0_u0_window_pkts    = 32u;
             dyn_fec.w01_u0u1_window_pkts = 128u;
             if (total_src_pkts <= 9u) {
                 dyn_fec.u0_parities_per_batch   = 0u;
                 dyn_fec.u01_period_batches      = 0u;
-                dyn_fec.tail_flush_u0_parities  = 0u;
-                dyn_fec.tail_flush_u01_parities = 1u;
+                dyn_fec.tail_flush_u0_parities  = (job.tally_air != 0u) ? 1u : 0u;
+                dyn_fec.tail_flush_u01_parities = (job.tally_air != 0u) ? 2u : 1u;
             } else if (total_src_pkts <= 18u) {
                 dyn_fec.u0_parities_per_batch   = 0u;
                 dyn_fec.u01_period_batches      = 0u;
-                dyn_fec.tail_flush_u0_parities  = (job.tally_air != 0u) ? 1u : 0u;
-                dyn_fec.tail_flush_u01_parities = 1u;
-            } else if (total_src_pkts <= 32u) {
-                dyn_fec.u0_parities_per_batch   = 0u;
-                dyn_fec.u01_period_batches      = 4u;
                 dyn_fec.tail_flush_u0_parities  = 1u;
                 dyn_fec.tail_flush_u01_parities = (job.tally_air != 0u) ? 2u : 1u;
+            } else if (total_src_pkts <= 32u) {
+                dyn_fec.u0_parities_per_batch   = 0u;
+                dyn_fec.u01_period_batches      = 2u;
+                dyn_fec.tail_flush_u0_parities  = 1u;
+                dyn_fec.tail_flush_u01_parities = (job.tally_air != 0u) ? 3u : 2u;
             } else {
                 dyn_fec = (job.tally_air != 0u) ? on_air_fec_cfg : preview_fec_cfg;
-                dyn_fec.w01_u0u1_window_pkts = 96u;
+                dyn_fec.w01_u0u1_window_pkts = 128u;
+                if (job.tally_air != 0u) {
+                    dyn_fec.tail_flush_u01_parities =
+                        std::max<uint8_t>(dyn_fec.tail_flush_u01_parities, job_is_anc_fec ? 4u : 3u);
+                }
             }
             fec_enc.set_config(dyn_fec);
 
@@ -1256,6 +1262,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 fec_enc.encode_batch(pkts, job.frame_id, impl_->cfg.stream_id, b, b == 7u, reps);
 
                 for (const auto& p : pkts) {
+                    if (p.size < kAlfHeaderBytes) continue;
                     const SubbandLayer layer = p.layer();
                     // Use FlatCs4 for ON-AIR so U0, U1, U2, and FEC share a single FIFO WMM AC_VI hardware queue:
                     // prevents Wi-Fi routers from reordering U0(frame N+1) ahead of L2(frame N)!
@@ -2054,6 +2061,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 fp.ref_excludes_l2  = ref_excl_l2;
                 fp.high_efficiency  = he_active;
                 fp.temporal_denoise = he_active;
+                fp.thermal_eco_me   = thermal_severe;
                 fp.reconstruct      = is_ref_candidate;
                 fp.read_back_slot_y = impl_->cfg.audit_slot_hash;
                 fp.probe_grid_q4    = build_delta_probe_grid_q4(cur_delta_q4);

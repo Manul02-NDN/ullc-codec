@@ -19,9 +19,10 @@ layout(push_constant) uniform TxPush {
     uint probe_q4[6];
 } pc;
 
-const uint kFlagAnchor = 1u;
-const uint kFlagExclL2 = 2u;
-const uint kFlagHe     = 4u; // ULLC High-Efficiency ("LU13") profile
+const uint kFlagAnchor     = 1u;
+const uint kFlagExclL2     = 2u;
+const uint kFlagHe         = 4u; // ULLC High-Efficiency ("LU13") profile
+const uint kFlagThermalEco = 8u; // Thermal-throttled GPU Eco ME mode (halves ME ALU/fetch under SEVERE/CRITICAL)
 
 const uint kAqScaleQ8[4]    = uint[4](256u, 176u, 216u, 336u);
 const uint kAqInvScaleQ8[4] = uint[4](256u, 372u, 303u, 195u);

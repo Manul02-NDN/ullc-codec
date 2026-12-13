@@ -1508,6 +1508,367 @@ int main(int argc, char** argv) {
                         final_psnr_y, final_psnr_cb, final_psnr_cr, double(d_q4) / 16.0);
         }
     }
+
+    // ==============================================================================
+    // Gate T45: Adversarial Well-Lit High-Entropy "LU13" Slicer (0 `size==0` Drops)
+    //           + 4-Slice {0,2,4,7} 2-Packet Burst Cauchy FEC + ThermalEco ME Parity
+    // ==============================================================================
+    {
+        // T45a-1: In-band `dst_slot` <-> `eff_y_clean` backward-compatible packing audit
+        {
+            uint8_t ds = 99u;
+            bool has_ds = true;
+            if (unpack_alf_eff_y_clean(-1, &ds, &has_ds) != -1 || has_ds) {
+                std::fprintf(stderr, "[FAIL] T45a: legacy eff_y_clean=-1 must decode has_dst_slot=false\n");
+                return 1;
+            }
+            if (unpack_alf_eff_y_clean(144, &ds, &has_ds) != 144 || has_ds) {
+                std::fprintf(stderr, "[FAIL] T45a: legacy eff_y_clean=144 must decode has_dst_slot=false\n");
+                return 1;
+            }
+            for (uint8_t sl = 0u; sl < 5u; ++sl) {
+                const int16_t w_neg = pack_alf_eff_y_and_dst_slot(-1, sl);
+                if (w_neg >= 0 || unpack_alf_eff_y_clean(w_neg, &ds, &has_ds) != -1 || !has_ds || ds != sl) {
+                    std::fprintf(stderr, "[FAIL] T45a: negative eff_y_clean + dst_slot=%u round-trip failed\n", sl);
+                    return 1;
+                }
+                for (int y = 0; y <= 1072; y += 16) {
+                    const int16_t w_pos = pack_alf_eff_y_and_dst_slot(static_cast<int16_t>(y), sl);
+                    if (unpack_alf_eff_y_clean(w_pos, &ds, &has_ds) != y || !has_ds || ds != sl) {
+                        std::fprintf(stderr, "[FAIL] T45a: positive eff_y_clean=%d + dst_slot=%u round-trip failed\n", y, sl);
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        // T45a-2: Adversarial high-cum 4-lane rANS + mid-skip-run 4080-SB coalesced LU13 slicer torture
+        {
+            const size_t n_total_sb = static_cast<size_t>(TOTAL_SB);
+            std::vector<QuantizedSuperblock> adv_in(n_total_sb);
+            std::vector<QuantizedSuperblock> adv_out(n_total_sb);
+            uint32_t rng = 0xC0FFEE55u;
+            auto nxt_r = [&]() noexcept -> uint32_t {
+                rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u;
+                return rng;
+            };
+            size_t total_emitted_pkts = 0u;
+            for (int trial = 0; trial < 8; ++trial) {
+                const uint8_t def_ref = static_cast<uint8_t>((trial % 4) + 1);
+                size_t idx = 0u;
+                while (idx < size_t(TOTAL_SB)) {
+                    // Interleave variable-length skip runs to force packet boundaries right inside/after skip runs
+                    if (((trial + int(idx)) % 11) == 0) {
+                        const size_t srun = std::min<size_t>(size_t(TOTAL_SB) - idx, size_t(1u + (nxt_r() % 97u)));
+                        for (size_t k = 0; k < srun; ++k) {
+                            QuantizedSuperblock z{};
+                            z.is_intra = 0u;
+                            z.ref_slot = def_ref;
+                            adv_in[idx + k] = z;
+                        }
+                        idx += srun;
+                        continue;
+                    }
+                    QuantizedSuperblock sb{};
+                    const bool intra = ((trial == 0) || ((nxt_r() % 19u) == 0u));
+                    sb.is_intra = intra ? 1u : 0u;
+                    sb.ref_slot = intra ? 0u : def_ref;
+                    const uint8_t aq = static_cast<uint8_t>(nxt_r() & 3u);
+                    if (intra) {
+                        const uint16_t tl = uint16_t(nxt_r() & 127u), tr = uint16_t(nxt_r() & 127u);
+                        const uint16_t bl = uint16_t(nxt_r() & 127u), br = uint16_t(nxt_r() & 127u);
+                        const uint16_t cb = uint16_t(nxt_r() & 127u), cr = uint16_t(nxt_r() & 127u);
+                        sb.mv_diff_qpel[0] = static_cast<int16_t>(tl | (tr << 8u));
+                        sb.mv_diff_qpel[1] = static_cast<int16_t>(bl | (br << 8u));
+                        sb.mv_diff_qpel[2] = static_cast<int16_t>(cb | (cr << 8u));
+                        sb.mv_diff_qpel[3] = 0;
+                        sb.reserved[0]     = static_cast<uint8_t>(aq | 4u);
+                    } else {
+                        sb.reserved[0] = aq;
+                        if ((nxt_r() & 3u) == 0u) {
+                            for (int m = 0; m < 4; ++m) sb.mv_diff_qpel[m] = static_cast<int16_t>(int(nxt_r() % 49u) - 24);
+                        }
+                    }
+                    // Dense well-lit woven-texture coefficients: 32/32 non-zero signs, lane imbalance, high-cum symbols 1..6 & escapes
+                    for (int g = 0; g < 24; ++g) {
+                        const bool dense32 = ((g + trial) % 3) == 0;
+                        const bool lane_skew = ((g & 3) == (trial & 3));
+                        for (int c = 0; c < 32; ++c) {
+                            int mag = 0;
+                            if (dense32) {
+                                mag = 1 + int(nxt_r() % (lane_skew ? 7u : 3u));
+                            } else if ((nxt_r() % 5u) != 0u) {
+                                mag = 1 + int(nxt_r() % (lane_skew ? 12u : 4u));
+                            }
+                            if ((nxt_r() % 257u) == 0u) mag = 34 + int(nxt_r() % 40u); // escape path
+                            const int sgn = ((nxt_r() & 1u) != 0u) ? -1 : 1;
+                            sb.q[g * 32 + c] = static_cast<int16_t>(sgn * mag);
+                        }
+                    }
+                    if (!intra) {
+                        bool any_nz = false;
+                        for (int qv : sb.q) if (qv != 0) { any_nz = true; break; }
+                        if (!any_nz) sb.reserved[0] = 0u;
+                    }
+                    adv_in[idx++] = sb;
+                }
+
+                std::vector<AlfPacket> pkts;
+                const uint8_t t45_flags = static_cast<uint8_t>(kAlfInFlagHighEfficiency | ((trial == 0) ? kAlfInFlagAnchor : 0u));
+                const int16_t wire_eff = pack_alf_eff_y_and_dst_slot(-1, def_ref);
+                encode_batch_rans4_alf(adv_in, uint32_t(100 + trial), 7u, 0u, 112u, wire_eff, t45_flags, 8u, pkts);
+                if (pkts.empty()) {
+                    std::fprintf(stderr, "[FAIL] T45a: empty packet output on trial=%d\n", trial);
+                    return 1;
+                }
+                std::memset(adv_out.data(), 0, adv_out.size() * sizeof(QuantizedSuperblock));
+                AlfFrameRxTracker trk{};
+                trk.reset();
+                for (size_t pi = 0; pi < pkts.size(); ++pi) {
+                    if (pkts[pi].size < kAlfHeaderBytes || pkts[pi].size > kAlfMaxDatagramBytes) {
+                        std::fprintf(stderr, "[FAIL] T45a: packet overflow/zero size=%u on trial=%d pkt=%zu/%zu!\n",
+                                     pkts[pi].size, trial, pi, pkts.size());
+                        return 1;
+                    }
+                    if (!decode_alf_packet_rans4({pkts[pi].bytes.data(), pkts[pi].size}, 8u, adv_out, nullptr, 0, &trk)) {
+                        std::fprintf(stderr, "[FAIL] T45a: decode_alf_packet_rans4 failed on trial=%d pkt=%zu!\n", trial, pi);
+                        return 1;
+                    }
+                }
+                total_emitted_pkts += pkts.size();
+                for (size_t si = 0; si < size_t(TOTAL_SB); ++si) {
+                    if ((trk.sb_layer_rx_mask[si] & 7u) != 7u) {
+                        std::fprintf(stderr, "[FAIL] T45a: missing decoded layer mask=0x%X at sb=%zu trial=%d!\n",
+                                     trk.sb_layer_rx_mask[si], si, trial);
+                        return 1;
+                    }
+                    const auto& a = adv_in[si];
+                    const auto& b = adv_out[si];
+                    if (a.is_intra != b.is_intra ||
+                        (!a.is_intra && a.ref_slot != b.ref_slot) ||
+                        (a.reserved[0] & 7u) != (b.reserved[0] & 7u) ||
+                        std::memcmp(a.mv_diff_qpel, b.mv_diff_qpel, sizeof(a.mv_diff_qpel)) != 0 ||
+                        std::memcmp(a.q, b.q, sizeof(a.q)) != 0) {
+                        std::fprintf(stderr, "[FAIL] T45a: superblock mismatch at sb=%zu trial=%d!\n", si, trial);
+                        return 1;
+                    }
+                }
+            }
+            std::printf("[PASS] T45a (Adversarial Well-Lit LU13 4-Lane rANS + Mid-Skip-Run Slicer, %zu pkts): "
+                        "0 zero-sized packets, 0 decode failures, 100%% bit-exact across 32,640 SBs\n",
+                        total_emitted_pkts);
+        }
+
+        // T45b: 4-Slice {0, 2, 4, 7} Coalesced Well-Lit Motion + 2-Packet Burst Cauchy FEC + ThermalEco ME Silicon Gate
+        {
+            (void)vk.clear_slots();
+            const size_t n_y  = static_cast<size_t>(W * H);
+            const size_t n_uv = static_cast<size_t>(CW * CH);
+            std::vector<uint8_t> z_y(n_y, 128u), z_c(n_uv, 128u);
+            for (uint32_t s = 0; s < 5u; ++s) (void)rx.upload_seed_slot_yuv(s, z_y.data(), z_c.data(), z_c.data());
+
+            std::vector<uint8_t> cpu_slots_y[5], cpu_slots_cb[5], cpu_slots_cr[5];
+            for (int s = 0; s < 5; ++s) {
+                cpu_slots_y[s].assign(n_y, 128u);
+                cpu_slots_cb[s].assign(n_uv, 128u);
+                cpu_slots_cr[s].assign(n_uv, 128u);
+            }
+            std::vector<uint8_t> clean_y(n_y), clean_cb(n_uv), clean_cr(n_uv);
+
+            EwRlcConfig fec_cfg{};
+            fec_cfg.w0_u0_window_pkts       = 32u;
+            fec_cfg.w01_u0u1_window_pkts    = 96u;
+            fec_cfg.u0_parities_per_batch   = 1u;
+            fec_cfg.u01_period_batches      = 2u; // Must fire mid-frame on coalesced slice #2 (batch_id=2)!
+            fec_cfg.tail_flush_u0_parities  = 1u;
+            fec_cfg.tail_flush_u01_parities = 3u;
+            EwRlcEncoder fec_enc(fec_cfg);
+            EwRlcDecoder fec_dec;
+
+            uint16_t d_q4 = 96u;
+            uint32_t healed_pkts = 0u;
+            double t45_min_psnr_y = 999.0;
+
+            for (int f = 0; f < 16; ++f) {
+                const uint32_t fid = uint32_t(f + 1);
+                const bool is_anc  = (f == 0);
+                const bool eco_me  = (f >= 8); // Exercise ThermalEco ME path on second half!
+                const uint32_t ref_sl = is_anc ? 0u : ((f == 1) ? 0u : uint32_t(((f - 2) % 4) + 1));
+                const uint32_t dst_sl = is_anc ? 0u : uint32_t(((f - 1) % 4) + 1);
+
+                const int ring = vk.acquire();
+                if (ring < 0) return 1;
+                uint8_t* in_y  = vk.input_planes(ring);
+                uint8_t* in_cb = in_y + size_t(W * H);
+                uint8_t* in_cr = in_cb + size_t(CW * CH);
+
+                // Well-lit panning camera scene: studio desk + woven fabric patch + monitor text card (dx=+10, dy=-8 px/fr)
+                const int ox = f * 10, oy = -f * 8;
+                for (int y = 0; y < H; ++y) {
+                    const int sy = std::min(y, VH - 1) - oy;
+                    for (int x = 0; x < W; ++x) {
+                        const int sx = x - ox;
+                        int yv = std::clamp(88 + ((sy * 52) / H) + ((sx * 24) / W), 36, 196);
+                        if (sx >= 980 && sx < 1620 && sy >= 300 && sy < 860) {
+                            const int weave = (((sx >> 2) + (sy >> 2)) & 3) * 4 + (((sx >> 3) ^ (sy >> 3)) & 3) * 3;
+                            yv = 52 + weave;
+                        } else if (sx >= 220 && sx < 860 && sy >= 140 && sy < 580) {
+                            const bool txt = ((sy & 31) >= 8 && (sy & 31) < 18) && (((sx / 8) ^ (sy / 8)) & 1);
+                            yv = txt ? 228 : 36;
+                        }
+                        clean_y[size_t(y * W + x)] = static_cast<uint8_t>(std::clamp(yv, 16, 240));
+                        in_y[size_t(y * W + x)]    = clean_y[size_t(y * W + x)];
+                    }
+                }
+                for (int cy = 0; cy < CH; ++cy) {
+                    const int scy = (cy * 2) - oy;
+                    for (int cx = 0; cx < CW; ++cx) {
+                        const int scx = (cx * 2) - ox;
+                        const uint8_t cbv = static_cast<uint8_t>(std::clamp(124 + (((scx >> 4) & 3) - 1) * 14, 40, 216));
+                        const uint8_t crv = static_cast<uint8_t>(std::clamp(134 + (((scy >> 4) & 3) - 1) * 16, 40, 216));
+                        clean_cb[size_t(cy * CW + cx)] = cbv;
+                        clean_cr[size_t(cy * CW + cx)] = crv;
+                        in_cb[size_t(cy * CW + cx)]    = cbv;
+                        in_cr[size_t(cy * CW + cx)]    = crv;
+                    }
+                }
+
+                vktx::FrameParams fp{};
+                fp.width                = uint32_t(W);
+                fp.height               = uint32_t(H);
+                fp.ref_slot             = ref_sl;
+                fp.dst_slot             = dst_sl;
+                fp.eff_y_clean          = -1;
+                fp.batch_height_px      = kDefaultBatchHeightPx;
+                fp.is_anchor            = is_anc;
+                fp.ref_excludes_l2      = false;
+                fp.high_efficiency      = true;
+                fp.temporal_denoise     = false; // exact clean_y PSNR measurement
+                fp.thermal_eco_me       = eco_me;
+                fp.reconstruct          = true;
+                fp.read_back_slot_y     = true;
+                fp.probe_grid_q4        = build_delta_probe_grid_q4(d_q4);
+                fp.probe_sub_shift      = 2u;
+                fp.frame_phase          = fid & 7u;
+                fp.target_total_bits    = uint32_t((35'000'000.0 / 60.0) * (is_anc ? 1.6 : 0.90));
+                fp.target_reliable_bits = fp.target_total_bits;
+
+                if (!vk.submit(ring, fp) || !vk.wait_recon(ring)) return 1;
+                d_q4 = vk.delta_q4(ring);
+                const uint64_t vk_hash = ReferenceSlotBank::fnv1a_hash64(vk.recon_luma(ring));
+                const QuantizedSuperblock* tx_sbs = vk.superblocks(ring).data();
+
+                // 4-slice coalescing {0, 2, 4, 7} matching 35 Mbps Android live TX!
+                const uint8_t bids[4]   = {0u, 2u, 4u, 7u};
+                const uint16_t cnts[4]  = {1080u, 1080u, 1080u, 840u};
+                const uint8_t in_flags  = static_cast<uint8_t>(kAlfInFlagHighEfficiency | (is_anc ? kAlfInFlagAnchor : 0u));
+                const int16_t wire_eff  = pack_alf_eff_y_and_dst_slot(-1, static_cast<uint8_t>(dst_sl));
+                fec_enc.reset_frame(fid, 4500u);
+                fec_dec.reset_frame(fid);
+
+                std::vector<AlfPacket> src_pkts;
+                std::vector<EwRlcRepairPacket> rep_pkts;
+                size_t mid_u01_reps = 0u;
+                uint16_t sb0 = 0u;
+                for (int sl = 0; sl < 4; ++sl) {
+                    std::vector<AlfPacket> pkts;
+                    encode_batch_rans4_alf({tx_sbs + sb0, cnts[sl]}, fid, bids[sl], sb0, d_q4, wire_eff, in_flags, 8u, pkts);
+                    sb0 = static_cast<uint16_t>(sb0 + cnts[sl]);
+                    std::vector<EwRlcRepairPacket> reps;
+                    fec_enc.encode_batch(pkts, fid, 4500u, bids[sl], bids[sl] == 7u, reps);
+                    for (const auto& p : pkts) {
+                        if (p.size < kAlfHeaderBytes || p.size > kAlfMaxDatagramBytes) {
+                            std::fprintf(stderr, "[FAIL] T45b: invalid packet size=%u on f=%d!\n", p.size, f);
+                            return 1;
+                        }
+                        src_pkts.push_back(p);
+                    }
+                    if (bids[sl] != 7u) {
+                        for (const auto& r : reps) {
+                            if (r.window_kind() == EwWindowKind::U01_Expanding) ++mid_u01_reps;
+                        }
+                    }
+                    for (const auto& r : reps) rep_pkts.push_back(r);
+                }
+                vk.release(ring);
+
+                if (mid_u01_reps == 0u) {
+                    std::fprintf(stderr, "[FAIL] T45b: 4-slice {0,2,4,7} failed to emit mid-frame W_01 parity on f=%d!\n", f);
+                    return 1;
+                }
+
+                // Inject a 2-packet burst loss inside EVERY frame!
+                const size_t drop0 = size_t(f * 3) % src_pkts.size();
+                const size_t drop1 = (drop0 + 1u) % src_pkts.size();
+
+                std::memset(rx_sbs.data(), 0, rx_sbs.size() * sizeof(QuantizedSuperblock));
+                ReferenceSlotBank dec_bank(W, H);
+                AlfFrameRxTracker trk{};
+                trk.reset();
+                std::vector<AlfPacket> healed;
+                uint8_t rx_dst_slot = 99u;
+                bool rx_has_ds = false;
+
+                for (size_t pi = 0; pi < src_pkts.size(); ++pi) {
+                    if (pi == drop0 || pi == drop1) continue;
+                    const auto& p = src_pkts[pi];
+                    const int16_t raw_eff = static_cast<int16_t>(uint16_t(p.bytes[14]) | (uint16_t(p.bytes[15]) << 8u));
+                    (void)unpack_alf_eff_y_clean(raw_eff, &rx_dst_slot, &rx_has_ds);
+                    fec_dec.observe_source_packet(p, healed);
+                    if (!decode_alf_packet_rans4({p.bytes.data(), p.size}, 8u, rx_sbs, &dec_bank, 0, &trk)) return 1;
+                }
+                for (const auto& r : rep_pkts) {
+                    (void)fec_dec.ingest_repair_packet({r.bytes.data(), r.size}, healed);
+                }
+                for (const auto& hp : healed) {
+                    ++healed_pkts;
+                    if (!decode_alf_packet_rans4({hp.bytes.data(), hp.size}, 8u, rx_sbs, &dec_bank, 0, &trk)) return 1;
+                }
+
+                if (!rx_has_ds || rx_dst_slot != dst_sl) {
+                    std::fprintf(stderr, "[FAIL] T45b: in-band dst_slot mismatch on f=%d (got %u vs %u)\n", f, rx_dst_slot, dst_sl);
+                    return 1;
+                }
+                for (int si = 0; si < TOTAL_SB; ++si) {
+                    if (dec_bank.state(0, si) == SuperblockCleanState::Dirty) {
+                        std::fprintf(stderr, "[FAIL] T45b: unrecovered SB=%d after 2-pkt burst on f=%d!\n", si, f);
+                        return 1;
+                    }
+                }
+
+                double gpu_us = 0.0;
+                uint64_t kmt_h = 0ull;
+                if (!rx.reconstruct_frame_gpu(rx_sbs, nullptr, dst_sl, ref_sl, d_q4,
+                                              kDefaultBatchHeightPx, -1, false, true, false, gpu_us, kmt_h, true)) return 1;
+                if (!rx.readback_slot_yuv(dst_sl, rx_y, rx_cb, rx_cr)) return 1;
+
+                cpu_reconstruct_he(rx_sbs, cpu_slots_y[ref_sl].data(), cpu_slots_cb[ref_sl].data(), cpu_slots_cr[ref_sl].data(),
+                                   W, H, d_q4, kDefaultBatchHeightPx, -1, false,
+                                   cpu_slots_y[dst_sl].data(), cpu_slots_cb[dst_sl].data(), cpu_slots_cr[dst_sl].data());
+
+                const uint64_t d3d_hash = ReferenceSlotBank::fnv1a_hash64(rx_y);
+                const uint64_t cpu_hash = ReferenceSlotBank::fnv1a_hash64(cpu_slots_y[dst_sl]);
+                if (vk_hash != d3d_hash || cpu_hash != d3d_hash) {
+                    std::fprintf(stderr, "[FAIL] T45b: 0-LSB parity failed on f=%d (eco=%d)!\n", f, eco_me ? 1 : 0);
+                    return 1;
+                }
+                const double cur_psnr_y = psnr_u8(clean_y.data(), rx_y.data(), size_t(W * VH));
+                if (f == 0 && cur_psnr_y < 29.0) {
+                    std::fprintf(stderr, "[FAIL] T45b: anchor f=0 psnr_y=%.2f dB (< 29.0 dB)\n", cur_psnr_y);
+                    return 1;
+                }
+                if (f >= 4) {
+                    t45_min_psnr_y = std::min(t45_min_psnr_y, cur_psnr_y);
+                }
+            }
+            if (healed_pkts < 32u || t45_min_psnr_y < 36.5) {
+                std::fprintf(stderr, "[FAIL] T45b: healed=%u min_conv_psnr_y=%.2f dB\n", healed_pkts, t45_min_psnr_y);
+                return 1;
+            }
+            std::printf("[PASS] T45b (Well-Lit Woven Motion + 4-Slice {0,2,4,7} 2-Pkt/Fr Burst FEC + ThermalEco ME): "
+                        "32/32 burst pkts healed, 0-LSB VK==CPU==D3D11, min converged PSNR Y=%.2f dB\n", t45_min_psnr_y);
+        }
+    }
     return 0;
 }
 #else

@@ -334,9 +334,10 @@ void EwRlcEncoder::reset_frame(uint32_t frame_id, uint16_t stream_id) noexcept {
     has_frame_      = true;
     frame_id_       = frame_id;
     stream_id_      = stream_id;
-    cur_gen_        = 0u;
-    since_last_u0_  = 0u;
-    since_last_u01_ = 0u;
+    cur_gen_               = 0u;
+    since_last_u0_         = 0u;
+    since_last_u01_        = 0u;
+    nonempty_batches_seen_ = 0u;
     for (size_t g = 0u; g < kMaxFecGenerations; ++g) {
         next_parity_[g] = 0u;
         gen_cnt_[g]     = 0u;
@@ -486,12 +487,15 @@ void EwRlcEncoder::encode_batch(std::span<AlfPacket> batch_pkts,
         }
     }
 
+    if (!batch_pkts.empty()) {
+        ++nonempty_batches_seen_;
+    }
     for (uint8_t r = 0u; r < cfg_.u0_parities_per_batch; ++r) {
         emit_window_parity(cur_gen_, EwWindowKind::U0_Window, false, batch_id, tally_on_air, out_repairs);
     }
     since_last_u0_ = 0u;
-    if (cfg_.u01_period_batches > 0u && since_last_u01_ > 0u &&
-        ((static_cast<uint32_t>(batch_id) + 1u) % cfg_.u01_period_batches) == 0u) {
+    if (cfg_.u01_period_batches > 0u && since_last_u01_ > 0u && nonempty_batches_seen_ > 0u &&
+        (static_cast<uint32_t>(nonempty_batches_seen_) % cfg_.u01_period_batches) == 0u) {
         emit_window_parity(cur_gen_, EwWindowKind::U01_Expanding, false, batch_id, tally_on_air, out_repairs);
         since_last_u01_ = 0u;
     }

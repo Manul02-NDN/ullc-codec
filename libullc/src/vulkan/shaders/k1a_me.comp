@@ -198,6 +198,7 @@ void main() {
         return;
     }
 
+    bool eco = (pc.flags & kFlagThermalEco) != 0u;
     int final_vx[2];
     int final_vy[2];
     for (int sub = 0; sub < 2; ++sub) {
@@ -220,13 +221,13 @@ void main() {
         }
         barrier();
 
-        if (s_zero_sad <= 192u) {
+        if (s_zero_sad <= (eco ? 288u : 192u)) {
             final_vx[sub] = 0;
             final_vy[sub] = 0;
             continue;
         }
 
-        // Stage 1a: 64-pt symmetric ultra-coarse grid (step 12 px, [-48..+48] x [-36..+36] + (0,+42))
+        // Stage 1a: 64-pt symmetric ultra-coarse grid (step 12 px, [-48..+48] x [-36..+36] + (0,+42)) — 1 full 64-lane wave
         int udx = (tid < 63u) ? kUCoarseX[tid % 9u] : 0;
         int udy = (tid < 63u) ? kUCoarseY[tid / 9u] : 42;
         uint ucost = (sad16_staggered(ref_base, W, H, bx0, by0, udx, udy) << 2u) + mv_pen64(udx * 4, udy * 4);
@@ -282,10 +283,11 @@ void main() {
             best_fy = clamp(best_fy + (int(ftid / 3u) - 1) * step, -48, 48);
         }
 
-        // Stage 3: 2-step fractional refinement (9 cands + (0,0) = 10 cands x 4 quadrants = 40 threads)
+        // Stage 3: fractional refinement (in eco mode: half-pel only, skipping qpel pass)
         int best_qx = clamp(best_fx * 4, -252, 252);
         int best_qy = clamp(best_fy * 4, -200, 200);
-        for (int qstep = 2; qstep >= 1; --qstep) {
+        int min_qstep = eco ? 2 : 1;
+        for (int qstep = 2; qstep >= min_qstep; --qstep) {
             if (tid < 10u) s_cand_sad[tid] = 0u;
             barrier();
             if (tid < 40u) {

@@ -105,9 +105,10 @@ private:
     bool        has_frame_    = false;
     uint32_t    frame_id_     = 0u;
     uint16_t    stream_id_    = 0u;
-    uint8_t     cur_gen_              = 0u;
-    uint8_t     since_last_u0_        = 0u;
-    uint8_t     since_last_u01_       = 0u;
+    uint8_t     cur_gen_               = 0u;
+    uint8_t     since_last_u0_         = 0u;
+    uint8_t     since_last_u01_        = 0u;
+    uint8_t     nonempty_batches_seen_ = 0u;
     uint8_t     next_parity_[kMaxFecGenerations]{};
     uint8_t     gen_cnt_[kMaxFecGenerations]{};
     std::vector<StoredSource> gens_[kMaxFecGenerations];

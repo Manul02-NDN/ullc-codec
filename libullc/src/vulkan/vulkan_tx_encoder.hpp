@@ -37,6 +37,7 @@ struct FrameParams {
     bool     ref_excludes_l2 = true;
     bool     high_efficiency = false; // "LU13" High-Efficiency profile (Planar Intra, Perceptual AQ, bS=0 Deblock)
     bool     temporal_denoise = false;// k0b Edge-Preserving Motion-Adaptive Temporal Sensor Denoiser
+    bool     thermal_eco_me = false;  // kFlagThermalEco: fast 25+9+18+10 ME for thermally throttled mobile GPUs
     bool     reconstruct = true;      // run k7 (reference candidates only)
     bool     recon_only = false;      // test hook: host-written superblocks, k5b (fixed delta) + k7 only
     bool     read_back_slot_y = false;// copy the reconstructed luma plane to host memory (slot-hash audit)

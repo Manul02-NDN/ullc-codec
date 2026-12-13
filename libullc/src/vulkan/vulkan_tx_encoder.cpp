@@ -1295,7 +1295,10 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
     pc.dst_slot = p.dst_slot;
     pc.eff_y_clean = p.eff_y_clean;
     pc.batch_height = p.batch_height_px;
-    pc.flags = (p.is_anchor ? 1u : 0u) | (p.ref_excludes_l2 ? 2u : 0u) | (p.high_efficiency ? 4u : 0u);
+    pc.flags = (p.is_anchor ? 1u : 0u)
+             | (p.ref_excludes_l2 ? 2u : 0u)
+             | (p.high_efficiency ? 4u : 0u)
+             | (p.thermal_eco_me ? 8u : 0u);
     pc.target_bits = (p.ref_excludes_l2 && p.target_reliable_bits > 0u) ? p.target_reliable_bits : p.target_total_bits;
     pc.fixed_delta_q4 = p.fixed_delta_q4;
     for (size_t i = 0; i < kProbeCount; ++i) pc.probe_q4[i] = p.probe_grid_q4[i];
