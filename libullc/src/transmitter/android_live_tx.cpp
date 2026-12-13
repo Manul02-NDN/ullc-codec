@@ -1077,26 +1077,36 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             // Adaptive ALF packet coalescing across 6..65 Mbps:
             //   <= 15 Mbps : 1 full-frame coalesced slice (batch_id=7) -> fills ~1168 B MTU, eliminates tiny fragments!
             //   16..28 Mbps: 2 slices (Batch 0 on fence[0] + coalesced Batches 1..7 on fence[1] with batch_id=7)
-            //   29..42 Mbps: 4 slices (batch_ids {0, 2, 4, 7})
+            //   29..42 Mbps: 4 slices (Batch 0 `c0` on fence[0] + 3 equal coalesced slices `{2, 4, 7}` on fence[1])
             //   >  42 Mbps : 8 subframe slices (batch_ids {0..7})
+            // INVARIANT: `slices[0]` when encoded on `fence[0]` MUST NEVER exceed `b0_ready_sbs` (`r.b0_sb == 540` at 1080p,
+            // `240` at 720p), and `wait_rest(ring)` (`fence[1]` + host cache invalidation) MUST complete before any
+            // worker reads `job_sbs[>= b0_ready_sbs]`!
+            uint16_t b0_ready_sbs = std::min<uint16_t>(batch_stride, total_sbs_u16);
+#if defined(__ANDROID__)
+            if (job.gpu) {
+                const uint32_t gpu_b0 = job.gpu->enc->b0_sb_count(job.gpu->ring);
+                b0_ready_sbs = static_cast<uint16_t>(std::min<uint32_t>(gpu_b0, total_sbs_u16));
+            }
+#endif
             struct CoalescedSlice { uint8_t bid; uint16_t sb0; uint16_t cnt; };
             CoalescedSlice slices[8]{};
             int n_slices = 0;
-            if (job.eff_kbps <= 15000u) {
+            if (job.eff_kbps <= 15000u || b0_ready_sbs == 0u || b0_ready_sbs >= total_sbs_u16) {
                 slices[0] = {7u, 0u, total_sbs_u16};
                 n_slices  = 1;
             } else if (job.eff_kbps <= 28000u) {
-                const uint16_t c0 = std::min<uint16_t>(batch_stride, total_sbs_u16);
-                slices[0] = {0u, 0u, c0};
-                slices[1] = {7u, c0, static_cast<uint16_t>(total_sbs_u16 - c0)};
-                n_slices  = (slices[1].cnt > 0u) ? 2 : 1;
-                if (n_slices == 1) slices[0].bid = 7u;
+                slices[0] = {0u, 0u, b0_ready_sbs};
+                slices[1] = {7u, b0_ready_sbs, static_cast<uint16_t>(total_sbs_u16 - b0_ready_sbs)};
+                n_slices  = 2;
             } else if (job.eff_kbps <= 42000u) {
-                const uint16_t s2 = static_cast<uint16_t>(batch_stride * 2u);
-                slices[0] = {0u, 0u,               s2};
-                slices[1] = {2u, s2,               s2};
-                slices[2] = {4u, uint16_t(s2 * 2u), s2};
-                slices[3] = {7u, uint16_t(s2 * 3u), static_cast<uint16_t>(total_sbs_u16 - s2 * 3u)};
+                const uint16_t rem = static_cast<uint16_t>(total_sbs_u16 - b0_ready_sbs);
+                const uint16_t r3  = static_cast<uint16_t>(rem / 3u);
+                slices[0] = {0u, 0u,                                     b0_ready_sbs};
+                slices[1] = {2u, b0_ready_sbs,                           r3};
+                slices[2] = {4u, static_cast<uint16_t>(b0_ready_sbs + r3),      r3};
+                slices[3] = {7u, static_cast<uint16_t>(b0_ready_sbs + r3 * 2u),
+                             static_cast<uint16_t>(total_sbs_u16 - (b0_ready_sbs + r3 * 2u))};
                 n_slices  = 4;
             } else {
                 const uint16_t last_cnt = job.is_720p ? 120u : 300u;
@@ -1113,7 +1123,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             auto encode_one_slice = [&](const CoalescedSlice& sl) {
                 if (sl.cnt == 0u) return;
 #if defined(__ANDROID__)
-                if (sl.sb0 > 0u && job.gpu && !job.gpu->enc->wait_rest(job.gpu->ring)) {
+                if ((static_cast<uint32_t>(sl.sb0) + static_cast<uint32_t>(sl.cnt) > static_cast<uint32_t>(b0_ready_sbs)) &&
+                    job.gpu && !job.gpu->enc->wait_rest(job.gpu->ring)) {
                     gpu_lost.store(true, std::memory_order_relaxed);
                     return;
                 }
@@ -1147,14 +1158,26 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 encode_one_slice(slices[0]); // Runs immediately on fence[0] while GPU finishes rest!
                 encode_one_slice(slices[1]);
             } else {
-                rans_pool.run_3way([&](int wid) {
-                    const int s0 = (wid * n_slices) / 3;
-                    const int s1 = ((wid + 1) * n_slices) / 3;
-                    for (int s = s0; s < s1; ++s) {
-                        encode_one_slice(slices[s]);
-                        if (gpu_lost.load(std::memory_order_relaxed)) return;
-                    }
-                });
+                // Encode batch 0 (`0 .. b0_ready_sbs - 1`) immediately on fence[0] while GPU finishes CB_B,
+                // then complete `wait_rest(ring)` once on the TX thread before fanning out `slices[1..n_slices-1]`.
+                encode_one_slice(slices[0]);
+#if defined(__ANDROID__)
+                if (!gpu_lost.load(std::memory_order_relaxed) && job.gpu &&
+                    !job.gpu->enc->wait_rest(job.gpu->ring)) {
+                    gpu_lost.store(true, std::memory_order_relaxed);
+                }
+#endif
+                if (!gpu_lost.load(std::memory_order_relaxed)) {
+                    const int rem_slices = n_slices - 1;
+                    rans_pool.run_3way([&](int wid) {
+                        const int s0 = 1 + (wid * rem_slices) / 3;
+                        const int s1 = 1 + ((wid + 1) * rem_slices) / 3;
+                        for (int s = s0; s < s1; ++s) {
+                            encode_one_slice(slices[s]);
+                            if (gpu_lost.load(std::memory_order_relaxed)) return;
+                        }
+                    });
+                }
             }
             const uint64_t frame_intra_sbs = frame_intra_sbs_atomic.load(std::memory_order_relaxed);
             if (gpu_lost.load(std::memory_order_relaxed)) {

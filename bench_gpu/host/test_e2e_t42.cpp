@@ -1753,14 +1753,22 @@ int main(int argc, char** argv) {
                 fp.target_total_bits    = uint32_t((35'000'000.0 / 60.0) * (is_anc ? 1.6 : 0.90));
                 fp.target_reliable_bits = fp.target_total_bits;
 
-                if (!vk.submit(ring, fp) || !vk.wait_recon(ring)) return 1;
+                if (!vk.submit(ring, fp) || !vk.wait_batch0(ring)) return 1;
+                const uint16_t b0_sbs = static_cast<uint16_t>(vk.b0_sb_count(ring));
+                if (b0_sbs != 540u) {
+                    std::fprintf(stderr, "[FAIL] T45b: unexpected b0_sb_count=%u (expected 540)\n", unsigned(b0_sbs));
+                    return 1;
+                }
                 d_q4 = vk.delta_q4(ring);
-                const uint64_t vk_hash = ReferenceSlotBank::fnv1a_hash64(vk.recon_luma(ring));
                 const QuantizedSuperblock* tx_sbs = vk.superblocks(ring).data();
 
-                // 4-slice coalescing {0, 2, 4, 7} matching 35 Mbps Android live TX!
+                // 4-slice split-fence coalescing {0, 2, 4, 7} matching 29..42 Mbps Android live TX:
+                // slice 0 (`540` SBs) runs immediately after `wait_batch0(ring)` (`fence[0]`) while GPU runs CB_B;
+                // `wait_rest(ring)` (`fence[1]`) MUST complete before encoding slices 1..3 (`{1180, 1180, 1180}`)!
                 const uint8_t bids[4]   = {0u, 2u, 4u, 7u};
-                const uint16_t cnts[4]  = {1080u, 1080u, 1080u, 840u};
+                const uint16_t rem_sbs  = static_cast<uint16_t>(TOTAL_SB - b0_sbs);
+                const uint16_t r3_sbs   = static_cast<uint16_t>(rem_sbs / 3u);
+                const uint16_t cnts[4]  = {b0_sbs, r3_sbs, r3_sbs, static_cast<uint16_t>(TOTAL_SB - b0_sbs - r3_sbs * 2u)};
                 const uint8_t in_flags  = static_cast<uint8_t>(kAlfInFlagHighEfficiency | (is_anc ? kAlfInFlagAnchor : 0u));
                 const int16_t wire_eff  = pack_alf_eff_y_and_dst_slot(-1, static_cast<uint8_t>(dst_sl));
                 fec_enc.reset_frame(fid, 4500u);
@@ -1771,6 +1779,7 @@ int main(int argc, char** argv) {
                 size_t mid_u01_reps = 0u;
                 uint16_t sb0 = 0u;
                 for (int sl = 0; sl < 4; ++sl) {
+                    if (sl == 1 && !vk.wait_rest(ring)) return 1;
                     std::vector<AlfPacket> pkts;
                     encode_batch_rans4_alf({tx_sbs + sb0, cnts[sl]}, fid, bids[sl], sb0, d_q4, wire_eff, in_flags, 8u, pkts);
                     sb0 = static_cast<uint16_t>(sb0 + cnts[sl]);
@@ -1790,6 +1799,8 @@ int main(int argc, char** argv) {
                     }
                     for (const auto& r : reps) rep_pkts.push_back(r);
                 }
+                if (!vk.wait_recon(ring)) return 1;
+                const uint64_t vk_hash = ReferenceSlotBank::fnv1a_hash64(vk.recon_luma(ring));
                 vk.release(ring);
 
                 if (mid_u01_reps == 0u) {

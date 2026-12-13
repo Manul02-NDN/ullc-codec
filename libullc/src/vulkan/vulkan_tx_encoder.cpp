@@ -1474,30 +1474,43 @@ bool VulkanTxEncoder::submit_ahb(int ring, const FrameParams& p, void* ahb, uint
 
 bool VulkanTxEncoder::wait_batch0(int ring) noexcept {
     auto& r = impl_->rings[size_t(ring)];
-    if (!r.submitted || !impl_->wait_fence(r.fence[0])) return false;
-    impl_->release_ring_ahb(r);
-    std::lock_guard<std::mutex> lk(r.inv_mu);
-    if (!r.inv_b0) {
+    if (!r.submitted) return false;
+    {
+        std::lock_guard<std::mutex> lk(r.inv_mu);
+        if (r.inv_b0) return true;
+        if (!impl_->wait_fence(r.fence[0])) return false;
         impl_->sync_range(r.state, 0, kStateWords * sizeof(uint32_t), true);
         impl_->sync_range(r.qsb, 0, VkDeviceSize(r.b0_sb) * sizeof(QuantizedSuperblock), true);
         r.inv_b0 = true;
     }
+    impl_->release_ring_ahb(r);
     return true;
 }
 
 int VulkanTxEncoder::poll_batch0(int ring, uint64_t timeout_ns) noexcept {
     auto& r = impl_->rings[size_t(ring)];
     if (!r.submitted) return -1;
-    const VkResult vr = impl_->vkWaitForFences(impl_->dev, 1, &r.fence[0], VK_TRUE, timeout_ns);
-    if (vr == VK_TIMEOUT) return 0;
-    return (vr == VK_SUCCESS && wait_batch0(ring)) ? 1 : -1;
+    {
+        std::lock_guard<std::mutex> lk(r.inv_mu);
+        if (r.inv_b0) return 1;
+        const VkResult vr = impl_->vkWaitForFences(impl_->dev, 1, &r.fence[0], VK_TRUE, timeout_ns);
+        if (vr == VK_TIMEOUT) return 0;
+        if (vr != VK_SUCCESS) return -1;
+        impl_->sync_range(r.state, 0, kStateWords * sizeof(uint32_t), true);
+        impl_->sync_range(r.qsb, 0, VkDeviceSize(r.b0_sb) * sizeof(QuantizedSuperblock), true);
+        r.inv_b0 = true;
+    }
+    impl_->release_ring_ahb(r);
+    return 1;
 }
 
 bool VulkanTxEncoder::wait_rest(int ring) noexcept {
     auto& r = impl_->rings[size_t(ring)];
-    if (!wait_batch0(ring) || !impl_->wait_fence(r.fence[1])) return false;
+    if (!r.submitted) return false;
+    if (!wait_batch0(ring)) return false;
     std::lock_guard<std::mutex> lk(r.inv_mu);
     if (!r.inv_rest) {
+        if (!impl_->wait_fence(r.fence[1])) return false;
         // The atom shared with batch 0 is clean: the CPU never writes this buffer during a live frame.
         impl_->sync_range(r.qsb, VkDeviceSize(r.b0_sb) * sizeof(QuantizedSuperblock),
                           VkDeviceSize(r.total_sb - r.b0_sb) * sizeof(QuantizedSuperblock), true);
@@ -1515,6 +1528,10 @@ bool VulkanTxEncoder::wait_recon(int ring) noexcept {
 std::span<const QuantizedSuperblock> VulkanTxEncoder::superblocks(int ring) const noexcept {
     const auto& r = impl_->rings[size_t(ring)];
     return {reinterpret_cast<const QuantizedSuperblock*>(r.qsb.mapped), r.total_sb};
+}
+
+uint32_t VulkanTxEncoder::b0_sb_count(int ring) const noexcept {
+    return impl_->rings[size_t(ring)].b0_sb;
 }
 
 uint16_t VulkanTxEncoder::delta_q4(int ring) const noexcept {

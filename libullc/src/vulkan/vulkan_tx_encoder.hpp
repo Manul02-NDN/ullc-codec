@@ -96,6 +96,7 @@ public:
     bool wait_recon(int ring) noexcept;
 
     std::span<const QuantizedSuperblock> superblocks(int ring) const noexcept; // valid after wait_*
+    uint32_t b0_sb_count(int ring) const noexcept;                              // SBs quantized & invalidated by wait_batch0
     uint16_t delta_q4(int ring) const noexcept;                                // valid after wait_batch0
     void     probe_bits(int ring, std::array<uint32_t, kProbeCount>& all,
                         std::array<uint32_t, kProbeCount>& u0u1) const noexcept;
