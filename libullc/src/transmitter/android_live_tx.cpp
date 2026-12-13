@@ -1844,6 +1844,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const double desired_therm_scale = thermal_severe ? 0.70 : 1.00;
             smooth_thermal_scale = 0.90 * smooth_thermal_scale + 0.10 * desired_therm_scale;
             const double wifi_scale_cur = double(impl_->wifi_scale_milli.load(std::memory_order_relaxed)) * 1e-3;
+            (void)wifi_scale_cur;
             uint32_t eff_kbps = 6000u;
             {
                 std::lock_guard<std::mutex> wlk(impl_->wifi_rc_mu);
