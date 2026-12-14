@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace ullc::vktx {
 
@@ -97,6 +98,11 @@ bool win32_has_hardware_dxgi_adapter() noexcept {
 }
 #endif
 
+std::mutex& vk_loader_lifecycle_mutex() noexcept {
+    static std::mutex s_mu;
+    return s_mu;
+}
+
 PFN_vkGetInstanceProcAddr load_gipa() noexcept {
     static const PFN_vkGetInstanceProcAddr fn = []() -> PFN_vkGetInstanceProcAddr {
 #if defined(_WIN32)
@@ -140,6 +146,7 @@ struct InstanceApi {
     ULLC_VK_INSTANCE_FUNCS(X)
 #undef X
     bool create() {
+        std::lock_guard<std::mutex> lk(vk_loader_lifecycle_mutex());
         const auto gipa = load_gipa();
         if (!gipa) return false;
         const auto create_inst = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
@@ -203,7 +210,13 @@ struct InstanceApi {
         }
         return out;
     }
-    ~InstanceApi() { if (inst && vkDestroyInstance) vkDestroyInstance(inst, nullptr); }
+    ~InstanceApi() {
+        if (inst && vkDestroyInstance) {
+            std::lock_guard<std::mutex> lk(vk_loader_lifecycle_mutex());
+            vkDestroyInstance(inst, nullptr);
+            inst = VK_NULL_HANDLE;
+        }
+    }
 };
 
 struct Buf {
@@ -507,7 +520,10 @@ struct VulkanTxEncoder::Impl {
 #if defined(__ANDROID__)
         if (want_ahb) dci.pNext = &enable_ycbcr;
 #endif
-        if (api.vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { dev = VK_NULL_HANDLE; return false; }
+        {
+            std::lock_guard<std::mutex> lk(vk_loader_lifecycle_mutex());
+            if (api.vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { dev = VK_NULL_HANDLE; return false; }
+        }
 #define X(n) n = reinterpret_cast<PFN_##n>(api.vkGetDeviceProcAddr(dev, #n)); if (!n) return false;
         ULLC_VK_DEVICE_FUNCS(X)
 #undef X
@@ -1126,24 +1142,27 @@ struct VulkanTxEncoder::Impl {
             for (auto* b : {&b_res, &b_coeff, &b_probe, &b_slots, &b_prev_raw, &b_lut, &b_staging}) free_buf(*b);
             for (auto& r : rings) {
                 for (auto* b : {&r.cur, &r.qsb, &r.state, &r.params, &r.luma}) free_buf(*b);
-                for (auto f : r.fence) if (f) vkDestroyFence(dev, f, nullptr);
-                if (r.qp) vkDestroyQueryPool(dev, r.qp, nullptr);
+                for (auto& f : r.fence) { if (f) { vkDestroyFence(dev, f, nullptr); f = VK_NULL_HANDLE; } }
+                if (r.qp) { vkDestroyQueryPool(dev, r.qp, nullptr); r.qp = VK_NULL_HANDLE; }
             }
-            if (f_tick) vkDestroyFence(dev, f_tick, nullptr);
-            if (f_util) vkDestroyFence(dev, f_util, nullptr);
-            if (cpool) vkDestroyCommandPool(dev, cpool, nullptr);
-            if (dpool) vkDestroyDescriptorPool(dev, dpool, nullptr);
-            if (k0b_dpool) vkDestroyDescriptorPool(dev, k0b_dpool, nullptr);
-            if (k0b_pipe) vkDestroyPipeline(dev, k0b_pipe, nullptr);
-            if (k0b_mod) vkDestroyShaderModule(dev, k0b_mod, nullptr);
-            if (k0b_layout) vkDestroyPipelineLayout(dev, k0b_layout, nullptr);
-            if (k0b_dsl) vkDestroyDescriptorSetLayout(dev, k0b_dsl, nullptr);
-            for (auto p : pipes) if (p) vkDestroyPipeline(dev, p, nullptr);
-            for (auto m : mods) if (m) vkDestroyShaderModule(dev, m, nullptr);
-            if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
-            if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+            if (f_tick) { vkDestroyFence(dev, f_tick, nullptr); f_tick = VK_NULL_HANDLE; }
+            if (f_util) { vkDestroyFence(dev, f_util, nullptr); f_util = VK_NULL_HANDLE; }
+            if (cpool) { vkDestroyCommandPool(dev, cpool, nullptr); cpool = VK_NULL_HANDLE; }
+            if (dpool) { vkDestroyDescriptorPool(dev, dpool, nullptr); dpool = VK_NULL_HANDLE; }
+            if (k0b_dpool) { vkDestroyDescriptorPool(dev, k0b_dpool, nullptr); k0b_dpool = VK_NULL_HANDLE; }
+            if (k0b_pipe) { vkDestroyPipeline(dev, k0b_pipe, nullptr); k0b_pipe = VK_NULL_HANDLE; }
+            if (k0b_mod) { vkDestroyShaderModule(dev, k0b_mod, nullptr); k0b_mod = VK_NULL_HANDLE; }
+            if (k0b_layout) { vkDestroyPipelineLayout(dev, k0b_layout, nullptr); k0b_layout = VK_NULL_HANDLE; }
+            if (k0b_dsl) { vkDestroyDescriptorSetLayout(dev, k0b_dsl, nullptr); k0b_dsl = VK_NULL_HANDLE; }
+            for (auto& p : pipes) { if (p) { vkDestroyPipeline(dev, p, nullptr); p = VK_NULL_HANDLE; } }
+            for (auto& m : mods) { if (m) { vkDestroyShaderModule(dev, m, nullptr); m = VK_NULL_HANDLE; } }
+            if (layout) { vkDestroyPipelineLayout(dev, layout, nullptr); layout = VK_NULL_HANDLE; }
+            if (dsl) { vkDestroyDescriptorSetLayout(dev, dsl, nullptr); dsl = VK_NULL_HANDLE; }
             if (pipe_cache && vkDestroyPipelineCache) { vkDestroyPipelineCache(dev, pipe_cache, nullptr); pipe_cache = VK_NULL_HANDLE; }
-            vkDestroyDevice(dev, nullptr);
+            {
+                std::lock_guard<std::mutex> lk(vk_loader_lifecycle_mutex());
+                vkDestroyDevice(dev, nullptr);
+            }
         }
         dev = VK_NULL_HANDLE;
     }
@@ -1224,25 +1243,43 @@ struct VulkanTxEncoder::Impl {
 VulkanTxEncoder::VulkanTxEncoder() : impl_(std::make_unique<Impl>()) {}
 VulkanTxEncoder::~VulkanTxEncoder() { impl_->shutdown(); }
 
-uint32_t VulkanTxEncoder::device_count(bool allow_software) {
+namespace {
+
+const std::vector<std::string>& cached_vulkan_device_names(bool allow_software) {
+    auto enumerate_once = [](bool allow_sw) -> std::vector<std::string> {
+        std::vector<std::string> names;
 #if defined(_WIN32)
-    if (!allow_software && !win32_has_hardware_dxgi_adapter()) return 0u;
+        if (!allow_sw && !win32_has_hardware_dxgi_adapter()) return names;
 #endif
-    InstanceApi api;
-    return api.create() ? static_cast<uint32_t>(api.devices(allow_software).size()) : 0u;
+        InstanceApi api;
+        if (!api.create()) return names;
+        const auto devs = api.devices(allow_sw);
+        names.reserve(devs.size());
+        for (VkPhysicalDevice d : devs) {
+            VkPhysicalDeviceProperties dp{};
+            api.vkGetPhysicalDeviceProperties(d, &dp);
+            names.emplace_back(dp.deviceName);
+        }
+        return names;
+    };
+
+    if (allow_software) {
+        static const std::vector<std::string> s_all = enumerate_once(true);
+        return s_all;
+    }
+    static const std::vector<std::string> s_hw = enumerate_once(false);
+    return s_hw;
+}
+
+} // namespace
+
+uint32_t VulkanTxEncoder::device_count(bool allow_software) {
+    return static_cast<uint32_t>(cached_vulkan_device_names(allow_software).size());
 }
 
 std::string VulkanTxEncoder::device_name(uint32_t device_index, bool allow_software) {
-#if defined(_WIN32)
-    if (!allow_software && !win32_has_hardware_dxgi_adapter()) return {};
-#endif
-    InstanceApi api;
-    if (!api.create()) return {};
-    const auto devs = api.devices(allow_software);
-    if (device_index >= devs.size()) return {};
-    VkPhysicalDeviceProperties dp{};
-    api.vkGetPhysicalDeviceProperties(devs[device_index], &dp);
-    return std::string(dp.deviceName);
+    const auto& names = cached_vulkan_device_names(allow_software);
+    return (device_index < names.size()) ? names[device_index] : std::string{};
 }
 
 bool VulkanTxEncoder::probe_ahb_extension_fast() noexcept {
