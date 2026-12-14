@@ -2436,7 +2436,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 polled_gpu_mhz = read_sysfs_gpu_freq_mhz();
             }
 #else
-            const double polled_gpu_mhz = 0.0;
+            double polled_gpu_mhz = 0.0;
             (void)last_freq_poll_ns;
             (void)last_vk_keepwarm_ns;
 #endif
