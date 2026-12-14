@@ -20,6 +20,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi.h>
 #else
 #include <dlfcn.h>
 #endif
@@ -55,6 +56,46 @@ struct PushConstants {
     uint32_t probe_q4[6];
 };
 static_assert(sizeof(PushConstants) <= 128u);
+
+#if defined(_WIN32)
+// Fast (< 0.2 ms) DXGI hardware adapter pre-check: on headless Hyper-V / Windows Server CI VMs
+// where only Microsoft Basic Render Driver (0x1414 / DXGI_ADAPTER_FLAG_SOFTWARE) is present,
+// loading vulkan-1.dll / probing WDDM Vulkan ICDs can hang in kernel mode. Skip Vulkan loader
+// completely when allow_software == false and no physical DXGI GPU exists.
+bool win32_has_hardware_dxgi_adapter() noexcept {
+    static const bool has_hw = []() noexcept -> bool {
+        HMODULE h_dxgi = ::LoadLibraryA("dxgi.dll");
+        if (!h_dxgi) return false;
+        using PFN_CreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+        auto fn = reinterpret_cast<PFN_CreateDXGIFactory1>(
+            reinterpret_cast<void*>(::GetProcAddress(h_dxgi, "CreateDXGIFactory1")));
+        if (!fn) return false;
+        IDXGIFactory1* fac = nullptr;
+        if (FAILED(fn(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac))) || !fac) {
+            return false;
+        }
+        bool found = false;
+        IDXGIAdapter1* ad = nullptr;
+        for (UINT i = 0; fac->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; ++i) {
+            if (!ad) continue;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(ad->GetDesc1(&desc))) {
+                const bool is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+                                   (desc.VendorId == 0x1414u); // Microsoft Basic Render Driver
+                if (!is_sw && desc.DedicatedVideoMemory >= (128ull * 1024ull * 1024ull)) {
+                    found = true;
+                }
+            }
+            ad->Release();
+            ad = nullptr;
+            if (found) break;
+        }
+        fac->Release();
+        return found;
+    }();
+    return has_hw;
+}
+#endif
 
 PFN_vkGetInstanceProcAddr load_gipa() noexcept {
     static const PFN_vkGetInstanceProcAddr fn = []() -> PFN_vkGetInstanceProcAddr {
@@ -388,6 +429,9 @@ struct VulkanTxEncoder::Impl {
     }
 
     bool init(uint32_t device_index, bool allow_software) {
+#if defined(_WIN32)
+        if (!allow_software && !win32_has_hardware_dxgi_adapter()) return false;
+#endif
         if (!api.create()) return false;
         const auto devs = api.devices(allow_software);
         if (device_index >= devs.size()) return false;
@@ -1181,11 +1225,17 @@ VulkanTxEncoder::VulkanTxEncoder() : impl_(std::make_unique<Impl>()) {}
 VulkanTxEncoder::~VulkanTxEncoder() { impl_->shutdown(); }
 
 uint32_t VulkanTxEncoder::device_count(bool allow_software) {
+#if defined(_WIN32)
+    if (!allow_software && !win32_has_hardware_dxgi_adapter()) return 0u;
+#endif
     InstanceApi api;
     return api.create() ? static_cast<uint32_t>(api.devices(allow_software).size()) : 0u;
 }
 
 std::string VulkanTxEncoder::device_name(uint32_t device_index, bool allow_software) {
+#if defined(_WIN32)
+    if (!allow_software && !win32_has_hardware_dxgi_adapter()) return {};
+#endif
     InstanceApi api;
     if (!api.create()) return {};
     const auto devs = api.devices(allow_software);
