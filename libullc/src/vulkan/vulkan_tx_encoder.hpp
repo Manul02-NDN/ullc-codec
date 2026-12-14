@@ -63,12 +63,13 @@ public:
     VulkanTxEncoder& operator=(const VulkanTxEncoder&) = delete;
 
     // Number of Vulkan 1.1 physical devices (0 when there is no loader or driver).
-    static uint32_t device_count();
-    static std::string device_name(uint32_t device_index);
+    // When `allow_software == false` (live 60fps streaming), rejects CPU/WARP/Dozen software adapters.
+    static uint32_t device_count(bool allow_software = true);
+    static std::string device_name(uint32_t device_index, bool allow_software = true);
     // Fast (< 2 ms) physical-device extension probe for Android AHB + YCbCr conversion (no pipeline compilation).
     static bool probe_ahb_extension_fast() noexcept;
 
-    bool init(uint32_t device_index = 0u);
+    bool init(uint32_t device_index = 0u, bool allow_software = true);
     bool ready() const noexcept;
     bool ahb_supported() const noexcept;
     const std::string& gpu_name() const noexcept;

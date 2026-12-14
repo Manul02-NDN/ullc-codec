@@ -277,12 +277,12 @@ struct UllcAndroidLiveTransmitter::Impl {
 
     std::shared_ptr<vktx::VulkanTxEncoder> acquire_or_init_persistent_vk(uint32_t dev_idx = 0u) {
         std::lock_guard<std::mutex> lk(vk_persist_mu);
-        const uint32_t cnt = vktx::VulkanTxEncoder::device_count();
+        const uint32_t cnt = vktx::VulkanTxEncoder::device_count(/*allow_software=*/false);
         const uint32_t eff_idx = (cnt > 0u && dev_idx < cnt) ? dev_idx : 0u;
         if (!persistent_vk || !persistent_vk->ready() || persistent_vk_dev_idx != eff_idx) {
             persistent_vk.reset();
             auto nv = std::make_shared<vktx::VulkanTxEncoder>();
-            if (cnt > 0u && nv->init(eff_idx)) {
+            if (cnt > 0u && nv->init(eff_idx, /*allow_software=*/false)) {
                 persistent_vk         = std::move(nv);
                 persistent_vk_dev_idx = eff_idx;
             } else {
@@ -2521,7 +2521,7 @@ bool UllcAndroidLiveTransmitter::probe_ahb_zero_copy_supported() noexcept {
 
 uint32_t UllcAndroidLiveTransmitter::vulkan_device_count() noexcept {
 #if defined(ULLC_HAS_VULKAN_TX_BACKEND)
-    return vktx::VulkanTxEncoder::device_count();
+    return vktx::VulkanTxEncoder::device_count(/*allow_software=*/false);
 #else
     return 0u;
 #endif
@@ -2529,7 +2529,7 @@ uint32_t UllcAndroidLiveTransmitter::vulkan_device_count() noexcept {
 
 std::string UllcAndroidLiveTransmitter::vulkan_device_name(uint32_t device_index) {
 #if defined(ULLC_HAS_VULKAN_TX_BACKEND)
-    return vktx::VulkanTxEncoder::device_name(device_index);
+    return vktx::VulkanTxEncoder::device_name(device_index, /*allow_software=*/false);
 #else
     (void)device_index;
     return {};

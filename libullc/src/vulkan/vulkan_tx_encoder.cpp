@@ -116,16 +116,49 @@ struct InstanceApi {
 #undef X
         return true;
     }
-    std::vector<VkPhysicalDevice> devices() const {
+    std::vector<VkPhysicalDevice> devices(bool allow_software = true) const {
         uint32_t n = 0u;
         vkEnumeratePhysicalDevices(inst, &n, nullptr);
         std::vector<VkPhysicalDevice> all(n);
         if (n != 0u) vkEnumeratePhysicalDevices(inst, &n, all.data());
         std::vector<VkPhysicalDevice> out;
+        std::vector<std::array<uint8_t, VK_LUID_SIZE>> seen_luids;
         for (VkPhysicalDevice d : all) {
             VkPhysicalDeviceProperties dp{};
             vkGetPhysicalDeviceProperties(d, &dp);
-            if (dp.apiVersion >= VK_API_VERSION_1_1) out.push_back(d);
+            if (dp.apiVersion < VK_API_VERSION_1_1) continue;
+            if (!allow_software) {
+                if (dp.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                    dp.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+                    continue;
+                }
+                if (std::strstr(dp.deviceName, "Microsoft Basic Render") != nullptr ||
+                    std::strstr(dp.deviceName, "Microsoft Direct3D12") != nullptr ||
+                    std::strstr(dp.deviceName, "llvmpipe") != nullptr ||
+                    std::strstr(dp.deviceName, "lavapipe") != nullptr ||
+                    std::strstr(dp.deviceName, "SwiftShader") != nullptr) {
+                    continue;
+                }
+                if (vkGetPhysicalDeviceProperties2) {
+                    VkPhysicalDeviceIDProperties idp{};
+                    idp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+                    VkPhysicalDeviceProperties2 dp2{};
+                    dp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                    dp2.pNext = &idp;
+                    vkGetPhysicalDeviceProperties2(d, &dp2);
+                    if (idp.deviceLUIDValid == VK_TRUE) {
+                        std::array<uint8_t, VK_LUID_SIZE> luid{};
+                        std::memcpy(luid.data(), idp.deviceLUID, VK_LUID_SIZE);
+                        bool dup = false;
+                        for (const auto& prev : seen_luids) {
+                            if (prev == luid) { dup = true; break; }
+                        }
+                        if (dup) continue;
+                        seen_luids.push_back(luid);
+                    }
+                }
+            }
+            out.push_back(d);
         }
         return out;
     }
@@ -354,9 +387,9 @@ struct VulkanTxEncoder::Impl {
         return vkCreateFence(dev, &fci, nullptr, &f) == VK_SUCCESS;
     }
 
-    bool init(uint32_t device_index) {
+    bool init(uint32_t device_index, bool allow_software) {
         if (!api.create()) return false;
-        const auto devs = api.devices();
+        const auto devs = api.devices(allow_software);
         if (device_index >= devs.size()) return false;
         const VkPhysicalDevice phys = devs[device_index];
 
@@ -1147,15 +1180,15 @@ struct VulkanTxEncoder::Impl {
 VulkanTxEncoder::VulkanTxEncoder() : impl_(std::make_unique<Impl>()) {}
 VulkanTxEncoder::~VulkanTxEncoder() { impl_->shutdown(); }
 
-uint32_t VulkanTxEncoder::device_count() {
+uint32_t VulkanTxEncoder::device_count(bool allow_software) {
     InstanceApi api;
-    return api.create() ? static_cast<uint32_t>(api.devices().size()) : 0u;
+    return api.create() ? static_cast<uint32_t>(api.devices(allow_software).size()) : 0u;
 }
 
-std::string VulkanTxEncoder::device_name(uint32_t device_index) {
+std::string VulkanTxEncoder::device_name(uint32_t device_index, bool allow_software) {
     InstanceApi api;
     if (!api.create()) return {};
-    const auto devs = api.devices();
+    const auto devs = api.devices(allow_software);
     if (device_index >= devs.size()) return {};
     VkPhysicalDeviceProperties dp{};
     api.vkGetPhysicalDeviceProperties(devs[device_index], &dp);
@@ -1196,8 +1229,8 @@ bool VulkanTxEncoder::probe_ahb_extension_fast() noexcept {
 #endif
 }
 
-bool VulkanTxEncoder::init(uint32_t device_index) {
-    if (impl_->init(device_index)) return true;
+bool VulkanTxEncoder::init(uint32_t device_index, bool allow_software) {
+    if (impl_->init(device_index, allow_software)) return true;
     impl_->shutdown();
     return false;
 }
