@@ -1152,6 +1152,16 @@ uint32_t VulkanTxEncoder::device_count() {
     return api.create() ? static_cast<uint32_t>(api.devices().size()) : 0u;
 }
 
+std::string VulkanTxEncoder::device_name(uint32_t device_index) {
+    InstanceApi api;
+    if (!api.create()) return {};
+    const auto devs = api.devices();
+    if (device_index >= devs.size()) return {};
+    VkPhysicalDeviceProperties dp{};
+    api.vkGetPhysicalDeviceProperties(devs[device_index], &dp);
+    return std::string(dp.deviceName);
+}
+
 bool VulkanTxEncoder::probe_ahb_extension_fast() noexcept {
 #if defined(__ANDROID__)
     InstanceApi api;

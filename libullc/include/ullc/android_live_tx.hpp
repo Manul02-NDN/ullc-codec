@@ -39,6 +39,7 @@ struct AndroidLiveTxConfig {
     // frame after ProgramOnAir is encoded at once. Purely a TX scheduling choice: the v12.2 bitstream and decoder are
     // unchanged.
     bool        preview_half_cadence = true;
+    uint32_t    gpu_device_index     = 0u;      // Vulkan physical GPU index (0..N-1) for multi-GPU desktop hosts
 };
 
 struct AndroidLiveTxStats {
@@ -156,6 +157,9 @@ public:
     bool ahb_zero_copy_supported() const noexcept;
     // Static probe (usable before start() so Camera2Streamer can choose AImageReader PRIVATE vs YUV_420_888).
     static bool probe_ahb_zero_copy_supported() noexcept;
+    // Enumerates Vulkan 1.1 physical GPUs available to the live transmitter (0 when CPU fallback is used).
+    static uint32_t vulkan_device_count() noexcept;
+    static std::string vulkan_device_name(uint32_t device_index);
     // Asynchronously pre-compiles & caches the persistent VulkanTxEncoder pipelines in Standby so start() takes < 10 ms!
     void prewarm_vulkan_async() noexcept;
     // Requests clearing the cached VkImage/VkDeviceMemory AHB pool (async).

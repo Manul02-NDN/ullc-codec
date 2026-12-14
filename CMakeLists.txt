@@ -415,3 +415,37 @@ if(ULLC_BUILD_TESTS AND NOT ANDROID AND NOT APPLE)
     endif()
   endif()
 endif()
+
+# ==============================================================================
+# 11. Desktop Multi-Camera Live Transmitter (`ullc_desktop_tx` — Windows/Linux Vulkan + CPU fallback, macOS)
+# ==============================================================================
+if(NOT ANDROID AND NOT IOS)
+  set(_ULLC_DESKTOP_TX_SRCS
+    libullc/src/transmitter/android_live_tx.cpp
+  )
+  if(NOT APPLE)
+    find_path(ULLC_VULKAN_INCLUDE_DIR vulkan/vulkan_core.h
+      HINTS "$ENV{VULKAN_SDK}/Include" "$ENV{VULKAN_SDK}/include"
+    )
+    if(ULLC_VULKAN_INCLUDE_DIR)
+      list(APPEND _ULLC_DESKTOP_TX_SRCS libullc/src/vulkan/vulkan_tx_encoder.cpp)
+    endif()
+  endif()
+
+  add_library(ullc_desktop_tx STATIC ${_ULLC_DESKTOP_TX_SRCS})
+  add_library(ULLC::desktop_tx ALIAS ullc_desktop_tx)
+  set_target_properties(ullc_desktop_tx PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(ullc_desktop_tx PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libullc/include>
+  )
+  if(NOT APPLE AND ULLC_VULKAN_INCLUDE_DIR)
+    target_include_directories(ullc_desktop_tx SYSTEM PRIVATE "${ULLC_VULKAN_INCLUDE_DIR}")
+    target_compile_definitions(ullc_desktop_tx PUBLIC ULLC_ENABLE_VULKAN_TX=1)
+  endif()
+  if(MSVC)
+    target_compile_options(ullc_desktop_tx PRIVATE /W4 /WX /wd4324 /permissive-)
+  else()
+    target_compile_options(ullc_desktop_tx PRIVATE -Wall -Wextra -Werror)
+  endif()
+  target_link_libraries(ullc_desktop_tx PUBLIC ullc Threads::Threads ${CMAKE_DL_LIBS})
+endif()

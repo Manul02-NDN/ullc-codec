@@ -12,7 +12,8 @@
 #include "ullc/wifi_rate_control.hpp"
 
 #include "../../../bench_gpu/host/probe_host_common.hpp"
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(ULLC_ENABLE_VULKAN_TX)
+#define ULLC_HAS_VULKAN_TX_BACKEND 1
 #include "../vulkan/vulkan_tx_encoder.hpp"
 #endif
 
@@ -83,7 +84,7 @@ inline void pin_to_perf_cluster(bool urgent_prio = true) noexcept {
 #endif
 }
 
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
 inline void copy_chroma_row(uint8_t* dst, const uint8_t* src, int n, int pix_stride) noexcept {
     if (pix_stride == 1) {
         std::memcpy(dst, src, size_t(n));
@@ -98,7 +99,9 @@ inline void copy_chroma_row(uint8_t* dst, const uint8_t* src, int n, int pix_str
 #endif
     for (; x < n; ++x) dst[x] = src[x * pix_stride];
 }
+#endif
 
+#if defined(__ANDROID__)
 inline double read_sysfs_gpu_freq_mhz() noexcept {
     static const char* const kPaths[] = {
         "/sys/class/kgsl/kgsl-3d0/gpuclk",
@@ -265,20 +268,26 @@ struct UllcAndroidLiveTransmitter::Impl {
     uint64_t                ahb_flush_req_gen = 0ull;
     uint64_t                ahb_flush_ack_gen = 0ull;
     std::atomic<bool>       enc_thread_alive{false};
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
     std::mutex                             vk_persist_mu;
     std::shared_ptr<vktx::VulkanTxEncoder> persistent_vk;
+    uint32_t                               persistent_vk_dev_idx = 0xFFFFFFFFu;
     std::thread                            vk_prewarm_thread;
     std::atomic<bool>                      vk_prewarm_started{false};
 
-    std::shared_ptr<vktx::VulkanTxEncoder> acquire_or_init_persistent_vk() {
+    std::shared_ptr<vktx::VulkanTxEncoder> acquire_or_init_persistent_vk(uint32_t dev_idx = 0u) {
         std::lock_guard<std::mutex> lk(vk_persist_mu);
-        if (!persistent_vk || !persistent_vk->ready()) {
+        const uint32_t cnt = vktx::VulkanTxEncoder::device_count();
+        const uint32_t eff_idx = (cnt > 0u && dev_idx < cnt) ? dev_idx : 0u;
+        if (!persistent_vk || !persistent_vk->ready() || persistent_vk_dev_idx != eff_idx) {
+            persistent_vk.reset();
             auto nv = std::make_shared<vktx::VulkanTxEncoder>();
-            if (nv->init()) {
-                persistent_vk = std::move(nv);
+            if (cnt > 0u && nv->init(eff_idx)) {
+                persistent_vk         = std::move(nv);
+                persistent_vk_dev_idx = eff_idx;
             } else {
                 persistent_vk.reset();
+                persistent_vk_dev_idx = 0xFFFFFFFFu;
             }
         }
         return persistent_vk;
@@ -322,7 +331,7 @@ struct UllcAndroidLiveTransmitter::Impl {
         uint64_t                                          tx_slot_hash  = 0ull;
         std::array<uint16_t, 5>                           ulhi_slot_tag16{};
         std::shared_ptr<std::vector<QuantizedSuperblock>> sbs_ptr; // CPU path
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
         std::shared_ptr<vktx::FrameLease>                 gpu;     // Vulkan path: levels still being written by the GPU
         bool                                              audit_hash = false;
 #endif
@@ -465,7 +474,7 @@ struct UllcAndroidLiveTransmitter::Impl {
 UllcAndroidLiveTransmitter::UllcAndroidLiveTransmitter() : impl_(std::make_unique<Impl>()) {}
 UllcAndroidLiveTransmitter::~UllcAndroidLiveTransmitter() {
     stop();
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
     if (impl_->vk_prewarm_thread.joinable()) impl_->vk_prewarm_thread.join();
 #endif
 }
@@ -1066,7 +1075,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 impl_->tx_space_cv.notify_one();
             }
             std::span<const QuantizedSuperblock> job_sbs;
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
             if (job.gpu) {
                 const uint64_t t_w0 = mono_ns();
                 // Batch 0 enters rANS4 on the first fence, while the GPU still quantizes batches 1..7 and rebuilds the
@@ -1108,7 +1117,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             // `240` at 720p), and `wait_rest(ring)` (`fence[1]` + host cache invalidation) MUST complete before any
             // worker reads `job_sbs[>= b0_ready_sbs]`!
             uint16_t b0_ready_sbs = std::min<uint16_t>(batch_stride, total_sbs_u16);
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
             if (job.gpu) {
                 const uint32_t gpu_b0 = job.gpu->enc->b0_sb_count(job.gpu->ring);
                 b0_ready_sbs = static_cast<uint16_t>(std::min<uint32_t>(gpu_b0, total_sbs_u16));
@@ -1147,7 +1156,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             const uint64_t frame_total_sbs = uint64_t(job_sbs.size());
             auto encode_one_slice = [&](const CoalescedSlice& sl) {
                 if (sl.cnt == 0u) return;
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
                 if ((static_cast<uint32_t>(sl.sb0) + static_cast<uint32_t>(sl.cnt) > static_cast<uint32_t>(b0_ready_sbs)) &&
                     job.gpu && !job.gpu->enc->wait_rest(job.gpu->ring)) {
                     gpu_lost.store(true, std::memory_order_relaxed);
@@ -1171,7 +1180,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             };
 
             if (n_slices == 1) {
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
                 if (job.gpu && !job.gpu->enc->wait_rest(job.gpu->ring)) {
                     gpu_lost.store(true, std::memory_order_relaxed);
                 } else
@@ -1186,7 +1195,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 // Encode batch 0 (`0 .. b0_ready_sbs - 1`) immediately on fence[0] while GPU finishes CB_B,
                 // then complete `wait_rest(ring)` once on the TX thread before fanning out `slices[1..n_slices-1]`.
                 encode_one_slice(slices[0]);
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
                 if (!gpu_lost.load(std::memory_order_relaxed) && job.gpu &&
                     !job.gpu->enc->wait_rest(job.gpu->ring)) {
                     gpu_lost.store(true, std::memory_order_relaxed);
@@ -1219,7 +1228,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
             job.sbs_ptr.reset();
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
             if (job.gpu && job.audit_hash && job.gpu->enc->wait_recon(job.gpu->ring)) {
                 const uint64_t tx_hash = ReferenceSlotBank::fnv1a_hash64(job.gpu->enc->recon_luma(job.gpu->ring));
                 std::lock_guard<std::mutex> hlk(impl_->hash_mu);
@@ -1417,8 +1426,8 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
         pin_to_perf_cluster(true);
         const auto freq_order = bench::build_freq_order();
 
-#if defined(__ANDROID__)
-        auto vk = impl_->acquire_or_init_persistent_vk();
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
+        auto vk = impl_->acquire_or_init_persistent_vk(impl_->cfg.gpu_device_index);
         const bool vk_ok = (vk != nullptr && vk->ready());
         const bool ahb_ok = vk_ok && vk->ahb_supported();
         impl_->vk_ahb_supported.store(ahb_ok, std::memory_order_release);
@@ -1461,7 +1470,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 next_cb.assign(size_t(CW) * CH, 128u);
                 next_cr.assign(size_t(CW) * CH, 128u);
             }
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
             if (vk) (void)vk->clear_slots();
 #endif
         };
@@ -1592,7 +1601,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
             Impl::release_ahb_frame(dropped);
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
             if (vk) vk->clear_ahb_cache();
 #endif
             impl_->ahb_cache_clear_req.store(false, std::memory_order_release);
@@ -1639,7 +1648,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 }
             }
 
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
             if (vk && impl_->ahb_cache_clear_req.exchange(false, std::memory_order_acq_rel)) {
                 vk->clear_ahb_cache();
             }
@@ -1865,7 +1874,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 impl_->stats.active_fps = active_fps_est;
             }
 
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
             if (vk) vk->keep_warm();
 #endif
             {
@@ -2028,7 +2037,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
             };
             double prep_ms = 0.0, flush_ms = 0.0, vk_run_ms = 0.0, quant_ms = 0.0, gpu_ms = 0.0;
 
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
             if (vk) {
                 // Gate M8-A: the CPU only uploads the camera planes; residual, E-DCT, probe, delta*, quantization and the
                 // reference slot all stay on the GPU. Nothing below waits for this frame.
@@ -2046,6 +2055,7 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                 if (lease) {
                     const uint64_t t_prep0 = mono_ns();
                     if (use_ahb) {
+#if defined(__ANDROID__)
                         // Gate M9.5: Wait strictly for Camera2 ISP acquire fence (loop on EINTR, 250 ms deadline).
                         // NEVER submit k0_ahb_to_planar on unfinished AFBC/SBWC tiles!
                         bool fence_ok = true;
@@ -2079,6 +2089,10 @@ bool UllcAndroidLiveTransmitter::start(const AndroidLiveTxConfig& cfg) {
                             Impl::release_ahb_frame(ahb_frame);
                             lease.reset();
                         }
+#else
+                        Impl::release_ahb_frame(ahb_frame);
+                        lease.reset();
+#endif
                     } else {
                         uint8_t* const up_y  = vk->input_planes(ring);
                         uint8_t* const up_cb = up_y + size_t(W) * size_t(H);
@@ -2505,11 +2519,28 @@ bool UllcAndroidLiveTransmitter::probe_ahb_zero_copy_supported() noexcept {
 #endif
 }
 
+uint32_t UllcAndroidLiveTransmitter::vulkan_device_count() noexcept {
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
+    return vktx::VulkanTxEncoder::device_count();
+#else
+    return 0u;
+#endif
+}
+
+std::string UllcAndroidLiveTransmitter::vulkan_device_name(uint32_t device_index) {
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
+    return vktx::VulkanTxEncoder::device_name(device_index);
+#else
+    (void)device_index;
+    return {};
+#endif
+}
+
 void UllcAndroidLiveTransmitter::prewarm_vulkan_async() noexcept {
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
     if (impl_->vk_prewarm_started.exchange(true, std::memory_order_acq_rel)) return;
     impl_->vk_prewarm_thread = std::thread([this]() {
-        (void)impl_->acquire_or_init_persistent_vk();
+        (void)impl_->acquire_or_init_persistent_vk(impl_->cfg.gpu_device_index);
     });
 #endif
 }
@@ -2533,7 +2564,7 @@ void UllcAndroidLiveTransmitter::flush_and_clear_ahb() noexcept {
     Impl::release_ahb_frame(dropped);
 
     if (!impl_->running.load(std::memory_order_acquire) || !impl_->enc_thread_alive.load(std::memory_order_acquire)) {
-#if defined(__ANDROID__)
+#if defined(ULLC_HAS_VULKAN_TX_BACKEND)
         std::lock_guard<std::mutex> vlk(impl_->vk_persist_mu);
         if (impl_->persistent_vk) impl_->persistent_vk->clear_ahb_cache();
 #endif

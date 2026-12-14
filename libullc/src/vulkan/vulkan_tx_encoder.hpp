@@ -64,6 +64,7 @@ public:
 
     // Number of Vulkan 1.1 physical devices (0 when there is no loader or driver).
     static uint32_t device_count();
+    static std::string device_name(uint32_t device_index);
     // Fast (< 2 ms) physical-device extension probe for Android AHB + YCbCr conversion (no pipeline compilation).
     static bool probe_ahb_extension_fast() noexcept;
 
